@@ -11,9 +11,13 @@ async function main() {
         password: config.db.password
     });
     try {
+        const dbName = String(config.db.database || '');
+        if (!/^[a-zA-Z_][a-zA-Z0-9_-]{0,62}$/.test(dbName)) {
+            throw new Error(`Unsafe PostgreSQL database identifier: ${JSON.stringify(dbName).slice(0, 80)}`);
+        }
         await client.connect();
-        await client.query(`CREATE DATABASE ${config.db.database}`);
-        console.log(`Database ${config.db.database} created successfully.`);
+        await client.query(`CREATE DATABASE "${dbName}"`);
+        console.log(`Database ${dbName} created successfully.`);
     } catch(err) {
         if(err.code === '42P04') {
             console.log("Database pg_git already exists.");

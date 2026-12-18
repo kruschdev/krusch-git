@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
@@ -40,7 +41,12 @@ function isAuthorizedWrite(req) {
     const configuredKey = process.env.KRUSCH_GIT_API_KEY || process.env.API_KEY;
     const providedKey = req.headers['x-api-key'] || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : null);
     if (configuredKey && providedKey) {
-        return providedKey === configuredKey;
+        if (typeof providedKey !== 'string') return false;
+        const cfgStr = String(configuredKey);
+        if (providedKey.length > cfgStr.length * 2 + 16) return false;
+        const a = Buffer.from(providedKey, 'utf8');
+        const b = Buffer.from(cfgStr, 'utf8');
+        return a.length === b.length && crypto.timingSafeEqual(a, b);
     }
     if (configuredKey && process.env.REQUIRE_API_KEY_LOCAL === 'true') {
         return false;
