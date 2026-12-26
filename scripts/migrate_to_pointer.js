@@ -34,7 +34,7 @@ function escapesRoot(relPath) {
 
 function isValidUtf8Buffer(buf) {
     if (!buf || buf.length === 0) return true;
-    if (buf.subarray(0, 1024).includes(0)) return false;
+    if (buf.includes(0)) return false;
     try {
         new TextDecoder('utf-8', { fatal: true }).decode(buf);
         return true;
@@ -43,11 +43,19 @@ function isValidUtf8Buffer(buf) {
     }
 }
 
+function validateMaxBytes(maxBytes) {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes < 0 || maxBytes > MAX_BLOB_READ_BYTES) {
+        throw new TypeError(`maxBytes must be a safe integer between 0 and ${MAX_BLOB_READ_BYTES} (got ${maxBytes})`);
+    }
+    return maxBytes;
+}
+
 async function resolveAndHashLocalFile(
     repoName,
     filePath,
     { projectsRoot = PROJECTS_ROOT, monorepoRoot = MONOREPO_ROOT, maxBytes = MAX_BLOB_READ_BYTES } = {}
 ) {
+    const safeMaxBytes = validateMaxBytes(maxBytes);
     const rawRepo = String(repoName || '').trim();
     const cleanRel = String(filePath || '').trim().replace(/^[/\\]+/, '');
     if (!rawRepo || rawRepo.includes('/') || rawRepo.includes('\\') || rawRepo === '.' || rawRepo === '..' || !cleanRel) {
@@ -73,19 +81,40 @@ async function resolveAndHashLocalFile(
             if (escapesRoot(relReal) || relReal === '' || isSensitiveRepoPath(relReal)) {
                 continue;
             }
-            const stat = await fs.stat(realTarget);
-            if (!stat.isFile()) continue;
-            if (stat.size > maxBytes) {
-                return { oversized: true, size: stat.size, path: realTarget };
+            const handle = await fs.open(realTarget, 'r');
+            try {
+                const stat = await handle.stat();
+                if (!stat.isFile()) continue;
+                if (stat.size > safeMaxBytes) {
+                    return { oversized: true, size: stat.size, path: realTarget };
+                }
+                const chunks = [];
+                let totalRead = 0;
+                const chunkSize = 64 * 1024;
+                const scratch = Buffer.allocUnsafe(chunkSize);
+                while (true) {
+                    const remaining = safeMaxBytes + 1 - totalRead;
+                    const toRead = Math.min(chunkSize, remaining);
+                    if (toRead <= 0) break;
+                    const { bytesRead } = await handle.read(scratch, 0, toRead, totalRead);
+                    if (bytesRead <= 0) break;
+                    totalRead += bytesRead;
+                    if (totalRead > safeMaxBytes) {
+                        return { oversized: true, size: totalRead, path: realTarget };
+                    }
+                    chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
+                }
+                const diskBytes = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalRead);
+                return {
+                    oversized: false,
+                    sha: hashContent(diskBytes),
+                    size: diskBytes.length,
+                    isValidUtf8: isValidUtf8Buffer(diskBytes),
+                    path: realTarget
+                };
+            } finally {
+                await handle.close();
             }
-            const diskBytes = await fs.readFile(realTarget);
-            return {
-                oversized: false,
-                sha: hashContent(diskBytes),
-                size: diskBytes.length,
-                isValidUtf8: isValidUtf8Buffer(diskBytes),
-                path: realTarget
-            };
         } catch {
             // Try next candidate or report missing
         }
@@ -123,6 +152,7 @@ export async function migrateEligibleBlobs({
     if (!Number.isSafeInteger(batchSize) || batchSize <= 0) {
         throw new TypeError(`batchSize must be a positive safe integer (got ${batchSize})`);
     }
+    const safeMaxBytes = validateMaxBytes(maxBytes);
     const doApply = apply === true;
     const candidates = await selectPointerCandidates(queryFn);
     const verified = [];
@@ -149,7 +179,7 @@ export async function migrateEligibleBlobs({
             skippedSensitive++;
             continue;
         }
-        const local = await resolveAndHashLocalFile(row.repo_name, row.file_path, { projectsRoot, monorepoRoot, maxBytes });
+        const local = await resolveAndHashLocalFile(row.repo_name, row.file_path, { projectsRoot, monorepoRoot, maxBytes: safeMaxBytes });
         if (!local) {
             skippedMissing++;
             continue;
@@ -186,7 +216,7 @@ export async function migrateEligibleBlobs({
                     const recheck = await resolveAndHashLocalFile(item.repoName, item.filePath, {
                         projectsRoot,
                         monorepoRoot,
-                        maxBytes
+                        maxBytes: safeMaxBytes
                     });
                     if (!recheck || recheck.oversized || recheck.sha !== item.id) {
                         skippedMismatch++;

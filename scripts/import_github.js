@@ -32,8 +32,8 @@ export async function populateSymbolsAndEdges(blobHash, repoId, name, parsedSymb
     const client = await pool.connect();
     try {
         await client.query('BEGIN');
-        await client.query(`DELETE FROM code_symbols WHERE repository_id = $2 AND (blob_id = $1 OR file_path = $3)`, [blobHash, repoId, name]);
-        await client.query(`DELETE FROM code_symbol_edges WHERE repository_id = $2 AND (source_blob_id = $1 OR source_path = $3)`, [blobHash, repoId, name]);
+        await client.query(`DELETE FROM code_symbols WHERE repository_id = $1 AND file_path = $2`, [repoId, name]);
+        await client.query(`DELETE FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2`, [repoId, name]);
 
         if (parsedSymbols && parsedSymbols.length > 0) {
             const BATCH_SIZE = 50;
@@ -97,13 +97,17 @@ async function processBlob(blobHash, relPath, repoId, targetDir) {
     const existing = await query(`SELECT id FROM blobs WHERE id = $1`, [blobHash]);
     if (existing.rows.length > 0) {
         await query(`UPDATE blobs SET last_seen_at = CURRENT_TIMESTAMP WHERE id = $1`, [blobHash]);
-        // Retry/populate path-specific symbols & edges if absent for this (repo, blob, path)
+        // Retry/populate path-specific symbols & edges if either symbols or edges are absent for this (repo, path)
         if (isEmbeddable(ext)) {
             const symExists = await query(
-                `SELECT 1 FROM code_symbols WHERE repository_id = $1 AND blob_id = $2 AND file_path = $3 LIMIT 1`,
-                [repoId, blobHash, relPath]
+                `SELECT 1 FROM code_symbols WHERE repository_id = $1 AND file_path = $2 LIMIT 1`,
+                [repoId, relPath]
             );
-            if (symExists.rows.length === 0) {
+            const edgeExists = await query(
+                `SELECT 1 FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2 LIMIT 1`,
+                [repoId, relPath]
+            );
+            if (symExists.rows.length === 0 || edgeExists.rows.length === 0) {
                 const { stdout } = await execFilePromise('git', ['cat-file', '-p', blobHash], {
                     cwd: targetDir,
                     encoding: 'buffer',
@@ -111,7 +115,13 @@ async function processBlob(blobHash, relPath, repoId, targetDir) {
                 });
                 const text = stdout.toString('utf-8');
                 const extracted = extractHybridSymbolsAndImports(text, relPath);
-                await populateSymbolsAndEdges(blobHash, repoId, relPath, extracted.symbols || [], extracted.imports || []);
+                const syms = extracted.symbols || [];
+                const imps = extracted.imports || [];
+                const missingSyms = symExists.rows.length === 0 && syms.length > 0;
+                const missingEdges = edgeExists.rows.length === 0 && imps.length > 0;
+                if (missingSyms || missingEdges) {
+                    await populateSymbolsAndEdges(blobHash, repoId, relPath, syms, imps);
+                }
             }
         }
         return;
@@ -177,7 +187,25 @@ async function processTree(treeHash, repoId, targetDir, prefix = '') {
         encoding: 'buffer',
         maxBuffer: 1024 * 1024 * 16
     });
-    const rawEntries = stdout.toString('utf-8').split('\0').filter((l) => l.length > 0);
+    const fatalUtf8 = new TextDecoder('utf-8', { fatal: true });
+    const rawEntries = [];
+    let start = 0;
+    while (start < stdout.length) {
+        const nulIdx = stdout.indexOf(0, start);
+        const end = nulIdx === -1 ? stdout.length : nulIdx;
+        if (end > start) {
+            const slice = stdout.subarray(start, end);
+            let decoded;
+            try {
+                decoded = fatalUtf8.decode(slice);
+            } catch {
+                throw new Error(`Invalid non-UTF-8 filename in git tree ${treeHash}`);
+            }
+            rawEntries.push(decoded);
+        }
+        if (nulIdx === -1) break;
+        start = nulIdx + 1;
+    }
 
     // Insert tree first
     await query(`INSERT INTO trees (id, repository_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [treeHash, repoId]);

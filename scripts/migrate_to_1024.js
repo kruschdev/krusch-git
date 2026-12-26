@@ -27,13 +27,10 @@ export async function migrateVectorColumn({ client, force = false } = {}) {
         const colRes = await client.query(`
             SELECT format_type(a.atttypid, a.atttypmod) AS col_type
             FROM pg_attribute a
-            JOIN pg_class c ON a.attrelid = c.oid
-            JOIN pg_namespace n ON c.relnamespace = n.oid
-            WHERE c.relname = 'blobs'
+            WHERE a.attrelid = 'blobs'::regclass
               AND a.attname = 'embedding'
               AND a.attnum > 0
               AND NOT a.attisdropped
-              AND n.nspname = current_schema()
             LIMIT 1
         `);
 

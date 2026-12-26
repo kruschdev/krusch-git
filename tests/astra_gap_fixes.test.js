@@ -27,6 +27,7 @@ import { createChairVerifierPool } from '../config/ollama.js';
 import { buildHomelabTagQuery } from '../scripts/generate_homelab_tags.js';
 import { extractHybridSymbolsAndImports } from '../lib/treesitter-chunker.js';
 import { sanitizeGitRemoteUrl } from '../scripts/scaffold_nesting_dolls.js';
+import { populateSymbolsAndEdges as importPopulateSymbolsAndEdges } from '../scripts/import_github.js';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -98,11 +99,12 @@ test('P0-01: migrate_to_pointer defaults to dry-run and converts only matching-S
         TypeError
     );
 
-    // Oversized local files (> maxBytes) are skipped before content is nulled
+    // Oversized local files (> maxBytes) are refused even in apply: true mode
     const oversizedBuf = Buffer.from('0123456789ABCDEF');
     const oversizedSha = hashContent(oversizedBuf);
     await fs.writeFile(path.join(repoDir, 'big.js'), oversizedBuf);
     const bigRes = await migrateEligibleBlobs({
+        apply: true,
         maxBytes: 8,
         projectsRoot,
         monorepoRoot: tmpDir,
@@ -112,18 +114,63 @@ test('P0-01: migrate_to_pointer defaults to dry-run and converts only matching-S
         connectFn: async () => { throw new Error('oversized must not connect'); }
     });
     assert.strictEqual(bigRes.skippedOversized, 1);
+    assert.strictEqual(bigRes.migrated, 0);
+    assert.strictEqual(bigRes.freedBytes, 0);
 
-    // Verify RETURNING id drives freedBytes accurately (0 freed when concurrent writer won)
+    // Invalid maxBytes values must throw TypeError
+    for (const badMax of [Number.NaN, Number.POSITIVE_INFINITY, -1, 100 * 1024 * 1024]) {
+        await assert.rejects(
+            () => migrateEligibleBlobs({ maxBytes: badMax, queryFn: async () => ({ rows: [] }) }),
+            TypeError
+        );
+    }
+
+    // Late NUL byte beyond 1024 bytes must be treated as binary (no convert_from call)
+    const lateNulBuf = Buffer.concat([Buffer.alloc(1024, 0x61), Buffer.from([0x00, 0x62])]);
+    const lateNulSha = hashContent(lateNulBuf);
+    await fs.writeFile(path.join(repoDir, 'latenul.bin'), lateNulBuf);
+    const lateNulSql = [];
+    const lateNulRes = await migrateEligibleBlobs({
+        apply: true,
+        projectsRoot,
+        monorepoRoot: tmpDir,
+        queryFn: async () => ({
+            rows: [{ id: lateNulSha, repository_id: 1, repo_name: 'demo-repo', file_path: 'latenul.bin', file_name: 'latenul.bin', storage_mode: 'full', content_size: lateNulBuf.length }]
+        }),
+        connectFn: async () => ({
+            query: async (sql, params) => {
+                lateNulSql.push(sql);
+                if (sql.includes('UPDATE blobs')) return { rows: [{ id: params[0] }], rowCount: 1 };
+                return { rows: [] };
+            },
+            release: () => {}
+        })
+    });
+    assert.strictEqual(lateNulRes.migrated, 1);
+    assert.ok(lateNulSql.filter((s) => s.includes('UPDATE blobs')).every((s) => !s.includes('convert_from')), 'Late-NUL file must not invoke convert_from');
+
+    // Verify RETURNING id drives freedBytes accurately AND UPDATE executes with exact (id, repo, path) params
+    let lostRaceUpdates = 0;
+    let capturedLostParams = null;
     const lostRace = await migrateEligibleBlobs({
         apply: true,
         projectsRoot,
         monorepoRoot: tmpDir,
         queryFn: async () => ({ rows: [rows[0]] }),
         connectFn: async () => ({
-            query: async (sql) => (sql.includes('UPDATE blobs') ? { rows: [], rowCount: 0 } : { rows: [] }),
+            query: async (sql, params) => {
+                if (sql.includes('UPDATE blobs')) {
+                    lostRaceUpdates++;
+                    capturedLostParams = params;
+                    return { rows: [], rowCount: 0 };
+                }
+                return { rows: [] };
+            },
             release: () => {}
         })
     });
+    assert.strictEqual(lostRaceUpdates, 1);
+    assert.deepStrictEqual(capturedLostParams, [matchSha, 1, 'match.js']);
     assert.strictEqual(lostRace.migrated, 0);
     assert.strictEqual(lostRace.freedBytes, 0);
 
@@ -165,12 +212,14 @@ test('P0-02: migrate_to_1024 locks table before check, no-ops on vector(1024), a
     assert.match(executed[1], /LOCK TABLE blobs IN ACCESS EXCLUSIVE MODE/i);
     assert.ok(executed.every((s) => !/\b(DROP|ALTER)\b/i.test(s)));
 
-    // Truthy non-boolean force: 'false' must still refuse to drop populated vectors
+    // Truthy non-boolean force: 'false' must still refuse to drop populated vectors and roll back cleanly
+    const refusedOps = [];
     await assert.rejects(
         () => migrateVectorColumn({
             force: 'false',
             client: {
                 query: async (sql) => {
+                    refusedOps.push(sql);
                     if (sql.includes('pg_attribute')) return { rows: [{ col_type: 'vector(1536)' }] };
                     if (sql.includes('count(*)')) return { rows: [{ cnt: 12 }] };
                     return { rows: [] };
@@ -179,6 +228,8 @@ test('P0-02: migrate_to_1024 locks table before check, no-ops on vector(1024), a
         }),
         /Refusing to drop/i
     );
+    assert.ok(refusedOps.every((s) => !/\b(DROP|ALTER)\b/i.test(s)), 'Refused migration must not execute DROP/ALTER');
+    assert.ok(refusedOps.includes('ROLLBACK'), 'Refused migration must roll back transaction');
 });
 
 test('P0-04: searchBlobs, searchSymbols, getSymbolsForBlob, and getSymbolGraph suppress sensitive paths', async () => {
@@ -237,32 +288,48 @@ test('P1-02: buildHomelabTagQuery executes latest-per-file BEFORE size filter, s
     const newBlob = `newb${Date.now()}`.padEnd(40, '0').slice(0, 40);
 
     try {
+        // Positive control: older eligible revision IS returned before newer oversized revision arrives
         await pool.query(
             `INSERT INTO blobs (id, repository_id, size, storage_mode, file_name, file_path, summary, last_seen_at)
-             VALUES
-               ($1, $3, 500, 'pointer', 'growing.js', 'src/growing.js', NULL, NOW() - INTERVAL '1 day'),
-               ($2, $3, 60000, 'pointer', 'growing.js', 'src/growing.js', NULL, NOW())`,
-            [oldBlob, newBlob, repoId]
+             VALUES ($1, $2, 500, 'pointer', 'growing.js', 'src/growing.js', NULL, NOW() - INTERVAL '1 day')`,
+            [oldBlob, repoId]
         );
         const { queryText, params } = buildHomelabTagQuery({ repoFilter: repoName });
-        const qRes = await pool.query(queryText, params);
-        assert.strictEqual(qRes.rows.length, 0, 'Older smaller revision must not be selected when newer revision is >= 50000 bytes');
+        const beforeRes = await pool.query(queryText, params);
+        assert.strictEqual(beforeRes.rows.length, 1, 'Older eligible revision must be selected when it is latest');
+        assert.strictEqual(beforeRes.rows[0].id, oldBlob);
+
+        await pool.query(
+            `INSERT INTO blobs (id, repository_id, size, storage_mode, file_name, file_path, summary, last_seen_at)
+             VALUES ($1, $2, 60000, 'pointer', 'growing.js', 'src/growing.js', NULL, NOW())`,
+            [newBlob, repoId]
+        );
+        const afterRes = await pool.query(queryText, params);
+        assert.strictEqual(afterRes.rows.length, 0, 'Older smaller revision must not be selected when newer revision is >= 50000 bytes');
     } finally {
         await pool.query(`DELETE FROM repositories WHERE id = $1`, [repoId]);
     }
 
-    // Streaming SHA-1 over file > prefix limit catches tail modification
+    // Streaming SHA-1 over file > prefix limit catches tail modification AND rejects file growth
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-stream-'));
     const bigFile = path.join(tmpDir, 'big.js');
-    const fullBytes = Buffer.alloc(200 * 1024, 'a');
-    fullBytes[fullBytes.length - 1] = 0x62; // 'b' at tail beyond 128 KiB prefix
-    const expectedSha = hashContent(fullBytes);
-    await fs.writeFile(bigFile, fullBytes);
+    const origBytes = Buffer.alloc(200 * 1024, 'a');
+    const origSha = hashContent(origBytes);
+    const modifiedBytes = Buffer.from(origBytes);
+    modifiedBytes[modifiedBytes.length - 1] = 0x62; // 'b' at tail beyond 128 KiB prefix
+    await fs.writeFile(bigFile, modifiedBytes);
     const handle = await fs.open(bigFile, 'r');
     try {
-        const { prefix, sha } = await readPrefixAndHashHandle(handle, fullBytes.length, 128 * 1024);
+        const { prefix, sha } = await readPrefixAndHashHandle(handle, modifiedBytes.length, 128 * 1024);
         assert.strictEqual(prefix.length, 128 * 1024);
-        assert.strictEqual(sha, expectedSha);
+        assert.deepStrictEqual(prefix, origBytes.subarray(0, 128 * 1024));
+        assert.notStrictEqual(sha, origSha, 'Tail edit beyond 128 KiB prefix must change streaming SHA-1');
+
+        // Small file reported size < actual bytes must reject immediately
+        await assert.rejects(
+            () => readPrefixAndHashHandle(handle, 1, 2),
+            /grew while hashing/i
+        );
     } finally {
         await handle.close();
         await fs.rm(tmpDir, { recursive: true, force: true });
@@ -401,14 +468,15 @@ test('P1-11 & P2-07: packaging allowlist includes config/, Dockerfile copies lib
     );
 });
 
-test('P2-03: extractHybridSymbolsAndImports extracts compact/combined ES imports, ignores template literals, and merges duplicate target symbols', () => {
+test('P2-03: extractHybridSymbolsAndImports tokenizes compact/namespace/quote-safe imports and ignores strings/nested templates', () => {
     const src = [
         "import DefaultMod, { alpha, beta as betaAlias } from './mod.js';",
         "import { gamma } from './mod.js';",
         'import D,{x}from"compact-mod";',
-        'const tpl = `',
-        'import Fake, { nope } from "fake-template-mod";',
-        '`;'
+        'import N,*as ns from "ns-mod";',
+        'import Q,{y}from "it\'s";',
+        'const fakeStr = ";import D,{x}from \'fake-str-mod\'";',
+        'const tpl = `outer ${`import Fake, { nope } from "nested-fake-mod";`}`;'
     ].join('\n');
     const res = extractHybridSymbolsAndImports(src, 'src/example.js');
     const modEdges = res.imports.filter((i) => i.targetPath === './mod.js');
@@ -417,9 +485,44 @@ test('P2-03: extractHybridSymbolsAndImports extracts compact/combined ES imports
         assert.ok(modEdges[0].symbols.includes(sym), `Expected symbol '${sym}' in ${JSON.stringify(modEdges[0].symbols)}`);
     }
     const compactEdge = res.imports.find((i) => i.targetPath === 'compact-mod');
-    assert.ok(compactEdge, 'Compact combined import must be extracted');
+    assert.ok(compactEdge);
     assert.deepStrictEqual(compactEdge.symbols, ['D', 'x']);
-    assert.ok(!res.imports.some((i) => i.targetPath === 'fake-template-mod'), 'Imports inside template literals must be ignored');
+
+    const nsEdge = res.imports.find((i) => i.targetPath === 'ns-mod');
+    assert.ok(nsEdge, 'Compact namespace import must be extracted');
+    assert.deepStrictEqual(nsEdge.symbols, ['N', 'ns']);
+
+    const quoteEdge = res.imports.find((i) => i.targetPath === "it's");
+    assert.ok(quoteEdge, 'Double-quoted specifier containing apostrophe must not truncate');
+    assert.deepStrictEqual(quoteEdge.symbols, ['Q', 'y']);
+
+    assert.ok(!res.imports.some((i) => i.targetPath === 'fake-str-mod'), 'Imports inside string literals must be ignored');
+    assert.ok(!res.imports.some((i) => i.targetPath === 'nested-fake-mod'), 'Imports inside nested template literals must be ignored');
+});
+
+test('R2: import_github populateSymbolsAndEdges preserves duplicate-content sibling path symbols and edges', async () => {
+    const repoRes = await pool.query(`INSERT INTO repositories (name, description) VALUES ($1, 'Dup SHA test') RETURNING id`, [`astra-dupsha-${Date.now()}`]);
+    const repoId = repoRes.rows[0].id;
+    const sharedSha = `dups${Date.now()}`.padEnd(40, '0').slice(0, 40);
+
+    try {
+        await pool.query(
+            `INSERT INTO blobs (id, repository_id, size, storage_mode, file_name, file_path) VALUES ($1, $2, 20, 'direct', 'a.js', 'src/a.js')`,
+            [sharedSha, repoId]
+        );
+        const syms = [{ name: 'sharedFn', type: 'function', startLine: 1, endLine: 2, signature: 'function sharedFn()', content: 'function sharedFn() {}' }];
+        const imps = [{ targetPath: './util.js', relation: 'imports', symbols: ['u'] }];
+
+        await importPopulateSymbolsAndEdges(sharedSha, repoId, 'src/a.js', syms, imps);
+        await importPopulateSymbolsAndEdges(sharedSha, repoId, 'src/b.js', syms, imps);
+
+        const symRows = await pool.query(`SELECT file_path FROM code_symbols WHERE repository_id = $1 ORDER BY file_path`, [repoId]);
+        const edgeRows = await pool.query(`SELECT source_path FROM code_symbol_edges WHERE repository_id = $1 ORDER BY source_path`, [repoId]);
+        assert.deepStrictEqual(symRows.rows.map((r) => r.file_path), ['src/a.js', 'src/b.js']);
+        assert.deepStrictEqual(edgeRows.rows.map((r) => r.source_path), ['src/a.js', 'src/b.js']);
+    } finally {
+        await pool.query(`DELETE FROM repositories WHERE id = $1`, [repoId]);
+    }
 });
 
 test('P2-05: MCP krusch_git_read_blob enforces repository_id when blob_id is supplied', async () => {

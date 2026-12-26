@@ -969,6 +969,70 @@ test('sync_to_pg preserves existing verified summaries on re-embed and scopes sy
     }
 });
 
+test('escalateWithSecondChair waits through premature D3 wakeups and gets Q4 before queued verifiers', async () => {
+    let releaseQ4Verify;
+    const q4VerifyGate = new Promise((r) => { releaseQ4Verify = r; });
+    let releaseD3;
+    const d3Gate = new Promise((r) => { releaseD3 = r; });
+    let q4ChatCalls = 0;
+
+    const fakeFetch = async (url) => {
+        const u = String(url);
+        if (u.includes('/slots')) {
+            return { ok: true, json: async () => [{ is_processing: false }] };
+        }
+        if (u.includes('/v1/chat/completions')) {
+            q4ChatCalls++;
+            if (q4ChatCalls === 1) {
+                await q4VerifyGate;
+                return { ok: true, json: async () => ({ choices: [{ message: { content: '{"verdict":"approve","grounded":0.95}' } }] }) };
+            }
+            return { ok: true, json: async () => ({ choices: [{ message: { content: '{"summary":"Rescued helper","tags":["helper","util"]}' } }] }) };
+        }
+        if (u.includes('/v1/systemone')) {
+            await d3Gate;
+            return {
+                ok: true,
+                json: async () => ({
+                    outputs: {
+                        verdict: { probabilities: { approve: 0.96, deny: 0.04 } }
+                    }
+                })
+            };
+        }
+        throw new Error(`Unexpected URL: ${u}`);
+    };
+
+    const verifier = createChairVerifierPool({
+        systemOne: { enabled: true, endpoint: 'http://sys1.test:18080', model: 'vllm-d3', minApproveProb: 0.7, minGroundedProb: 0.7 },
+        secondChair: { enabled: true, endpoint: 'http://chair2.test:18080', model: 'qwen4', minGroundedProb: 0.7 },
+        yieldBackoffMs: 0,
+        fetchImpl: fakeFetch
+    });
+
+    // 1. Occupy Q4 with a verify call and D3 with another verify call
+    const pQ4 = verifier.verify({ content: 'const a = 1;', fileName: 'a.js', summary: 'A', tags: ['a'] });
+    await new Promise((r) => setTimeout(r, 15));
+    const pD3 = verifier.verify({ content: 'const b = 2;', fileName: 'b.js', summary: 'B', tags: ['b'] });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 2. Start escalation while BOTH Q4 and D3 are in-flight
+    const pEsc = verifier.escalateWithSecondChair({ content: 'const c = 3;', fileName: 'c.js' });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 3. Complete D3 FIRST — triggers wakeAllWaiters() while q4InFlight is still true
+    releaseD3();
+    await pD3;
+    await new Promise((r) => setTimeout(r, 15));
+
+    // 4. Now complete Q4 — escalation must still be waiting and win Q4 cleanly
+    releaseQ4Verify();
+    const [, escResult] = await Promise.all([pQ4, pEsc]);
+    assert.ok(escResult, 'escalateWithSecondChair must survive premature D3 wakeups and acquire Q4');
+    assert.strictEqual(escResult.summary, 'Rescued helper');
+    assert.strictEqual(verifier.stats().secondChairEscalations, 1);
+});
+
 after(async () => {
     await pool.end();
 });

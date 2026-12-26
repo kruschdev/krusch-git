@@ -618,6 +618,7 @@ export function createChairVerifierPool({
     const q4Enabled = Boolean(secondChair?.enabled);
     let q4InFlight = false;
     let d3InFlight = false;
+    let q4EscalatorsWaiting = 0;
     let q4CooldownUntil = 0;
     let q4YieldUntil = 0;
     const waiters = [];
@@ -675,9 +676,21 @@ export function createChairVerifierPool({
         } = {}) {
             if (!q4Enabled || !sysEnabled) return null;
             if (Date.now() < q4CooldownUntil || Date.now() < q4YieldUntil) return null;
+            const deadline = Date.now() + 5_000;
             if (q4InFlight) {
-                await waitForSlot(5_000);
-                if (q4InFlight || Date.now() < q4CooldownUntil || Date.now() < q4YieldUntil) return null;
+                q4EscalatorsWaiting++;
+                try {
+                    while (q4InFlight) {
+                        const now = Date.now();
+                        if (now < q4CooldownUntil || now < q4YieldUntil || now >= deadline) {
+                            return null;
+                        }
+                        await waitForSlot(Math.max(25, deadline - now));
+                    }
+                } finally {
+                    q4EscalatorsWaiting--;
+                }
+                if (Date.now() < q4CooldownUntil || Date.now() < q4YieldUntil) return null;
             }
             q4InFlight = true;
             try {
@@ -728,7 +741,7 @@ export function createChairVerifierPool({
             let triedQ4 = false;
             while (true) {
                 const now = Date.now();
-                const q4Eligible = !forceFirstChair && q4Enabled && !triedQ4 && !q4InFlight && now >= q4CooldownUntil && now >= q4YieldUntil;
+                const q4Eligible = !forceFirstChair && q4Enabled && !triedQ4 && !q4InFlight && q4EscalatorsWaiting === 0 && now >= q4CooldownUntil && now >= q4YieldUntil;
                 if (q4Eligible) {
                     triedQ4 = true;
                     q4InFlight = true;
