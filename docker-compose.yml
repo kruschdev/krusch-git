@@ -2,11 +2,12 @@ services:
   app:
     build: .
     ports:
-      - "4890:4890"
+      - "127.0.0.1:4890:4890"
     env_file:
       - .env
     environment:
       - NODE_ENV=development
+      - HOST=0.0.0.0
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

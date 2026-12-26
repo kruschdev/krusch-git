@@ -758,21 +758,15 @@ export function createChairVerifierPool({
                             counters.secondChairYielded++;
                             q4YieldUntil = Date.now() + yieldBackoffMs;
                             if (!sysEnabled) {
-                                const res = await verifyTagCandidateWithSecondChair({
-                                    ...candidate,
-                                    endpoint: secondChair.endpoint,
-                                    model: secondChair.model,
-                                    minGroundedProb: secondChair.minGroundedProb,
-                                    timeoutMs: candidate.timeoutMs,
-                                    fetchImpl
-                                });
-                                if (res.reason !== 'second_chair_error') {
-                                    counters.secondChair++;
-                                } else {
-                                    q4CooldownUntil = Date.now() + cooldownMs;
-                                    counters.secondChairFallbacks++;
-                                }
-                                return res;
+                                return {
+                                    approved: false,
+                                    choice: 'deny',
+                                    approveProb: 0,
+                                    denyProb: 0,
+                                    groundedProb: 0,
+                                    reason: 'second_chair_busy',
+                                    verifierChair: null
+                                };
                             }
                             retryWithOtherChair = true;
                         }

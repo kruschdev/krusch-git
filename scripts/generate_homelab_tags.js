@@ -17,6 +17,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { pool } from '../db/pool.js';
+import { hashContent } from '../lib/hash.js';
 import {
     resolveTagModel,
     resolveTagHost,
@@ -87,14 +88,14 @@ export function buildHomelabTagQuery({ repoFilter = null, limit = null } = {}) {
             FROM blobs b
             JOIN repositories r ON b.repository_id = r.id
             WHERE b.file_path IS NOT NULL
-              AND b.file_name ~ '\\.(js|ts|jsx|tsx|py|sql|sh)$'
-              AND b.size >= 40
-              AND b.size < 50000${repoClause}
+              AND b.file_name ~ '\\.(js|ts|jsx|tsx|py|sql|sh)$'${repoClause}
             ORDER BY b.repository_id, b.file_path, COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST, b.id DESC
         )
         SELECT b.id, b.file_name, b.file_path, b.size, b.repo_name
         FROM latest_blobs b
-        WHERE (
+        WHERE b.size >= 40
+          AND b.size < 50000
+          AND (
             b.summary IS NULL
             OR b.summary LIKE E'%\\n%'
             OR b.summary ~ '^(#!/|import |export |const |let |var |function |class |from |def |//|/\\*|#|\\{|\\[)'
@@ -237,7 +238,17 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
                         content = '';
                     } else {
                         const { bytesRead } = await handle.read(buf, 0, bytesToRead, 0);
-                        content = buf.subarray(0, bytesRead).toString('utf-8');
+                        const slice = buf.subarray(0, bytesRead);
+                        if (
+                            stat.size <= MAX_TAG_READ_BYTES &&
+                            /^[0-9a-f]{40}$/i.test(String(blob.id || '')) &&
+                            hashContent(slice) !== String(blob.id).toLowerCase()
+                        ) {
+                            console.warn(`[Tagger] Skipping stale blob ${blob.repo_name}/${blob.file_path}: disk SHA-1 mismatch`);
+                            skipped++;
+                            continue;
+                        }
+                        content = slice.toString('utf-8');
                     }
                 } finally {
                     await handle.close();
@@ -421,8 +432,11 @@ async function main() {
         return;
     }
 
-    await processBlobs(result.rows, verifier, activeConcurrency);
+    const stats = await processBlobs(result.rows, verifier, activeConcurrency);
     await pool.end();
+    if (stats.failed > 0) {
+        process.exitCode = 1;
+    }
 }
 
 const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

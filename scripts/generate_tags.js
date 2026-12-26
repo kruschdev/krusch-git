@@ -18,6 +18,7 @@ import {
     resolveTagModel,
     resolveTagHost,
     resolveSystemOneConfig,
+    resolveSecondChairConfig,
     probeOllamaModel,
     probeSystemOne,
     createChairVerifierPool,
@@ -152,6 +153,7 @@ async function main() {
     const projectFilter = projectFlag ? projectFlag.split('=')[1] : null;
     const allExternal = args.includes('--all-external');
     const noVerify = args.includes('--no-verify');
+    const noSecondChair = args.includes('--no-second-chair');
     const limitFlag = args.find(a => a.startsWith('--limit='));
     let limit = null;
     if (limitFlag !== undefined) {
@@ -165,7 +167,7 @@ async function main() {
     }
 
     if (!projectFilter && !allExternal) {
-        console.log('\nUsage: --project=NAME or --all-external [--limit=N] [--no-verify]');
+        console.log('\nUsage: --project=NAME or --all-external [--limit=N] [--no-verify] [--no-second-chair]');
         console.log('Available:', [...EXTERNAL_REPOS].join(', '));
         await pool.end();
         return;
@@ -188,10 +190,12 @@ async function main() {
     }
     console.log(`Ollama: connected ✓ (${MODEL})`);
 
-    // Configure optional 1st Chair System-1 approve/deny classifier gate
+    // Configure optional 1st Chair System-1 + idle-aware 2nd Chair Qwen4 verifier pool
     const sysOne = resolveSystemOneConfig();
+    const secondChair = resolveSecondChairConfig();
     const effectiveMode = noVerify ? 'off' : sysOne.mode;
     let systemOneCfg = { enabled: false };
+    let secondChairCfg = { enabled: false };
     if (effectiveMode !== 'off') {
         const sysOneProbe = await probeSystemOne(sysOne.endpoint, sysOne.model);
         if (sysOneProbe.reachable && sysOneProbe.hasModel) {
@@ -211,14 +215,32 @@ async function main() {
                 console.error(`System-1 classifier required (TAG_VERIFY_SYSTEM_ONE=strict) but unavailable at ${sysOne.endpoint}: ${detail}`);
                 process.exit(1);
             }
-            console.warn(`System-1 classifier unavailable at ${sysOne.endpoint} (${detail}); continuing unverified.`);
+            console.warn(`System-1 classifier unavailable at ${sysOne.endpoint} (${detail}); continuing without D3.`);
+        }
+
+        if (!noSecondChair && secondChair.mode !== 'off') {
+            const q4Probe = await probeSystemOne(secondChair.endpoint, secondChair.model);
+            if (q4Probe.reachable && q4Probe.hasModel) {
+                secondChairCfg = {
+                    enabled: true,
+                    endpoint: secondChair.endpoint,
+                    model: secondChair.model,
+                    minGroundedProb: secondChair.minGroundedProb
+                };
+                console.log(`2nd Chair Verifier: ${secondChair.model} @ ${secondChair.endpoint} ✓ (idle-aware)`);
+            } else {
+                const detail = !q4Probe.reachable
+                    ? q4Probe.error
+                    : `model '${secondChair.model}' not loaded (found: ${q4Probe.models.join(', ') || 'none'})`;
+                console.warn(`2nd Chair verifier unavailable at ${secondChair.endpoint} (${detail}); ${systemOneCfg.enabled ? 'continuing with D3 only.' : 'continuing unverified.'}`);
+            }
         }
     } else {
         console.log('System-1 Classifier: DISABLED');
     }
 
-    const verifier = systemOneCfg.enabled
-        ? createChairVerifierPool({ systemOne: systemOneCfg })
+    const verifier = (systemOneCfg.enabled || secondChairCfg.enabled)
+        ? createChairVerifierPool({ systemOne: systemOneCfg, secondChair: secondChairCfg })
         : { enabled: false };
 
     // Query blobs that have content but no summary
@@ -263,8 +285,11 @@ async function main() {
         return;
     }
 
-    await processBatch(result.rows, verifier);
+    const stats = await processBatch(result.rows, verifier);
     await pool.end();
+    if (stats.failed > 0) {
+        process.exitCode = 1;
+    }
 }
 
 const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

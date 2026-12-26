@@ -91,7 +91,8 @@ const dbUrlConfig = hasValidDbUrl ? parseDatabaseUrl(rawDbUrl) : {};
 export const config = {
     ...baseConfig,
     server: {
-        port: parsePort(envOr('PORT', baseConfig.server?.port, 4890), 4890)
+        host: envOr('HOST', baseConfig.server?.host, '127.0.0.1'),
+    port: parsePort(envOr('PORT', baseConfig.server?.port, 4890), 4890)
     },
     db: {
         connectionString: hasValidDbUrl ? rawDbUrl : undefined,

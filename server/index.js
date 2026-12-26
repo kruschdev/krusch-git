@@ -53,7 +53,7 @@ function isLoopbackAddress(addr) {
     return addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
 }
 
-function isAuthorizedWrite(req) {
+function isAuthorizedRequest(req) {
     const configuredKey = process.env.KRUSCH_GIT_API_KEY || process.env.API_KEY;
     const rawApiKeyHeader = req.headers['x-api-key'];
     const rawAuthHeader = req.headers.authorization;
@@ -149,6 +149,17 @@ app.get('/api/config', (req, res) => {
     res.json({ ai: { embedModel: config.ai.embedModel } });
 });
 
+// Protect all other /api endpoints (reads and writes) behind loopback or API key auth
+app.use('/api', (req, res, next) => {
+    if (req.path === '/health' || req.path === '/config') {
+        return next();
+    }
+    if (!isAuthorizedRequest(req)) {
+        return res.status(403).json({ error: 'Forbidden: loopback connection or valid API key required' });
+    }
+    return next();
+});
+
 app.get('/api/repos', async (req, res, next) => {
     try {
         const repos = await git.getRepositories();
@@ -160,7 +171,7 @@ app.get('/api/repos', async (req, res, next) => {
 
 app.post('/api/repos', async (req, res, next) => {
     try {
-        if (!isAuthorizedWrite(req)) {
+        if (!isAuthorizedRequest(req)) {
             return res.status(403).json({ error: 'Forbidden: loopback connection or valid API key required' });
         }
         const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
@@ -445,8 +456,8 @@ async function main() {
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
     await verifyDatabase();
-    httpServer = app.listen(config.server.port, () => {
-        console.log(`PG-Git API running on port ${config.server.port}`);
+    httpServer = app.listen(config.server.port, config.server.host, () => {
+        console.log(`PG-Git API running on http://${config.server.host}:${config.server.port}`);
     });
 }
 

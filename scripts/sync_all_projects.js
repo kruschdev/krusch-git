@@ -195,6 +195,9 @@ Environment Variables:
 
     await pool.end();
     console.log(`\n✅ Batch sync complete! (${results.success} succeeded, ${results.failed} failed)`);
+    if (results.failed > 0) {
+        process.exitCode = 1;
+    }
 }
 
 main().catch(err => {

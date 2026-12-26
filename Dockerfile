@@ -15,7 +15,9 @@ COPY package*.json ./
 RUN npm install --production
 COPY server/ ./server/
 COPY db/ ./db/
-COPY config.js config.json ./
+COPY lib/ ./lib/
+COPY config/ ./config/
+COPY config.js ./
 COPY --from=client-builder /app/client/dist ./client/dist
 
 ENV NODE_ENV=production
