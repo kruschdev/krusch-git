@@ -33,6 +33,29 @@ function escapesRoot(relPath) {
     return relPath === '..' || relPath.startsWith('..' + path.sep) || path.isAbsolute(relPath);
 }
 
+export function isSensitiveRepoPath(filePath) {
+    const normalized = String(filePath || '').replace(/\\/g, '/');
+    const segments = normalized.split('/').filter(Boolean);
+    for (const seg of segments) {
+        const lower = seg.toLowerCase();
+        if (
+            lower === '.env' ||
+            lower.startsWith('.env.') ||
+            lower.endsWith('.env') ||
+            lower === '.git' ||
+            lower === '.credentials' ||
+            lower === '.secrets' ||
+            lower === 'id_rsa' ||
+            lower === 'id_ed25519' ||
+            lower.endsWith('.pem') ||
+            lower.endsWith('.key')
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function escapeIlike(value) {
     return String(value).replace(/[\\%_]/g, '\\$&');
 }
@@ -97,7 +120,15 @@ export async function getBlob(blobId, queryFn = query) {
 
 export async function resolveBlobContent(blob) {
     if (!blob) return null;
-    
+
+    if (
+        (blob.file_path && isSensitiveRepoPath(blob.file_path)) ||
+        (blob.file_name && isSensitiveRepoPath(blob.file_name))
+    ) {
+        console.error(`[resolveBlobContent] Blocked sensitive file path for blob ${blob.id}`);
+        return null;
+    }
+
     if (blob.storage_mode !== 'pointer') {
         return blob.content;
     }
@@ -165,12 +196,15 @@ export async function resolveBlobContent(blob) {
             return null;
         }
 
-        // Symlink dereference verification: realpath must also remain strictly inside realBaseDir
+        // Symlink dereference verification: realpath must also remain strictly inside realBaseDir and non-sensitive
         const realBaseDir = await fs.realpath(baseDir);
         const realTarget = await fs.realpath(targetPath);
         const relReal = path.relative(realBaseDir, realTarget);
         if (escapesRoot(relReal) || relReal === '') {
             throw new Error(`Symlink traversal detected: ${realTarget} points outside ${realBaseDir}`);
+        }
+        if (isSensitiveRepoPath(relReal)) {
+            throw new Error(`Symlink resolves to sensitive file path: ${relReal}`);
         }
 
         return await readFileBounded(realTarget, MAX_BLOB_READ_BYTES);

@@ -200,15 +200,48 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
             }
 
             let content = '';
+            const MAX_TAG_READ_BYTES = 128 * 1024;
             try {
+                const isSensitive = (p) => String(p || '').replace(/\\/g, '/').split('/').some((seg) => {
+                    const lower = seg.toLowerCase();
+                    return (
+                        lower === '.env' ||
+                        lower.startsWith('.env.') ||
+                        lower.endsWith('.env') ||
+                        lower === '.git' ||
+                        lower === '.credentials' ||
+                        lower === '.secrets' ||
+                        lower === 'id_rsa' ||
+                        lower === 'id_ed25519' ||
+                        lower.endsWith('.pem') ||
+                        lower.endsWith('.key')
+                    );
+                });
                 const realBaseDir = await fs.realpath(baseDir);
                 const realFullPath = await fs.realpath(fullPath);
                 const relReal = path.relative(realBaseDir, realFullPath);
-                if (relReal === '..' || relReal.startsWith('..' + path.sep) || path.isAbsolute(relReal) || relReal === '') {
+                if (relReal === '..' || relReal.startsWith('..' + path.sep) || path.isAbsolute(relReal) || relReal === '' || isSensitive(relReal)) {
                     skipped++;
                     continue;
                 }
-                content = await fs.readFile(realFullPath, 'utf-8');
+                const stat = await fs.stat(realFullPath);
+                if (!stat.isFile()) {
+                    skipped++;
+                    continue;
+                }
+                const bytesToRead = Math.min(stat.size, MAX_TAG_READ_BYTES);
+                const handle = await fs.open(realFullPath, 'r');
+                try {
+                    const buf = Buffer.allocUnsafe(bytesToRead);
+                    if (bytesToRead === 0) {
+                        content = '';
+                    } else {
+                        const { bytesRead } = await handle.read(buf, 0, bytesToRead, 0);
+                        content = buf.subarray(0, bytesRead).toString('utf-8');
+                    }
+                } finally {
+                    await handle.close();
+                }
             } catch (err) {
                 console.warn(`[Tagger] Skipping unreadable file ${blob.repo_name}/${blob.file_path}: ${err.message}`);
                 skipped++;

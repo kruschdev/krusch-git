@@ -222,6 +222,9 @@ app.get('/api/blobs/:id', async (req, res, next) => {
         if (!blob) {
             return res.status(404).json({ error: 'Blob not found' });
         }
+        if ((blob.file_path && git.isSensitiveRepoPath(blob.file_path)) || (blob.file_name && git.isSensitiveRepoPath(blob.file_name))) {
+            return res.status(403).json({ error: 'Forbidden: sensitive file path' });
+        }
         const buffer = await git.resolveBlobContent(blob);
         let isBinary = false;
         let content = '';

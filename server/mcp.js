@@ -17,7 +17,8 @@ import {
     searchSymbols,
     getSymbolsForBlob,
     getSymbolGraph,
-    resolveBlobContent
+    resolveBlobContent,
+    isSensitiveRepoPath
 } from './git-engine.js';
 
 import { getEmbedding, PRIORITY } from '../lib/embedding.js';
@@ -41,29 +42,6 @@ function escapesRoot(relPath) {
 
 function escapeIlike(value) {
     return String(value).replace(/[\\%_]/g, '\\$&');
-}
-
-function isSensitiveRepoPath(filePath) {
-    const normalized = String(filePath || '').replace(/\\/g, '/');
-    const segments = normalized.split('/').filter(Boolean);
-    for (const seg of segments) {
-        const lower = seg.toLowerCase();
-        if (
-            lower === '.env' ||
-            lower.startsWith('.env.') ||
-            lower.endsWith('.env') ||
-            lower === '.git' ||
-            lower === '.credentials' ||
-            lower === '.secrets' ||
-            lower === 'id_rsa' ||
-            lower === 'id_ed25519' ||
-            lower.endsWith('.pem') ||
-            lower.endsWith('.key')
-        ) {
-            return true;
-        }
-    }
-    return false;
 }
 
 function formatEdgeSymbols(symbols) {
@@ -225,9 +203,16 @@ const { defineMcpTool, registerMcpHandlers, createMcpServer } = await loadMcpToo
 // Helper to resolve repository name/alias to integer ID
 async function resolveRepoId(repoParam, repoIdParam) {
     if (repoIdParam !== undefined && repoIdParam !== null) {
-        const parsed = Number(repoIdParam);
-        if (Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_INT4) {
-            return parsed;
+        if (typeof repoIdParam === 'number') {
+            return (Number.isInteger(repoIdParam) && repoIdParam >= 1 && repoIdParam <= MAX_INT4)
+                ? repoIdParam
+                : null;
+        }
+        if (typeof repoIdParam === 'string' && /^\d+$/.test(repoIdParam.trim())) {
+            const parsed = Number(repoIdParam.trim());
+            return (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= MAX_INT4)
+                ? parsed
+                : null;
         }
         return null;
     }
@@ -476,9 +461,6 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
 
             if (blob_id) {
                 blob = await getBlob(blob_id);
-                if (blob && blob.file_path && isSensitiveRepoPath(blob.file_path)) {
-                    throw new McpError(ErrorCode.InvalidParams, `Access denied: sensitive file path '${blob.file_path}' is blocked.`);
-                }
             } else if (cleanFilePath) {
                 const repoParam = repo || project;
                 const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
@@ -497,6 +479,10 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                         blob = blobRes.rows[0];
                     }
                 }
+            }
+
+            if (blob && ((blob.file_path && isSensitiveRepoPath(blob.file_path)) || (blob.file_name && isSensitiveRepoPath(blob.file_name)))) {
+                throw new McpError(ErrorCode.InvalidParams, `Access denied: sensitive file path is blocked.`);
             }
 
             // Direct filesystem fallback if unindexed or pointer resolution needs local disk
@@ -558,6 +544,9 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                             const relReal = path.relative(realBaseDir, realPath);
                             if (escapesRoot(relReal) || relReal === '') {
                                 throw new McpError(ErrorCode.InvalidParams, `Access denied: symlink points outside repository.`);
+                            }
+                            if (isSensitiveRepoPath(relReal)) {
+                                throw new McpError(ErrorCode.InvalidParams, `Access denied: symlink resolves to sensitive file path.`);
                             }
 
                             const buffer = await readFileBounded(realPath, MAX_BLOB_READ_BYTES);

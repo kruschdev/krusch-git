@@ -10,7 +10,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 
 import { app } from '../server/index.js';
 import { server as mcpServer } from '../server/mcp.js';
-import { searchBlobs } from '../server/git-engine.js';
+import { searchBlobs, resolveBlobContent } from '../server/git-engine.js';
 import { parseDatabaseUrl } from '../config.js';
 import { pool } from '../db/pool.js';
 import { isEmbeddable, EMBEDDING_DIM } from '../lib/embedding.js';
@@ -26,7 +26,8 @@ import {
     resolveImportTargetDocId,
     isHydraGitEnabled,
     syncFileAstToHydraDb,
-    searchHydraCodeBlobs
+    searchHydraCodeBlobs,
+    getHydraSymbolGraph
 } from '../lib/hydradb-bridge.js';
 
 const execFileAsync = promisify(execFile);
@@ -314,6 +315,123 @@ test('Audit Batch 3: bin/cli.js supports --help and --version cleanly', async ()
 
     const verRes = await execFileAsync(process.execPath, [cliPath, '--version'], { timeout: 5000 });
     assert.strictEqual(verRes.stdout.trim(), '1.2.4');
+});
+
+test('Audit Delta: sensitive blob guards, DB file_name bypass, boolean repo_id, HydraDB metadata fallback, and invalid DATABASE_URL', async () => {
+    // 1. resolveBlobContent rejects sensitive file_path and file_name
+    const sensPathRes = await resolveBlobContent({
+        id: 'sens-1',
+        storage_mode: 'inline',
+        file_path: '.secrets/config.json',
+        file_name: 'config.json',
+        content: Buffer.from('SECRET')
+    });
+    assert.strictEqual(sensPathRes, null);
+
+    const sensNameRes = await resolveBlobContent({
+        id: 'sens-2',
+        storage_mode: 'inline',
+        file_path: null,
+        file_name: '.env.production',
+        content: Buffer.from('SECRET')
+    });
+    assert.strictEqual(sensNameRes, null);
+
+    // 2. HTTP GET /api/blobs/:id returns 403 without leaking summary, and MCP blocks benign file_name lookup
+    const repoRes = await pool.query(
+        `INSERT INTO repositories (name, description) VALUES ($1, 'Delta test') RETURNING id`,
+        [`audit-delta-${Date.now()}`]
+    );
+    const repoId = repoRes.rows[0].id;
+    const blobId = `sensb${Date.now()}`.padEnd(40, '0').slice(0, 40);
+
+    try {
+        await pool.query(
+            `INSERT INTO blobs (id, repository_id, size, storage_mode, file_name, file_path, summary)
+             VALUES ($1, $2, 16, 'pointer', 'config.json', '.secrets/config.json', 'TOP_SECRET_SUMMARY')`,
+            [blobId, repoId]
+        );
+
+        await withHttpServer(async (base) => {
+            const res = await fetch(`${base}/api/blobs/${blobId}`);
+            assert.strictEqual(res.status, 403);
+            const body = await res.text();
+            assert.ok(!body.includes('TOP_SECRET_SUMMARY'));
+        });
+
+        await withMcpClient(async (client) => {
+            // Benign file_path matching DB row's file_name must still be blocked
+            await assertToolError(client, {
+                name: 'krusch_git_read_blob',
+                arguments: { repository_id: repoId, file_path: 'config.json' }
+            }, /sensitive file path/i);
+
+            // Boolean repository_id: true must NOT coerce to repository ID 1
+            await assertToolError(client, {
+                name: 'krusch_git_read_tree',
+                arguments: { repository_id: true }
+            }, /required/i);
+            await assertToolError(client, {
+                name: 'krusch_git_semantic_search',
+                arguments: { query: 'test', repository_id: true, search_type: 'keyword' }
+            }, /not found/i);
+        });
+    } finally {
+        await pool.query(`DELETE FROM repositories WHERE id = $1`, [repoId]);
+    }
+
+    // 3. HydraDB pickChunkMeta ignores empty additional_metadata: {} and guards non-array JSON
+    const fakeHydra = {
+        isConfigured: () => true,
+        async queryContext() {
+            return {
+                chunks: [{
+                    id: 'krusch-git::src/demo.js',
+                    text: 'demo',
+                    score: 0.9,
+                    additional_metadata: {},
+                    metadata: {
+                        repo: 'krusch-git',
+                        file_path: 'src/demo.js',
+                        blob_id: 'demo-blob-1',
+                        symbols_json: '{}',
+                        imports_json: 'null'
+                    }
+                }]
+            };
+        }
+    };
+    const hits = await searchHydraCodeBlobs('demo', 3, 'krusch-git', { hydraClient: fakeHydra });
+    assert.strictEqual(hits.length, 1);
+    assert.strictEqual(hits[0].id, 'demo-blob-1');
+    assert.strictEqual(hits[0].file_path, 'src/demo.js');
+
+    const graph = await getHydraSymbolGraph('src/demo.js', 'krusch-git', { hydraClient: fakeHydra });
+    assert.deepStrictEqual(graph.symbols, []);
+    assert.deepStrictEqual(graph.imports, []);
+
+    // 4. Invalid / non-postgres DATABASE_URL leaves connectionString undefined and falls back cleanly
+    const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+            '--input-type=module',
+            '-e',
+            `import { config } from './config.js'; console.log(JSON.stringify({ cs: config.db.connectionString ?? null, host: config.db.host }));`
+        ],
+        {
+            cwd: REPO_ROOT,
+            env: {
+                ...process.env,
+                DATABASE_URL: 'http://invalid.test:99999/bad',
+                PG_CONNECTION_STRING: '',
+                DB_HOST: 'fallback.local'
+            },
+            timeout: 5000
+        }
+    );
+    const cfgOut = JSON.parse(stdout.trim());
+    assert.strictEqual(cfgOut.cs, null);
+    assert.strictEqual(cfgOut.host, 'fallback.local');
 });
 
 after(async () => {

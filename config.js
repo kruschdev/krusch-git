@@ -67,8 +67,26 @@ export function parseDatabaseUrl(urlStr, { strict = false } = {}) {
     }
 }
 
+function isValidDbConnectionUrl(urlStr) {
+    if (!urlStr) return false;
+    try {
+        const u = new URL(urlStr);
+        if (u.protocol !== 'postgres:' && u.protocol !== 'postgresql:') {
+            return false;
+        }
+        if (u.port) {
+            const p = parsePort(u.port, null);
+            if (p === null) return false;
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 const rawDbUrl = process.env.DATABASE_URL || process.env.PG_CONNECTION_STRING;
-const dbUrlConfig = rawDbUrl ? parseDatabaseUrl(rawDbUrl) : {};
+const hasValidDbUrl = isValidDbConnectionUrl(rawDbUrl);
+const dbUrlConfig = hasValidDbUrl ? parseDatabaseUrl(rawDbUrl) : {};
 
 export const config = {
     ...baseConfig,
@@ -76,7 +94,7 @@ export const config = {
         port: parsePort(envOr('PORT', baseConfig.server?.port, 4890), 4890)
     },
     db: {
-        connectionString: rawDbUrl || undefined,
+        connectionString: hasValidDbUrl ? rawDbUrl : undefined,
         host: dbUrlConfig.host || envOr('DB_HOST', baseConfig.db?.host, 'localhost'),
         port: dbUrlConfig.port !== undefined
             ? parsePort(dbUrlConfig.port, 5432)
