@@ -29,15 +29,34 @@ function envOr(envKey, fileValue, defaultValue) {
     return defaultValue;
 }
 
+function safeDecodeComponent(value, { strict = false } = {}) {
+    if (!value) return undefined;
+    try {
+        return decodeURIComponent(value);
+    } catch (err) {
+        if (strict) throw err;
+        return value;
+    }
+}
+
+function parsePort(value, fallback) {
+    if (value === undefined || value === null || value === '') return fallback;
+    const str = String(value).trim();
+    if (!/^\d+$/.test(str)) return fallback;
+    const num = Number(str);
+    return num >= 1 && num <= 65535 ? num : fallback;
+}
+
 export function parseDatabaseUrl(urlStr, { strict = false } = {}) {
     try {
         const u = new URL(urlStr);
+        const rawDb = u.pathname ? u.pathname.replace(/^\//, '') : '';
         return {
             host: u.hostname || undefined,
-            port: u.port ? parseInt(u.port, 10) : undefined,
-            database: u.pathname ? u.pathname.replace(/^\//, '') : undefined,
-            user: u.username || undefined,
-            password: u.password || undefined
+            port: u.port ? parsePort(u.port, undefined) : undefined,
+            database: rawDb ? safeDecodeComponent(rawDb, { strict }) : undefined,
+            user: u.username ? safeDecodeComponent(u.username, { strict }) : undefined,
+            password: u.password ? safeDecodeComponent(u.password, { strict }) : undefined
         };
     } catch (err) {
         console.error('Invalid DATABASE_URL:', err.message);
@@ -54,11 +73,14 @@ const dbUrlConfig = rawDbUrl ? parseDatabaseUrl(rawDbUrl) : {};
 export const config = {
     ...baseConfig,
     server: {
-        port: envOr('PORT', baseConfig.server?.port, 4890)
+        port: parsePort(envOr('PORT', baseConfig.server?.port, 4890), 4890)
     },
     db: {
+        connectionString: rawDbUrl || undefined,
         host: dbUrlConfig.host || envOr('DB_HOST', baseConfig.db?.host, 'localhost'),
-        port: dbUrlConfig.port ? parseInt(dbUrlConfig.port, 10) : envOr('DB_PORT', baseConfig.db?.port, 5432),
+        port: dbUrlConfig.port !== undefined
+            ? parsePort(dbUrlConfig.port, 5432)
+            : parsePort(envOr('DB_PORT', baseConfig.db?.port, 5432), 5432),
         database: dbUrlConfig.database || envOr('DB_NAME', baseConfig.db?.database, 'kdcode'),
         user: dbUrlConfig.user || envOr('DB_USER', baseConfig.db?.user, undefined),
         password: dbUrlConfig.password || envOr('DB_PASSWORD', baseConfig.db?.password, undefined),
@@ -81,11 +103,30 @@ export function validateDbConfig(dbCfg = config.db) {
 }
 
 export function updateConfig(newValues) {
-    if (newValues.ai) {
-        baseConfig.ai = { ...baseConfig.ai, ...newValues.ai };
-        config.ai.embedModel = baseConfig.ai.embedModel;
+    if (!newValues || typeof newValues !== 'object' || Array.isArray(newValues)) {
+        throw new TypeError('newValues must be a plain object');
     }
-    fs.writeFileSync(configPath, JSON.stringify(baseConfig, null, 2), 'utf-8');
+    let diskConfig = { ...baseConfig };
+    if (fs.existsSync(configPath)) {
+        const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('Existing config.json is not a JSON object');
+        }
+        diskConfig = parsed;
+    }
+    if (newValues.ai && typeof newValues.ai === 'object' && !Array.isArray(newValues.ai)) {
+        diskConfig.ai = { ...diskConfig.ai, ...newValues.ai };
+        baseConfig = diskConfig;
+        if (!process.env.EMBED_MODEL && diskConfig.ai.embedModel !== undefined) {
+            config.ai.embedModel = diskConfig.ai.embedModel;
+        }
+        if (!process.env.OLLAMA_URL && diskConfig.ai.ollamaUrl !== undefined) {
+            config.ai.ollamaUrl = diskConfig.ai.ollamaUrl;
+        }
+    }
+    const tmpPath = `${configPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(diskConfig, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, configPath);
 }
 
 export default config;

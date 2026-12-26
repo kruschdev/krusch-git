@@ -30,6 +30,74 @@ import { fileURLToPath } from 'url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECTS_ROOT = path.resolve(__dirname, '..', '..');
+const MONOREPO_ROOT_ALLOWLIST = new Set(['lib', 'lib-py', 'scripts', 'docs', '.agent']);
+const MAX_BLOB_READ_BYTES = 10 * 1024 * 1024;
+const MAX_INT4 = 2147483647;
+const VALID_SEARCH_TYPES = new Set(['hybrid', 'semantic', 'keyword']);
+
+function escapesRoot(relPath) {
+    return relPath === '..' || relPath.startsWith('..' + path.sep) || path.isAbsolute(relPath);
+}
+
+function escapeIlike(value) {
+    return String(value).replace(/[\\%_]/g, '\\$&');
+}
+
+function isSensitiveRepoPath(filePath) {
+    const normalized = String(filePath || '').replace(/\\/g, '/');
+    const segments = normalized.split('/').filter(Boolean);
+    for (const seg of segments) {
+        const lower = seg.toLowerCase();
+        if (
+            lower === '.env' ||
+            lower.startsWith('.env.') ||
+            lower.endsWith('.env') ||
+            lower === '.git' ||
+            lower === '.credentials' ||
+            lower === '.secrets' ||
+            lower === 'id_rsa' ||
+            lower === 'id_ed25519' ||
+            lower.endsWith('.pem') ||
+            lower.endsWith('.key')
+        ) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function formatEdgeSymbols(symbols) {
+    if (Array.isArray(symbols) && symbols.length > 0) {
+        return ` [${symbols.join(', ')}]`;
+    }
+    if (typeof symbols === 'string' && symbols.trim().length > 0) {
+        return ` [${symbols.trim()}]`;
+    }
+    return '';
+}
+
+function assertNoNullByte(val, label) {
+    if (typeof val === 'string' && val.includes('\0')) {
+        throw new McpError(ErrorCode.InvalidParams, `Invalid ${label} containing null bytes.`);
+    }
+}
+
+async function readFileBounded(realTarget, maxBytes = MAX_BLOB_READ_BYTES) {
+    const stat = await fs.stat(realTarget);
+    if (!stat.isFile()) {
+        return null;
+    }
+    const bytesToRead = Math.min(stat.size, maxBytes);
+    const handle = await fs.open(realTarget, 'r');
+    try {
+        const buffer = Buffer.allocUnsafe(bytesToRead);
+        if (bytesToRead === 0) return buffer;
+        const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0);
+        return bytesRead < bytesToRead ? buffer.subarray(0, bytesRead) : buffer;
+    } finally {
+        await handle.close();
+    }
+}
 
 async function loadMcpToolkit() {
     const siblingMcpUrl = new URL('../../../lib/mcp-server.js', import.meta.url);
@@ -158,7 +226,7 @@ const { defineMcpTool, registerMcpHandlers, createMcpServer } = await loadMcpToo
 async function resolveRepoId(repoParam, repoIdParam) {
     if (repoIdParam !== undefined && repoIdParam !== null) {
         const parsed = Number(repoIdParam);
-        if (Number.isInteger(parsed) && parsed > 0) {
+        if (Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_INT4) {
             return parsed;
         }
         return null;
@@ -166,17 +234,20 @@ async function resolveRepoId(repoParam, repoIdParam) {
     if (!repoParam) return null;
     const name = String(repoParam).trim();
     if (!name) return null;
+    assertNoNullByte(name, 'repo');
     const repoRes = await pool.query(
-        `SELECT id FROM repositories WHERE name = $1 OR name = $2 OR name = $3 LIMIT 1`,
+        `SELECT id FROM repositories WHERE name = $1 OR name = $2 OR name = $3 ORDER BY (name = $1) DESC, id ASC LIMIT 1`,
         [name, name === 'krusch-git' ? 'pg-git' : name, name.replace(/^krusch-/, '')]
     );
     if (repoRes.rows.length > 0) {
         return repoRes.rows[0].id;
     }
-    const num = Number(name);
-    if (Number.isInteger(num) && num > 0) {
-        const idRes = await pool.query(`SELECT id FROM repositories WHERE id = $1 LIMIT 1`, [num]);
-        if (idRes.rows.length > 0) return idRes.rows[0].id;
+    if (/^\d+$/.test(name)) {
+        const num = Number(name);
+        if (Number.isSafeInteger(num) && num >= 1 && num <= MAX_INT4) {
+            const idRes = await pool.query(`SELECT id FROM repositories WHERE id = $1 LIMIT 1`, [num]);
+            if (idRes.rows.length > 0) return idRes.rows[0].id;
+        }
     }
     return null;
 }
@@ -245,6 +316,8 @@ const TOOLS = [
             type: "object",
             properties: {
                 repo: { type: "string", description: "Repository name (e.g. 'krusch-git', 'krusch-context-mcp')." },
+                project: { type: "string", description: "Alias for repo." },
+                repository_id: { type: "number", description: "Optional repository ID." },
                 file_path: { type: "string", description: "Relative file path within repository." },
                 blob_id: { type: "string", description: "The SHA-1 hash of the blob." }
             }
@@ -312,6 +385,8 @@ const TOOLS = [
             type: "object",
             properties: {
                 repo: { type: "string", description: "Repository name." },
+                project: { type: "string", description: "Alias for repo." },
+                repository_id: { type: "number", description: "Optional repository ID." },
                 file_path: { type: "string", description: "Relative file path within repository." },
                 blob_id: { type: "string", description: "The SHA-1 hash of the blob." }
             }
@@ -362,6 +437,9 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             }
 
             let targetTree = args.tree_sha || args.tree_id;
+            if (targetTree !== undefined && targetTree !== null) {
+                assertNoNullByte(String(targetTree), 'tree_sha');
+            }
             if (!targetTree || targetTree === 'HEAD') {
                 targetTree = await getRepoRootTree(resolvedRepoId);
                 if (!targetTree) {
@@ -369,7 +447,7 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                 }
             }
             
-            const entries = await getTreeEntries(targetTree);
+            const entries = await getTreeEntries(targetTree, resolvedRepoId);
             if (!entries || entries.length === 0) {
                 return { content: [{ type: "text", text: `Tree ${targetTree} is empty or does not exist.` }] };
             }
@@ -382,19 +460,29 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             if (!blob_id && !file_path) {
                 throw new McpError(ErrorCode.InvalidParams, "Either 'blob_id' or 'file_path' is required.");
             }
+            if (blob_id !== undefined && blob_id !== null) {
+                assertNoNullByte(String(blob_id), 'blob_id');
+            }
             const cleanFilePath = file_path ? String(file_path).trim().replace(/^[/\\]+/, '') : null;
             if (cleanFilePath && cleanFilePath.includes('\0')) {
                 throw new McpError(ErrorCode.InvalidParams, "Invalid file_path containing null bytes.");
             }
+            if (cleanFilePath && isSensitiveRepoPath(cleanFilePath)) {
+                throw new McpError(ErrorCode.InvalidParams, `Access denied: sensitive file path '${cleanFilePath}' is blocked.`);
+            }
 
             let blob = null;
+            let resolvedRepoId = null;
 
             if (blob_id) {
                 blob = await getBlob(blob_id);
+                if (blob && blob.file_path && isSensitiveRepoPath(blob.file_path)) {
+                    throw new McpError(ErrorCode.InvalidParams, `Access denied: sensitive file path '${blob.file_path}' is blocked.`);
+                }
             } else if (cleanFilePath) {
                 const repoParam = repo || project;
                 const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
-                const resolvedRepoId = await resolveRepoId(repoParam, repository_id);
+                resolvedRepoId = await resolveRepoId(repoParam, repository_id);
                 if (!hasExplicitRepo || resolvedRepoId) {
                     const blobRes = await pool.query(`
                         SELECT b.*, r.name AS project 
@@ -414,6 +502,10 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             // Direct filesystem fallback if unindexed or pointer resolution needs local disk
             if (!blob && cleanFilePath && (repo || project)) {
                 const rawProject = String(repo || project).trim();
+                assertNoNullByte(rawProject, 'repo');
+                if (rawProject.includes('/') || rawProject.includes('\\') || rawProject === '.' || rawProject === '..') {
+                    throw new McpError(ErrorCode.InvalidParams, `Access denied: invalid repository name '${rawProject}'.`);
+                }
                 const safeProject = path.basename(rawProject);
                 
                 if (safeProject && safeProject !== '.' && safeProject !== '..') {
@@ -421,44 +513,68 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                     const targetPath = path.resolve(projectDir, cleanFilePath);
                     const relToProject = path.relative(projectDir, targetPath);
 
-                    // Secondary root-directory fallback (e.g. scripts, lib, .agent in homelab root)
+                    if (escapesRoot(relToProject) || relToProject === '') {
+                        throw new McpError(ErrorCode.InvalidParams, `Access denied: '${cleanFilePath}' escapes repository root.`);
+                    }
+
+                    // Require indexed repo ID for PROJECTS_ROOT fallback, or allowlisted root dir for monorepo root fallback
+                    const allowMonorepoDir = MONOREPO_ROOT_ALLOWLIST.has(safeProject);
                     const MONOREPO_ROOT = path.resolve(PROJECTS_ROOT, '..');
-                    const altProjectDir = path.resolve(MONOREPO_ROOT, safeProject);
-                    const altPath = path.resolve(altProjectDir, cleanFilePath);
-                    const relToAlt = path.relative(altProjectDir, altPath);
+                    const altProjectDir = allowMonorepoDir ? path.resolve(MONOREPO_ROOT, safeProject) : null;
+                    const altPath = altProjectDir ? path.resolve(altProjectDir, cleanFilePath) : null;
+                    const relToAlt = altProjectDir ? path.relative(altProjectDir, altPath) : null;
 
                     let chosenTarget = null;
                     let baseDir = null;
 
-                    if (!relToProject.startsWith('..') && !path.isAbsolute(relToProject) && relToProject !== '') {
-                        chosenTarget = targetPath;
-                        baseDir = projectDir;
-                    } else if (!relToAlt.startsWith('..') && !path.isAbsolute(relToAlt) && relToAlt !== '') {
-                        chosenTarget = altPath;
-                        baseDir = altProjectDir;
-                    } else {
-                        throw new McpError(ErrorCode.InvalidParams, `Access denied: '${cleanFilePath}' escapes repository root.`);
+                    if (resolvedRepoId) {
+                        try {
+                            const st = await fs.stat(targetPath);
+                            if (st.isFile()) {
+                                chosenTarget = targetPath;
+                                baseDir = projectDir;
+                            }
+                        } catch {
+                            // Fall through to allowlisted monorepo fallback
+                        }
                     }
 
-                    try {
-                        const realBaseDir = await fs.realpath(baseDir);
-                        const realPath = await fs.realpath(chosenTarget);
-                        const relReal = path.relative(realBaseDir, realPath);
-                        if (relReal.startsWith('..') || path.isAbsolute(relReal)) {
-                            throw new McpError(ErrorCode.InvalidParams, `Access denied: symlink points outside repository.`);
+                    if (!chosenTarget && allowMonorepoDir && relToAlt !== null && !escapesRoot(relToAlt) && relToAlt !== '') {
+                        try {
+                            const st = await fs.stat(altPath);
+                            if (st.isFile()) {
+                                chosenTarget = altPath;
+                                baseDir = altProjectDir;
+                            }
+                        } catch {
+                            // Not found in allowlisted monorepo directory
                         }
+                    }
 
-                        const buffer = await fs.readFile(realPath);
-                        if (buffer.subarray(0, 1024).includes(0)) {
-                            return { content: [{ type: "text", text: `[Binary file: ${path.basename(cleanFilePath)} (${buffer.length} bytes)]` }] };
+                    if (chosenTarget && baseDir) {
+                        try {
+                            const realBaseDir = await fs.realpath(baseDir);
+                            const realPath = await fs.realpath(chosenTarget);
+                            const relReal = path.relative(realBaseDir, realPath);
+                            if (escapesRoot(relReal) || relReal === '') {
+                                throw new McpError(ErrorCode.InvalidParams, `Access denied: symlink points outside repository.`);
+                            }
+
+                            const buffer = await readFileBounded(realPath, MAX_BLOB_READ_BYTES);
+                            if (!buffer) {
+                                throw new McpError(ErrorCode.InvalidParams, `Blob or file '${blob_id || file_path}' not found.`);
+                            }
+                            if (buffer.subarray(0, 1024).includes(0)) {
+                                return { content: [{ type: "text", text: `[Binary file: ${path.basename(cleanFilePath)} (${buffer.length} bytes)]` }] };
+                            }
+                            let textContent = buffer.toString('utf-8');
+                            if (textContent.length > 500000) {
+                                textContent = textContent.slice(0, 500000) + `\n\n... [Content truncated: file size (${buffer.length} bytes) exceeds limit]`;
+                            }
+                            return { content: [{ type: "text", text: textContent }] };
+                        } catch (e) {
+                            if (e instanceof McpError) throw e;
                         }
-                        let textContent = buffer.toString('utf-8');
-                        if (textContent.length > 500000) {
-                            textContent = textContent.slice(0, 500000) + `\n\n... [Content truncated: file size (${buffer.length} bytes) exceeds limit]`;
-                        }
-                        return { content: [{ type: "text", text: textContent }] };
-                    } catch (e) {
-                        if (e instanceof McpError) throw e;
                     }
                 }
             }
@@ -481,12 +597,18 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             return { content: [{ type: "text", text: textContent }] };
             
         } else if (name === "krusch_git_semantic_search") {
-            const { repository_id, project, repo, search_type = "hybrid" } = args;
+            const { repository_id, project, repo } = args;
+            const search_type = args.search_type === undefined ? "hybrid" : String(args.search_type).trim().toLowerCase();
+            if (!VALID_SEARCH_TYPES.has(search_type)) {
+                throw new McpError(ErrorCode.InvalidParams, "Parameter 'search_type' must be 'hybrid', 'semantic', or 'keyword'.");
+            }
             const searchQuery = String(args.query || '').trim();
+            assertNoNullByte(searchQuery, 'query');
             if (!searchQuery) {
                 throw new McpError(ErrorCode.InvalidParams, "Parameter 'query' cannot be empty.");
             }
-            const limit = Math.min(Math.max(1, Number(args.limit) || 5), 50);
+            const rawLimit = Math.trunc(Number(args.limit));
+            const limit = Math.min(Math.max(1, Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 5), 50);
             
             const repoParam = repo || project;
             const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
@@ -530,10 +652,12 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
         } else if (name === "krusch_git_search_symbols") {
             const { repository_id, project, repo, symbol_type } = args;
             const searchQuery = String(args.query || '').trim();
+            assertNoNullByte(searchQuery, 'query');
             if (!searchQuery) {
                 throw new McpError(ErrorCode.InvalidParams, "Parameter 'query' cannot be empty.");
             }
-            const limit = Math.min(Math.max(1, Number(args.limit) || 10), 100);
+            const rawLimit = Math.trunc(Number(args.limit));
+            const limit = Math.min(Math.max(1, Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 10), 100);
             
             const repoParam = repo || project;
             const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
@@ -573,6 +697,7 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             let symbols = [];
 
             if (blob_id) {
+                assertNoNullByte(String(blob_id), 'blob_id');
                 symbols = await getSymbolsForBlob(blob_id);
             } else if (cleanFilePath) {
                 const repoParam = repo || project;
@@ -581,7 +706,7 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                 if (hasExplicitRepo && !resolvedRepoId) {
                     throw new McpError(ErrorCode.InvalidParams, `Repository '${repoParam || repository_id}' not found.`);
                 }
-                const escapedPath = cleanFilePath.replace(/[_%]/g, '\\$&');
+                const escapedPath = escapeIlike(cleanFilePath);
                 const symRes = await pool.query(`
                     SELECT DISTINCT ON (s.start_line, s.symbol_name, s.symbol_type)
                         s.*, r.name AS project
@@ -684,7 +809,7 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                 output += `  (none)\n`;
             } else {
                 for (const imp of graph.imports) {
-                    const syms = imp.symbols && imp.symbols.length > 0 ? ` [${imp.symbols.join(', ')}]` : '';
+                    const syms = formatEdgeSymbols(imp.symbols);
                     output += `  • ${imp.relation}: ${imp.target_path}${syms}\n`;
                 }
             }
@@ -694,7 +819,7 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                 output += `  (none)\n`;
             } else {
                 for (const dep of graph.dependents) {
-                    const syms = dep.symbols && dep.symbols.length > 0 ? ` [${dep.symbols.join(', ')}]` : '';
+                    const syms = formatEdgeSymbols(dep.symbols);
                     output += `  • ${dep.source_path} (${dep.relation})${syms}\n`;
                 }
             }
@@ -706,15 +831,16 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
         }
     } catch (err) {
         if (err instanceof McpError || err?.name === 'McpError') throw err;
+        console.error(`[krusch-git] Error executing ${rawName}:`, err?.message || err);
         return {
-            content: [{ type: "text", text: `[Error] Failed executing ${rawName}: ${err.message}` }],
+            content: [{ type: "text", text: `[Error] Failed executing ${rawName}: Internal error` }],
             isError: true
         };
     }
 }
 
 const server = new Server(
-    { name: "krusch-git", version: "1.2.2" },
+    { name: "krusch-git", version: "1.2.4" },
     { capabilities: { tools: {} } }
 );
 
@@ -725,22 +851,32 @@ registerMcpHandlers(server, TOOLS, dispatchGitTool, {
 });
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────────
+let shuttingDown = false;
 async function shutdown() {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.error('[krusch-git] Shutting down...');
-    try { await pool.end(); } catch (endErr) { /* best-effort */ }
+    try {
+        await server.close();
+    } catch (closeErr) {
+        console.error('[krusch-git] Error closing MCP server:', closeErr?.message || closeErr);
+    }
+    try {
+        await pool.end();
+    } catch (endErr) {
+        console.error('[krusch-git] Error closing DB pool:', endErr?.message || endErr);
+    }
     process.exit(0);
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
-
 async function main() {
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
     await verifyDatabase();
-    await createMcpServer('krusch-git', '1.2.2', TOOLS, dispatchGitTool, {
-        server,
-        validateArgs: false,
-        rethrowMcpError: true
-    });
+    const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+    console.error('[krusch-git] MCP Server started on stdio.');
 }
 
 const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

@@ -2,7 +2,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { query } from '../db/pool.js';
-import { getEmbedding, getActiveEmbedModel, calibrateQuerySimilarity, PRIORITY } from '../lib/embedding.js';
+import { getEmbedding, getActiveEmbedModel, calibrateQuerySimilarity, PRIORITY, EMBEDDING_DIM } from '../lib/embedding.js';
 import { computeSymbolHash } from '../lib/ast-chunker.js';
 import { hashContent as _hashContent } from '../lib/hash.js';
 import { createRepository as _createRepository, getRepositories, getRepository } from '../db/repository-service.js';
@@ -24,6 +24,35 @@ import {
     searchHydraCodeBlobs,
     getHydraSymbolGraph
 } from '../lib/hydradb-bridge.js';
+
+const MONOREPO_ROOT_ALLOWLIST = new Set(['lib', 'lib-py', 'scripts', 'docs', '.agent']);
+const MAX_BLOB_READ_BYTES = 10 * 1024 * 1024;
+const MAX_INT4 = 2147483647;
+
+function escapesRoot(relPath) {
+    return relPath === '..' || relPath.startsWith('..' + path.sep) || path.isAbsolute(relPath);
+}
+
+function escapeIlike(value) {
+    return String(value).replace(/[\\%_]/g, '\\$&');
+}
+
+async function readFileBounded(realTarget, maxBytes = MAX_BLOB_READ_BYTES) {
+    const stat = await fs.stat(realTarget);
+    if (!stat.isFile()) {
+        return null;
+    }
+    const bytesToRead = Math.min(stat.size, maxBytes);
+    const handle = await fs.open(realTarget, 'r');
+    try {
+        const buffer = Buffer.allocUnsafe(bytesToRead);
+        if (bytesToRead === 0) return buffer;
+        const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0);
+        return bytesRead < bytesToRead ? buffer.subarray(0, bytesRead) : buffer;
+    } finally {
+        await handle.close();
+    }
+}
 // Minimal placeholder for inserting a blob
 export async function insertBlob(repoId, buffer) {
     const sha = hashContent(buffer);
@@ -82,7 +111,11 @@ export async function resolveBlobContent(blob) {
             }
         }
         
-        const safeProject = path.basename(String(projectName || '').trim());
+        const rawProject = String(projectName || '').trim();
+        if (!rawProject || rawProject.includes('/') || rawProject.includes('\\') || rawProject === '.' || rawProject === '..') {
+            return null;
+        }
+        const safeProject = path.basename(rawProject);
         const cleanFilePath = String(blob.file_path || '').trim().replace(/^[/\\]+/, '');
         if (!safeProject || safeProject === '.' || safeProject === '..' || !cleanFilePath) {
             return null;
@@ -98,48 +131,49 @@ export async function resolveBlobContent(blob) {
         const relToProject = path.relative(projectDir, absolutePath);
 
         // Strict containment: must remain strictly inside this specific project directory
-        if (relToProject.startsWith('..') || path.isAbsolute(relToProject) || relToProject === '') {
+        if (escapesRoot(relToProject) || relToProject === '') {
             throw new Error(`Path traversal detected: ${absolutePath} is outside repository root ${projectDir}`);
         }
 
-        // Secondary fallback: check root-level homelab directories (e.g. scripts, lib, .agent)
+        // Secondary fallback: only allow explicitly allowlisted root-level homelab directories
         const MONOREPO_ROOT = path.resolve(PROJECTS_ROOT, '..');
-        const altProjectDir = path.resolve(MONOREPO_ROOT, safeProject);
-        const altPath = path.resolve(altProjectDir, cleanFilePath);
-        const relToAlt = path.relative(altProjectDir, altPath);
+        const allowAltDir = MONOREPO_ROOT_ALLOWLIST.has(safeProject);
+        const altProjectDir = allowAltDir ? path.resolve(MONOREPO_ROOT, safeProject) : null;
+        const altPath = altProjectDir ? path.resolve(altProjectDir, cleanFilePath) : null;
+        const relToAlt = altProjectDir ? path.relative(altProjectDir, altPath) : null;
 
         let targetPath = absolutePath;
         let baseDir = projectDir;
 
-        // Check if primary path exists; if not, check secondary altPath if valid
+        // Check if primary path exists; if not, check secondary allowlisted altPath if valid
         let stat = null;
         try {
             stat = await fs.stat(absolutePath);
         } catch (e) {
-            if (e.code === 'ENOENT' && !relToAlt.startsWith('..') && !path.isAbsolute(relToAlt) && relToAlt !== '') {
+            if (e.code === 'ENOENT' && allowAltDir && relToAlt !== null && !escapesRoot(relToAlt) && relToAlt !== '') {
                 try {
                     stat = await fs.stat(altPath);
                     targetPath = altPath;
                     baseDir = altProjectDir;
-                } catch (altErr) {
+                } catch {
                     // Neither exists
                 }
             }
         }
 
-        if (!stat) {
+        if (!stat || !stat.isFile()) {
             return null;
         }
 
-        // Symlink dereference verification: realpath must also remain inside realBaseDir
+        // Symlink dereference verification: realpath must also remain strictly inside realBaseDir
         const realBaseDir = await fs.realpath(baseDir);
         const realTarget = await fs.realpath(targetPath);
         const relReal = path.relative(realBaseDir, realTarget);
-        if (relReal.startsWith('..') || path.isAbsolute(relReal)) {
+        if (escapesRoot(relReal) || relReal === '') {
             throw new Error(`Symlink traversal detected: ${realTarget} points outside ${realBaseDir}`);
         }
-        
-        return await fs.readFile(realTarget);
+
+        return await readFileBounded(realTarget, MAX_BLOB_READ_BYTES);
     } catch (e) {
         console.error(`[resolveBlobContent] Failed to read pointer file for blob ${blob.id}: ${e.message}`);
         return null;
@@ -245,10 +279,25 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
         searchType = 'keyword';
     }
 
+    if (vector !== null) {
+        if (!Array.isArray(vector) || vector.length !== EMBEDDING_DIM || !vector.every(v => typeof v === 'number' && Number.isFinite(v))) {
+            throw new TypeError(`vector must be a finite number[] of length ${EMBEDDING_DIM}`);
+        }
+    }
+
     const safeLimit = Math.max(1, Math.min(Number(limit) || 5, 100));
-    const scopedRepoId = (repositoryId !== undefined && repositoryId !== null && String(repositoryId).trim() !== '')
-        ? (Number.isNaN(Number(repositoryId)) ? repositoryId : Number(repositoryId))
-        : null;
+    let scopedRepoId = null;
+    if (repositoryId !== undefined && repositoryId !== null && String(repositoryId).trim() !== '') {
+        const repoStr = String(repositoryId).trim();
+        if (!/^\d+$/.test(repoStr)) {
+            throw new TypeError('repositoryId must be a positive integer');
+        }
+        const parsedRepoId = Number(repoStr);
+        if (!Number.isSafeInteger(parsedRepoId) || parsedRepoId < 1 || parsedRepoId > MAX_INT4) {
+            throw new TypeError('repositoryId must be within positive INT4 range');
+        }
+        scopedRepoId = parsedRepoId;
+    }
     const activeModel = getActiveEmbedModel();
     const expandedQuery = textQuery ? buildExpandedEnglishQuery(textQuery) : '';
     const shouldBridge = (
@@ -372,13 +421,13 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 b.last_seen_at,
                 COALESCE(b.file_name, b.id) AS file_name,
                 b.file_path,
-                (f.rrf_score * exp(-0.01 * EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(b.last_seen_at, b.created_at))) / 86400.0)) AS similarity,
+                (f.rrf_score * exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(b.last_seen_at, b.created_at)))) / 86400.0)) AS similarity,
                 f.dense_sim,
                 f.bm25_score
             FROM fused f
             JOIN blobs b ON b.id = f.id
             JOIN repositories r ON r.id = b.repository_id
-            ORDER BY similarity DESC
+            ORDER BY similarity DESC NULLS LAST
             LIMIT $3;
         `;
         const params = [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery, activeModel];
@@ -459,14 +508,14 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 COALESCE(c.file_name, c.id) AS file_name,
                 c.file_path,
                 (1 - c.cosine_dist) AS raw_dense_sim,
-                exp(-0.01 * EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(c.last_seen_at, c.created_at))) / 86400.0) AS decay_factor,
+                exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(c.last_seen_at, c.created_at)))) / 86400.0) AS decay_factor,
                 (1 - c.cosine_dist) 
-                    * exp(-0.01 * EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(c.last_seen_at, c.created_at))) / 86400.0)
+                    * exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(c.last_seen_at, c.created_at)))) / 86400.0)
                 AS similarity
             FROM ann_candidates c
             JOIN blobs full_b ON full_b.id = c.id
             JOIN repositories r ON r.id = c.repository_id
-            ORDER BY similarity DESC
+            ORDER BY similarity DESC NULLS LAST
             LIMIT $3;
         `;
         const params = [vectorStr, scopedRepoId, safeLimit, activeModel];
@@ -509,7 +558,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
 
     // 3. LEXICAL BM25 SEARCH (Fallback or pure keyword — single combined tsquery + B-Tree NOT EXISTS latest-blob deduplication)
     if (textQuery) {
-        const escapedLike = textQuery.replace(/[_%]/g, '\\$&');
+        const escapedLike = escapeIlike(textQuery);
         const sql = `
             WITH tsq AS MATERIALIZED (
                 SELECT (
@@ -538,7 +587,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                                 ELSE 0.0
                             END,
                             0.1
-                        ) * exp(-0.01 * EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(b.last_seen_at, b.created_at))) / 86400.0)
+                        ) * exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(b.last_seen_at, b.created_at)))) / 86400.0)
                     ) AS similarity
                 FROM blobs b, tsq
                 WHERE (
@@ -547,7 +596,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                     OR b.file_path ILIKE '%' || $2 || '%'
                 )
                   ${repoFilterParam4}
-                ORDER BY similarity DESC
+                ORDER BY similarity DESC NULLS LAST
                 LIMIT GREATEST(150, $5 * 20)
             )
             SELECT
@@ -576,7 +625,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                       )
                   )
             )
-            ORDER BY l.similarity DESC
+            ORDER BY l.similarity DESC NULLS LAST
             LIMIT $5;
         `;
         const params = [textQuery, escapedLike, expandedQuery, scopedRepoId, safeLimit];
@@ -636,11 +685,12 @@ export async function resolveSymbolSnippet(symbol, fileCache = null) {
             if (fileCache) fileCache.set(cacheKey, readPromise);
             buf = await readPromise;
         }
-        if (buf) {
+        if (buf && !buf.subarray(0, 1024).includes(0)) {
             const text = buf.toString('utf-8');
             const lines = text.split('\n');
             const startIdx = Math.max(0, (Number(symbol.start_line) || 1) - 1);
-            const endIdx = Math.min(lines.length, Number(symbol.end_line) || (startIdx + 25));
+            const rawEnd = Number(symbol.end_line);
+            const endIdx = Math.min(lines.length, rawEnd > startIdx ? rawEnd : (startIdx + 25));
             const sliced = lines.slice(startIdx, endIdx).join('\n');
             if (sliced.trim().length > 0) {
                 return sliced;
@@ -669,7 +719,7 @@ export async function searchSymbols(queryText, limit = 10, repositoryId = null, 
     if (!rawQuery) return [];
 
     const symbolType = options.symbol_type || null;
-    const escapedLike = rawQuery.replace(/[_%]/g, '\\$&');
+    const escapedLike = escapeIlike(rawQuery);
     const safeLimit = Math.max(1, Math.min(Number(limit) || 10, 100));
     
     let sql = `
@@ -888,22 +938,23 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
             FROM code_symbol_edges
             WHERE repository_id = $1 AND (source_path = $2 OR source_path = $3)
             ORDER BY target_path ASC, relation ASC, id DESC
+            LIMIT 200
         `, [repositoryId, cleanFilePath, filePath]);
 
         // Inbound dependents (files that import this file)
         const fileBase = path.posix.basename(cleanFilePath);
         const baseName = path.posix.basename(cleanFilePath, path.posix.extname(cleanFilePath));
         const dirName = path.posix.dirname(cleanFilePath);
-        const escapedCleanPath = cleanFilePath.replace(/[_%]/g, '\\$&');
-        const escapedBaseName = baseName.replace(/[_%]/g, '\\$&');
+        const escapedCleanPath = escapeIlike(cleanFilePath);
+        const escapedBaseName = escapeIlike(baseName);
         const isGeneric = ['index', 'main', 'app', 'utils', 'config', 'test', 'types', 'mod', 'lib'].includes(baseName.toLowerCase());
 
         let dependentsRes;
         if (isGeneric || !baseName) {
             const sameDirRelCandidates = [`./${fileBase}`, `./${baseName}`];
             if (dirName && dirName !== '.') {
-                const escapedDirPrefix = dirName.replace(/[_%]/g, '\\$&') + '/%';
-                const dirPlusBase = `${dirName}/${baseName}`.replace(/[_%]/g, '\\$&');
+                const escapedDirPrefix = escapeIlike(dirName) + '/%';
+                const dirPlusBase = escapeIlike(`${dirName}/${baseName}`);
                 dependentsRes = await queryFn(`
                     SELECT DISTINCT ON (source_path, relation) source_path, relation, symbols
                     FROM code_symbol_edges
@@ -915,6 +966,7 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                           OR (source_path ILIKE $5 AND target_path = ANY($6))
                       )
                     ORDER BY source_path ASC, relation ASC, id DESC
+                    LIMIT 200
                 `, [repositoryId, cleanFilePath, escapedCleanPath, dirPlusBase, escapedDirPrefix, sameDirRelCandidates]);
             } else {
                 dependentsRes = await queryFn(`
@@ -927,6 +979,7 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                           OR target_path = ANY($4)
                       )
                     ORDER BY source_path ASC, relation ASC, id DESC
+                    LIMIT 200
                 `, [repositoryId, cleanFilePath, escapedCleanPath, sameDirRelCandidates]);
             }
         } else {
@@ -940,6 +993,7 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                       OR target_path ILIKE '%' || $4 || '%'
                   )
                 ORDER BY source_path ASC, relation ASC, id DESC
+                LIMIT 200
             `, [repositoryId, cleanFilePath, escapedCleanPath, escapedBaseName]);
         }
 
@@ -950,6 +1004,7 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
             FROM code_symbols
             WHERE repository_id = $1 AND (file_path = $2 OR file_path = $3)
             ORDER BY start_line ASC, symbol_name ASC, symbol_type ASC, id DESC
+            LIMIT 200
         `, [repositoryId, cleanFilePath, filePath]);
 
         return {

@@ -104,7 +104,7 @@ function shouldFallbackToMock(err) {
         code === 'ENOTFOUND' ||
         msg.includes('password authentication failed') ||
         msg.includes('ECONNREFUSED') ||
-        msg.includes('does not exist')
+        /database\s+"[^"]+"\s+does not exist/i.test(msg)
     );
 }
 

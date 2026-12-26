@@ -21,6 +21,22 @@ const explicitOrigins = allowedOriginsEnv
     ? allowedOriginsEnv.split(',').map(o => o.trim()).filter(Boolean)
     : null;
 
+const MAX_INT4 = 2147483647;
+const VALID_SEARCH_TYPES = new Set(['hybrid', 'semantic', 'keyword']);
+
+function firstQueryScalar(value) {
+    if (Array.isArray(value)) return value[0];
+    return value;
+}
+
+function parsePositiveInt4(value) {
+    const str = String(firstQueryScalar(value) ?? '').trim();
+    if (!/^\d+$/.test(str)) return null;
+    const num = Number(str);
+    if (!Number.isSafeInteger(num) || num < 1 || num > MAX_INT4) return null;
+    return num;
+}
+
 function isAllowedOrigin(origin) {
     if (!origin) return true;
     if (explicitOrigins) {
@@ -29,7 +45,7 @@ function isAllowedOrigin(origin) {
     if (process.env.NODE_ENV === 'production') {
         return false;
     }
-    return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|192\.168\.1\.\d+|10\.0\.0\.\d+|10\.10\.10\.\d+|100\.\d+\.\d+\.\d+|([a-z0-9-]+\.)*krusch\.dev)(:\d+)?$/i.test(origin);
+    return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\]|192\.168\.1\.\d{1,3}|10\.0\.0\.\d{1,3}|10\.10\.10\.\d{1,3}|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}|([a-z0-9-]+\.)*krusch\.dev)(:\d+)?$/i.test(origin);
 }
 
 function isLoopbackAddress(addr) {
@@ -39,39 +55,54 @@ function isLoopbackAddress(addr) {
 
 function isAuthorizedWrite(req) {
     const configuredKey = process.env.KRUSCH_GIT_API_KEY || process.env.API_KEY;
-    const providedKey = req.headers['x-api-key'] || (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : null);
+    const rawApiKeyHeader = req.headers['x-api-key'];
+    const rawAuthHeader = req.headers.authorization;
+    const bearerMatch = typeof rawAuthHeader === 'string'
+        ? rawAuthHeader.match(/^Bearer\s+(.+)$/i)
+        : null;
+    const providedKey = typeof rawApiKeyHeader === 'string'
+        ? rawApiKeyHeader
+        : (bearerMatch ? bearerMatch[1].trim() : null);
+
     if (configuredKey && providedKey) {
-        if (typeof providedKey !== 'string') return false;
-        const cfgStr = String(configuredKey);
-        if (providedKey.length > cfgStr.length * 2 + 16) return false;
-        const a = Buffer.from(providedKey, 'utf8');
-        const b = Buffer.from(cfgStr, 'utf8');
-        return a.length === b.length && crypto.timingSafeEqual(a, b);
+        if (typeof providedKey !== 'string' || !providedKey) return false;
+        const hashA = crypto.createHash('sha256').update(providedKey, 'utf8').digest();
+        const hashB = crypto.createHash('sha256').update(String(configuredKey), 'utf8').digest();
+        return crypto.timingSafeEqual(hashA, hashB);
     }
     if (configuredKey && process.env.REQUIRE_API_KEY_LOCAL === 'true') {
         return false;
     }
+    // Check actual socket peer FIRST so remote clients cannot spoof X-Forwarded-For: 127.0.0.1
+    const remoteAddr = req.socket?.remoteAddress || '';
+    if (!isLoopbackAddress(remoteAddr)) {
+        return false;
+    }
     const forwarded = req.headers['x-forwarded-for'];
     if (forwarded) {
-        const clientIp = String(forwarded).split(',')[0].trim();
-        return isLoopbackAddress(clientIp);
+        const hops = String(Array.isArray(forwarded) ? forwarded.join(',') : forwarded)
+            .split(',')
+            .map(h => h.trim())
+            .filter(Boolean);
+        if (hops.length === 0) return false;
+        return hops.every(isLoopbackAddress);
     }
-    const remoteAddr = req.socket?.remoteAddress || req.ip || '';
-    return isLoopbackAddress(remoteAddr);
+    return true;
 }
 
 async function resolveRepoParam(rawRepo) {
-    const trimmed = String(rawRepo || '').trim();
+    const trimmed = String(firstQueryScalar(rawRepo) || '').trim();
     if (!trimmed || trimmed.length > 128 || trimmed.includes('\0') || !/^[a-zA-Z0-9._-]+$/.test(trimmed)) {
         return null;
     }
     if (/^\d+$/.test(trimmed)) {
-        const id = parseInt(trimmed, 10);
+        const id = parsePositiveInt4(trimmed);
+        if (!id) return null;
         const idRes = await pool.query('SELECT id FROM repositories WHERE id = $1 LIMIT 1', [id]);
         return idRes.rows[0]?.id ?? null;
     }
     const repoRes = await pool.query(
-        'SELECT id FROM repositories WHERE name = $1 OR name = $2 OR name = $3 LIMIT 1',
+        'SELECT id FROM repositories WHERE name = $1 OR name = $2 OR name = $3 ORDER BY (name = $1) DESC, id ASC LIMIT 1',
         [trimmed, trimmed === 'krusch-git' ? 'pg-git' : trimmed, trimmed.replace(/^krusch-/, '')]
     );
     return repoRes.rows[0]?.id ?? null;
@@ -105,10 +136,11 @@ app.get('/api/health', async (req, res) => {
             embeddingCache: getEmbeddingCacheStats()
         });
     } catch (err) {
+        console.error('[pg-git] Health check failed:', err?.message || err);
         res.status(503).json({
             status: 'degraded',
             database: false,
-            error: err.message
+            error: 'Database unavailable'
         });
     }
 });
@@ -132,7 +164,7 @@ app.post('/api/repos', async (req, res, next) => {
             return res.status(403).json({ error: 'Forbidden: loopback connection or valid API key required' });
         }
         const rawName = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
-        const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
+        const description = typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 2000) : '';
         if (!rawName || rawName.length > 128 || !/^[a-zA-Z0-9._-]+$/.test(rawName) || rawName === '.' || rawName === '..') {
             return res.status(400).json({ error: 'Invalid repository name. Use 1-128 alphanumeric, dot, underscore, or hyphen characters.' });
         }
@@ -145,8 +177,8 @@ app.post('/api/repos', async (req, res, next) => {
 
 app.get('/api/repos/:id/tree', async (req, res, next) => {
     try {
-        const repoId = parseInt(req.params.id, 10);
-        if (isNaN(repoId) || repoId <= 0) {
+        const repoId = parsePositiveInt4(req.params.id);
+        if (!repoId) {
             return res.status(400).json({ error: 'Invalid repository ID' });
         }
 
@@ -165,8 +197,8 @@ app.get('/api/repos/:id/tree', async (req, res, next) => {
 
 app.get('/api/repos/:id/tree/:treeId', async (req, res, next) => {
     try {
-        const repoId = parseInt(req.params.id, 10);
-        if (isNaN(repoId) || repoId <= 0) {
+        const repoId = parsePositiveInt4(req.params.id);
+        if (!repoId) {
             return res.status(400).json({ error: 'Invalid repository ID' });
         }
         const treeId = String(req.params.treeId || '').trim();
@@ -236,15 +268,21 @@ app.get('/api/blobs/:id/symbols', async (req, res, next) => {
 
 app.get('/api/search', async (req, res, next) => {
     try {
-        const queryText = String(req.query.q || '').replace(/\0/g, '').trim().slice(0, 1000);
+        const rawQ = firstQueryScalar(req.query.q);
+        const queryText = String(rawQ || '').replace(/\0/g, '').trim().slice(0, 1000);
         if (!queryText) {
             return res.status(400).json({ error: "Query parameter 'q' is required" });
         }
-        const searchType = req.query.type || 'hybrid';
-        const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 10, 100));
+        const rawType = firstQueryScalar(req.query.type);
+        const searchType = rawType ? String(rawType).trim().toLowerCase() : 'hybrid';
+        if (!VALID_SEARCH_TYPES.has(searchType)) {
+            return res.status(400).json({ error: "Invalid search type. Use 'hybrid', 'semantic', or 'keyword'." });
+        }
+        const rawLimit = firstQueryScalar(req.query.limit);
+        const limit = Math.max(1, Math.min(Math.trunc(Number(rawLimit)) || 10, 100));
 
         let repoId = null;
-        const rawRepo = req.query.repo ?? req.query.project;
+        const rawRepo = firstQueryScalar(req.query.repo ?? req.query.project);
         if (rawRepo !== undefined && String(rawRepo).trim() !== '') {
             repoId = await resolveRepoParam(rawRepo);
             if (!repoId) {
@@ -256,24 +294,24 @@ app.get('/api/search', async (req, res, next) => {
         const results = await git.searchBlobs(queryText, limit, repoId, { search_type: searchType });
         res.json(results || []);
     } catch (err) {
-        if (err instanceof TypeError) {
-            return res.status(400).json({ status: 400, error: err.message });
-        }
         next(err);
     }
 });
 
 app.get('/api/symbols', async (req, res, next) => {
     try {
-        const queryText = String(req.query.q || '').replace(/\0/g, '').trim().slice(0, 1000);
+        const rawQ = firstQueryScalar(req.query.q);
+        const queryText = String(rawQ || '').replace(/\0/g, '').trim().slice(0, 1000);
         if (!queryText) {
             return res.status(400).json({ error: "Query parameter 'q' is required" });
         }
-        const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 10, 100));
-        const symbolType = req.query.type || req.query.symbol_type || null;
+        const rawLimit = firstQueryScalar(req.query.limit);
+        const limit = Math.max(1, Math.min(Math.trunc(Number(rawLimit)) || 10, 100));
+        const rawSymType = firstQueryScalar(req.query.type ?? req.query.symbol_type);
+        const symbolType = rawSymType ? String(rawSymType).trim() : null;
 
         let repoId = null;
-        const rawRepo = req.query.repo ?? req.query.project;
+        const rawRepo = firstQueryScalar(req.query.repo ?? req.query.project);
         if (rawRepo !== undefined && String(rawRepo).trim() !== '') {
             repoId = await resolveRepoParam(rawRepo);
             if (!repoId) {
@@ -291,15 +329,17 @@ app.get('/api/symbols', async (req, res, next) => {
 
 app.get('/api/graph', async (req, res, next) => {
     try {
-        const fileParam = req.query.file ? String(req.query.file).replace(/\0/g, '').trim().replace(/^[/\\]+/, '').slice(0, 512) : null;
-        const symbolParam = req.query.symbol ? String(req.query.symbol).replace(/\0/g, '').trim().slice(0, 256) : null;
+        const rawFile = firstQueryScalar(req.query.file);
+        const rawSymbol = firstQueryScalar(req.query.symbol);
+        const fileParam = rawFile ? String(rawFile).replace(/\0/g, '').trim().replace(/^[/\\]+/, '').slice(0, 512) : null;
+        const symbolParam = rawSymbol ? String(rawSymbol).replace(/\0/g, '').trim().slice(0, 256) : null;
 
         if (!fileParam && !symbolParam) {
             return res.status(400).json({ error: "Either 'file' or 'symbol' query parameter is required" });
         }
 
         let repoId = null;
-        const rawRepo = req.query.repo ?? req.query.project;
+        const rawRepo = firstQueryScalar(req.query.repo ?? req.query.project);
         if (rawRepo !== undefined && String(rawRepo).trim() !== '') {
             repoId = await resolveRepoParam(rawRepo);
             if (!repoId) {
@@ -345,6 +385,12 @@ app.use((req, res, next) => {
 });
 
 app.use((err, req, res, _next) => {
+    if (err?.type === 'entity.parse.failed') {
+        return res.status(400).json({ error: 'Malformed JSON body' });
+    }
+    if (err?.type === 'entity.too.large') {
+        return res.status(413).json({ error: 'Request payload too large' });
+    }
     console.error('[pg-git] Internal API error:', err);
     res.status(500).json({ error: 'Internal server error' });
 });
@@ -368,18 +414,33 @@ async function verifyDatabase(retries = 3, delayMs = 1000) {
 }
 
 let httpServer;
+let shuttingDown = false;
 
 async function shutdown() {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log('[pg-git] Shutting down...');
-    if (httpServer) httpServer.close();
-    try { await pool.end(); } catch (_) { /* best-effort */ }
+    if (httpServer) {
+        await new Promise((resolve) => {
+            const timer = setTimeout(resolve, 5000);
+            timer.unref?.();
+            httpServer.close(() => {
+                clearTimeout(timer);
+                resolve();
+            });
+        });
+    }
+    try {
+        await pool.end();
+    } catch (endErr) {
+        console.error('[pg-git] Error closing DB pool:', endErr?.message || endErr);
+    }
     process.exit(0);
 }
 
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
-
 async function main() {
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
     await verifyDatabase();
     httpServer = app.listen(config.server.port, () => {
         console.log(`PG-Git API running on port ${config.server.port}`);
