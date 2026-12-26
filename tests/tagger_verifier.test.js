@@ -5,11 +5,17 @@ import {
     DEFAULT_TAG_MODEL,
     DEFAULT_SYSTEM_ONE_HOST,
     DEFAULT_SYSTEM_ONE_MODEL,
+    DEFAULT_SECOND_CHAIR_HOST,
+    DEFAULT_SECOND_CHAIR_MODEL,
     resolveSummaryModel,
     resolveTagModel,
     resolveTagHost,
     resolveSystemOneConfig,
+    resolveSecondChairConfig,
+    isLlamaServerIdle,
     verifyTagCandidateWithSystemOne,
+    verifyTagCandidateWithSecondChair,
+    createChairVerifierPool,
     generateVerifiedTags,
     probeOllamaModel,
     probeSystemOne
@@ -378,6 +384,195 @@ test('generateVerifiedTags collapses multiline summaries and sanitizes tag token
     const formatted = `${outcome.result.summary} [${outcome.result.tags.join(', ')}]`;
     assert.match(formatted, / \[[a-z0-9_.+-]+(,\s*[a-z0-9_.+-]+)+\]$/);
     assert.doesNotMatch(formatted, /\n/);
+});
+
+test('resolveSecondChairConfig defaults and env overrides', () => {
+    assert.equal(DEFAULT_SECOND_CHAIR_HOST, 'http://192.168.1.225:18080');
+    assert.equal(DEFAULT_SECOND_CHAIR_MODEL, 'qwen4-35b-a3b:arete-wave82');
+
+    const defaults = resolveSecondChairConfig({});
+    assert.equal(defaults.endpoint, 'http://192.168.1.225:18080');
+    assert.equal(defaults.model, 'qwen4-35b-a3b:arete-wave82');
+    assert.equal(defaults.mode, 'auto');
+    assert.equal(defaults.minGroundedProb, 0.50);
+
+    const overridden = resolveSecondChairConfig({
+        SECOND_CHAIR_URL: 'http://10.10.10.2:18080/v1/chat/completions/',
+        SECOND_CHAIR_MODEL: 'qwen4-custom',
+        TAG_VERIFY_SECOND_CHAIR: 'off',
+        TAG_SYSTEM_ONE_MIN_GROUNDED: '0.7'
+    });
+    assert.equal(overridden.endpoint, 'http://10.10.10.2:18080');
+    assert.equal(overridden.model, 'qwen4-custom');
+    assert.equal(overridden.mode, 'off');
+    assert.equal(overridden.minGroundedProb, 0.7);
+});
+
+test('isLlamaServerIdle checks /slots and fails closed on errors', async () => {
+    assert.equal(
+        await isLlamaServerIdle('http://192.168.1.225:18080', {
+            fetchImpl: async (url) => {
+                assert.equal(url, 'http://192.168.1.225:18080/slots');
+                return jsonResponse([{ id: 0, is_processing: false }]);
+            }
+        }),
+        true
+    );
+    assert.equal(
+        await isLlamaServerIdle('http://192.168.1.225:18080', {
+            fetchImpl: async () => jsonResponse([{ id: 0, is_processing: true }])
+        }),
+        false
+    );
+    assert.equal(
+        await isLlamaServerIdle('http://192.168.1.225:18080', {
+            fetchImpl: async () => jsonResponse({ error: 'down' }, 503)
+        }),
+        false
+    );
+    assert.equal(
+        await isLlamaServerIdle('http://192.168.1.225:18080', {
+            fetchImpl: async () => { throw new Error('ECONNREFUSED'); }
+        }),
+        false
+    );
+});
+
+test('verifyTagCandidateWithSecondChair sends reasoning_budget:0 and fails closed on deny, low grounded, bad JSON, and HTTP 500', async () => {
+    let capturedBody = null;
+    const approved = await verifyTagCandidateWithSecondChair({
+        content: 'export function resolveConfig() {}',
+        fileName: 'config.js',
+        summary: 'Resolves runtime config.',
+        tags: ['config'],
+        endpoint: 'http://192.168.1.225:18080',
+        fetchImpl: async (url, init) => {
+            assert.equal(url, 'http://192.168.1.225:18080/v1/chat/completions');
+            capturedBody = JSON.parse(init.body);
+            return jsonResponse({
+                choices: [{ message: { content: '{"verdict":"approve","grounded":0.92}' } }]
+            });
+        }
+    });
+    assert.equal(capturedBody.reasoning_budget, 0);
+    assert.equal(approved.approved, true);
+    assert.equal(approved.verifierChair, 'second_chair');
+    assert.equal(approved.groundedProb, 0.92);
+
+    const denied = await verifyTagCandidateWithSecondChair({
+        content: 'const x = 1;',
+        fileName: 'a.js',
+        summary: 'Stripe webhook middleware.',
+        tags: ['stripe'],
+        endpoint: 'http://192.168.1.225:18080',
+        fetchImpl: async () => jsonResponse({
+            choices: [{ message: { content: '{"verdict":"deny","grounded":0.05}' } }]
+        })
+    });
+    assert.equal(denied.approved, false);
+    assert.equal(denied.choice, 'deny');
+    assert.equal(denied.reason, 'classifier_denied');
+
+    const lowGrounded = await verifyTagCandidateWithSecondChair({
+        content: 'const x = 1;',
+        fileName: 'a.js',
+        summary: 'Defines x.',
+        tags: ['const'],
+        endpoint: 'http://192.168.1.225:18080',
+        minGroundedProb: 0.6,
+        fetchImpl: async () => jsonResponse({
+            choices: [{ message: { content: '{"verdict":"approve","grounded":0.3}' } }]
+        })
+    });
+    assert.equal(lowGrounded.approved, false);
+    assert.equal(lowGrounded.reason, 'low_grounded_prob');
+
+    const badJson = await verifyTagCandidateWithSecondChair({
+        content: 'const x = 1;',
+        fileName: 'a.js',
+        summary: 'Defines x.',
+        tags: ['const'],
+        endpoint: 'http://192.168.1.225:18080',
+        fetchImpl: async () => jsonResponse({
+            choices: [{ message: { content: 'not valid json' } }]
+        })
+    });
+    assert.equal(badJson.approved, false);
+    assert.equal(badJson.reason, 'second_chair_error');
+
+    const httpErr = await verifyTagCandidateWithSecondChair({
+        content: 'const x = 1;',
+        fileName: 'a.js',
+        summary: 'Defines x.',
+        tags: ['const'],
+        endpoint: 'http://192.168.1.225:18080',
+        fetchImpl: async () => jsonResponse({ error: 'boom' }, 500)
+    });
+    assert.equal(httpErr.approved, false);
+    assert.equal(httpErr.reason, 'second_chair_error');
+});
+
+test('createChairVerifierPool routes idle Q4, prevents double-booking, yields when busy, and falls back to D3 with cooldown on error', async () => {
+    let releaseQ4;
+    const q4Gate = new Promise((r) => { releaseQ4 = r; });
+    const q4Calls = [];
+    let q4Busy = false;
+    let q4Status = 200;
+
+    const fetchImpl = async (url) => {
+        if (url.endsWith('/slots')) {
+            return jsonResponse([{ id: 0, is_processing: q4Busy }]);
+        }
+        if (url.endsWith('/v1/chat/completions')) {
+            q4Calls.push(url);
+            if (q4Calls.length === 1) await q4Gate;
+            if (q4Status !== 200) return jsonResponse({ error: 'fail' }, q4Status);
+            return jsonResponse({ choices: [{ message: { content: '{"verdict":"approve","grounded":0.95}' } }] });
+        }
+        if (url.endsWith('/v1/systemone')) {
+            return jsonResponse({
+                answers: {
+                    verdict: { choice: 'approve', probabilities: { approve: 0.99, deny: 0.01 } },
+                    is_grounded: { noul: 0.97 }
+                }
+            });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const poolVerifier = createChairVerifierPool({
+        systemOne: { enabled: true, endpoint: 'http://192.168.1.240:18080', model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
+        secondChair: { enabled: true, endpoint: 'http://192.168.1.225:18080', model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
+        cooldownMs: 60_000,
+        fetchImpl
+    });
+
+    // Concurrent call 1 grabs Q4; call 2 immediately routes to D3 without double-booking Q4
+    const p1 = poolVerifier.verify({ content: 'const a = 1;', fileName: 'a.js', summary: 'Defines a.', tags: ['const'] });
+    const p2 = poolVerifier.verify({ content: 'const b = 2;', fileName: 'b.js', summary: 'Defines b.', tags: ['const'] });
+    releaseQ4();
+    const [r1, r2] = await Promise.all([p1, p2]);
+    assert.equal(r1.verifierChair, 'second_chair');
+    assert.equal(r2.verifierChair, 'first_chair');
+    assert.equal(poolVerifier.stats().secondChair, 1);
+    assert.equal(poolVerifier.stats().firstChair, 1);
+
+    // When /slots reports busy, Q4 yields to D3
+    q4Busy = true;
+    const r3 = await poolVerifier.verify({ content: 'const c = 3;', fileName: 'c.js', summary: 'Defines c.', tags: ['const'] });
+    assert.equal(r3.verifierChair, 'first_chair');
+    assert.equal(poolVerifier.stats().secondChairYielded, 1);
+
+    // When Q4 returns HTTP 500, fall back to D3 and enter cooldown so next call skips Q4
+    q4Busy = false;
+    q4Status = 500;
+    const r4 = await poolVerifier.verify({ content: 'const d = 4;', fileName: 'd.js', summary: 'Defines d.', tags: ['const'] });
+    assert.equal(r4.verifierChair, 'first_chair');
+    assert.equal(poolVerifier.stats().secondChairFallbacks, 1);
+    const q4CountAfterError = q4Calls.length;
+    const r5 = await poolVerifier.verify({ content: 'const e = 5;', fileName: 'e.js', summary: 'Defines e.', tags: ['const'] });
+    assert.equal(r5.verifierChair, 'first_chair');
+    assert.equal(q4Calls.length, q4CountAfterError);
 });
 
 after(async () => {

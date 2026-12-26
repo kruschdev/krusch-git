@@ -21,8 +21,10 @@ import {
     resolveTagModel,
     resolveTagHost,
     resolveSystemOneConfig,
+    resolveSecondChairConfig,
     probeOllamaModel,
     probeSystemOne,
+    createChairVerifierPool,
     generateVerifiedTags
 } from '../config/ollama.js';
 
@@ -138,24 +140,29 @@ export async function generateTags(content, fileName, options = {}) {
     });
 }
 
-async function processBlobs(blobs, verifier) {
+async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
     let processed = 0;
     let skipped = 0;
     let denied = 0;
     let failed = 0;
     const startTime = Date.now();
+    const formatChairStats = () => {
+        if (typeof verifier?.stats !== 'function') return '';
+        const s = verifier.stats();
+        return ` | D3: ${s.firstChair} | Q4: ${s.secondChair} | Q4-yield: ${s.secondChairYielded}`;
+    };
 
-    console.log(`[Tagger] Spawning ${CONCURRENCY} parallel workers to optimize ${blobs.length} blobs...\n`);
+    console.log(`[Tagger] Spawning ${concurrency} parallel workers to optimize ${blobs.length} blobs...\n`);
 
     const logInterval = setInterval(() => {
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         const rate = processed > 0 ? (processed / (Date.now() - startTime) * 1000).toFixed(2) : '0';
         const pct = ((processed + skipped + denied + failed) / blobs.length * 100).toFixed(1);
-        console.log(`[${elapsed}s] Optimized: ${processed} | Denied: ${denied} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s`);
+        console.log(`[${elapsed}s] Optimized: ${processed} | Denied: ${denied} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s${formatChairStats()}`);
     }, 15_000);
 
     const queue = [...blobs];
-    const workers = Array.from({ length: CONCURRENCY }, async () => {
+    const workers = Array.from({ length: concurrency }, async () => {
         while (queue.length > 0) {
             const blob = queue.shift();
             if (!blob) break;
@@ -239,6 +246,10 @@ async function processBlobs(blobs, verifier) {
     console.log(`   - Denied:    ${denied}`);
     console.log(`   - Skipped:   ${skipped}`);
     console.log(`   - Failed:    ${failed}`);
+    if (typeof verifier?.stats === 'function') {
+        const s = verifier.stats();
+        console.log(`   - Verifiers: D3=${s.firstChair}, Q4=${s.secondChair}, Q4-yield=${s.secondChairYielded}, Q4-fallback=${s.secondChairFallbacks}`);
+    }
     console.log(`   - Total Time: ${totalTime}s`);
     return { processed, denied, skipped, failed };
 }
@@ -249,18 +260,18 @@ async function main() {
     const repoFilter = repoFlag ? repoFlag.split('=')[1] : null;
     const allFlag = args.includes('--all');
     const noVerify = args.includes('--no-verify');
+    const noSecondChair = args.includes('--no-second-chair');
     const limitFlag = args.find(a => a.startsWith('--limit='));
     const parsedLimit = limitFlag ? parseInt(limitFlag.split('=')[1], 10) : null;
     const limit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? parsedLimit : null;
 
     if (!repoFilter && !allFlag) {
-        console.log('Usage: node scripts/generate_homelab_tags.js --repo=NAME or --all [--limit=N] [--no-verify]');
+        console.log('Usage: node scripts/generate_homelab_tags.js --repo=NAME or --all [--limit=N] [--no-verify] [--no-second-chair]');
         await pool.end();
         return;
     }
 
     console.log(`Model: ${MODEL} @ ${OLLAMA_HOST}`);
-    console.log(`Concurrency: ${CONCURRENCY}`);
 
     // Verify Ollama connection and model availability
     const ollamaProbe = await probeOllamaModel(OLLAMA_HOST, MODEL);
@@ -274,14 +285,16 @@ async function main() {
     }
     console.log(`Connected to Ollama at ${OLLAMA_HOST} ✓ (${MODEL})`);
 
-    // Configure optional 1st Chair System-1 approve/deny classifier gate
+    // Configure optional 1st Chair System-1 + idle-aware 2nd Chair Qwen4 verifier pool
     const sysOne = resolveSystemOneConfig();
+    const secondChair = resolveSecondChairConfig();
     const effectiveMode = noVerify ? 'off' : sysOne.mode;
-    let verifier = { enabled: false };
+    let systemOneCfg = { enabled: false };
+    let secondChairCfg = { enabled: false };
     if (effectiveMode !== 'off') {
         const sysOneProbe = await probeSystemOne(sysOne.endpoint, sysOne.model);
         if (sysOneProbe.reachable && sysOneProbe.hasModel) {
-            verifier = {
+            systemOneCfg = {
                 enabled: true,
                 endpoint: sysOne.endpoint,
                 model: sysOne.model,
@@ -297,11 +310,38 @@ async function main() {
                 console.error(`System-1 classifier required (TAG_VERIFY_SYSTEM_ONE=strict) but unavailable at ${sysOne.endpoint}: ${detail}`);
                 process.exit(1);
             }
-            console.warn(`System-1 classifier unavailable at ${sysOne.endpoint} (${detail}); continuing unverified.`);
+            console.warn(`System-1 classifier unavailable at ${sysOne.endpoint} (${detail}); continuing without D3.`);
+        }
+
+        if (!noSecondChair && secondChair.mode !== 'off') {
+            const q4Probe = await probeSystemOne(secondChair.endpoint, secondChair.model);
+            if (q4Probe.reachable && q4Probe.hasModel) {
+                secondChairCfg = {
+                    enabled: true,
+                    endpoint: secondChair.endpoint,
+                    model: secondChair.model,
+                    minGroundedProb: secondChair.minGroundedProb
+                };
+                console.log(`2nd Chair Verifier: ${secondChair.model} @ ${secondChair.endpoint} ✓ (idle-aware)`);
+            } else {
+                const detail = !q4Probe.reachable
+                    ? q4Probe.error
+                    : `model '${secondChair.model}' not loaded (found: ${q4Probe.models.join(', ') || 'none'})`;
+                console.warn(`2nd Chair verifier unavailable at ${secondChair.endpoint} (${detail}); continuing with D3 only.`);
+            }
         }
     } else {
         console.log('System-1 Classifier: DISABLED');
     }
+
+    const verifier = (systemOneCfg.enabled || secondChairCfg.enabled)
+        ? createChairVerifierPool({ systemOne: systemOneCfg, secondChair: secondChairCfg })
+        : { enabled: false };
+
+    const activeConcurrency = process.env.TAG_CONCURRENCY
+        ? CONCURRENCY
+        : (systemOneCfg.enabled && secondChairCfg.enabled ? 4 : 2);
+    console.log(`Concurrency: ${activeConcurrency}`);
 
     // Query latest unique code files that need optimized tags
     const { queryText, params } = buildHomelabTagQuery({ repoFilter, limit });
@@ -323,7 +363,7 @@ async function main() {
         return;
     }
 
-    await processBlobs(result.rows, verifier);
+    await processBlobs(result.rows, verifier, activeConcurrency);
     await pool.end();
 }
 

@@ -6,6 +6,8 @@ export const DEFAULT_TAG_MODEL = 'gemma4:e2b';
 export const DEFAULT_OLLAMA_HOST = 'http://127.0.0.1:11434';
 export const DEFAULT_SYSTEM_ONE_HOST = 'http://192.168.1.240:18080';
 export const DEFAULT_SYSTEM_ONE_MODEL = 'vllm-d3:q4_k_m';
+export const DEFAULT_SECOND_CHAIR_HOST = 'http://192.168.1.225:18080';
+export const DEFAULT_SECOND_CHAIR_MODEL = 'qwen4-35b-a3b:arete-wave82';
 const DEFAULT_CONCURRENCY = 2;
 
 const RESOLVED_MODELS_PATH = path.resolve(
@@ -114,6 +116,57 @@ export function resolveSystemOneConfig(env = process.env) {
     };
 }
 
+export function resolveSecondChairConfig(env = process.env) {
+    const chairs = loadResolvedChairEndpoints();
+    const rawEndpoint =
+        env.TAG_SECOND_CHAIR_URL ||
+        env.SECOND_CHAIR_URL ||
+        env.LLAMA_SECOND_CHAIR_URL ||
+        chairs?.second_chair ||
+        DEFAULT_SECOND_CHAIR_HOST;
+    const endpoint = String(rawEndpoint).trim().replace(/\/+$/, '').replace(/\/v1\/chat\/completions$/, '');
+    const model = String(env.TAG_SECOND_CHAIR_MODEL || env.SECOND_CHAIR_MODEL || DEFAULT_SECOND_CHAIR_MODEL).trim();
+
+    const rawMode = String(env.TAG_VERIFY_SECOND_CHAIR ?? 'auto').trim().toLowerCase();
+    const mode = (rawMode === 'false' || rawMode === '0' || rawMode === 'off' || rawMode === 'no')
+        ? 'off'
+        : 'auto';
+
+    return {
+        endpoint,
+        model,
+        mode,
+        minGroundedProb: clampProb(env.TAG_SYSTEM_ONE_MIN_GROUNDED, 0.50)
+    };
+}
+
+export async function isLlamaServerIdle(endpoint, { fetchImpl = globalThis.fetch, timeoutMs = 2000 } = {}) {
+    const baseEndpoint = String(endpoint || '')
+        .trim()
+        .replace(/\/+$/, '')
+        .replace(/\/v1\/chat\/completions$/, '')
+        .replace(/\/v1\/systemone$/, '');
+    if (!baseEndpoint) return false;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const resp = await fetchImpl(`${baseEndpoint}/slots`, { signal: controller.signal });
+        if (!resp.ok) return false;
+        const slots = await resp.json();
+        if (!Array.isArray(slots) || slots.length === 0) return false;
+        return slots.some(slot => slot && typeof slot === 'object' && slot.is_processing === false);
+    } catch {
+        return false;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function buildCandidateState({ fileName, content, summary, tags = [] }) {
+    const tagsSection = Array.isArray(tags) && tags.length > 0 ? `\nTags: ${JSON.stringify(tags)}` : '';
+    return `File: ${fileName}\n\nSource Code:\n${String(content || '').slice(0, 3500)}\n\nCandidate Metadata:\nSummary: ${summary}${tagsSection}`;
+}
+
 export async function probeOllamaModel(host, model, { fetchImpl = globalThis.fetch, timeoutMs = 5000 } = {}) {
     const baseHost = String(host || '').trim().replace(/\/+$/, '');
     const controller = new AbortController();
@@ -195,8 +248,7 @@ export async function verifyTagCandidateWithSystemOne({
         .replace(/\/+$/, '')
         .replace(/\/v1\/systemone$/, '');
     const url = `${baseEndpoint}/v1/systemone`;
-    const tagsSection = Array.isArray(tags) && tags.length > 0 ? `\nTags: ${JSON.stringify(tags)}` : '';
-    const state = `File: ${fileName}\n\nSource Code:\n${String(content || '').slice(0, 3500)}\n\nCandidate Metadata:\nSummary: ${summary}${tagsSection}`;
+    const state = buildCandidateState({ fileName, content, summary, tags });
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -234,7 +286,8 @@ export async function verifyTagCandidateWithSystemOne({
                 denyProb: 0,
                 groundedProb: 0,
                 reason: 'systemone_error',
-                error: `HTTP ${resp.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`
+                error: `HTTP ${resp.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`,
+                verifierChair: 'first_chair'
             };
         }
 
@@ -247,7 +300,8 @@ export async function verifyTagCandidateWithSystemOne({
                 approveProb: 0,
                 denyProb: 0,
                 groundedProb: 0,
-                reason: 'invalid_systemone_response'
+                reason: 'invalid_systemone_response',
+                verifierChair: 'first_chair'
             };
         }
 
@@ -263,7 +317,8 @@ export async function verifyTagCandidateWithSystemOne({
                 approveProb: Number.isFinite(approveProb) ? approveProb : 0,
                 denyProb: Number.isFinite(denyProb) ? denyProb : 0,
                 groundedProb: Number.isFinite(groundedProb) ? groundedProb : 0,
-                reason: 'invalid_systemone_response'
+                reason: 'invalid_systemone_response',
+                verifierChair: 'first_chair'
             };
         }
 
@@ -282,7 +337,8 @@ export async function verifyTagCandidateWithSystemOne({
             approveProb: Number.isFinite(approveProb) ? approveProb : 0,
             denyProb: Number.isFinite(denyProb) ? denyProb : 0,
             groundedProb: Number.isFinite(groundedProb) ? groundedProb : 0,
-            reason
+            reason,
+            verifierChair: 'first_chair'
         };
     } catch (err) {
         return {
@@ -292,11 +348,215 @@ export async function verifyTagCandidateWithSystemOne({
             denyProb: 0,
             groundedProb: 0,
             reason: 'systemone_error',
-            error: err.message
+            error: err.message,
+            verifierChair: 'first_chair'
         };
     } finally {
         clearTimeout(timer);
     }
+}
+
+export async function verifyTagCandidateWithSecondChair({
+    content,
+    fileName,
+    summary,
+    tags = [],
+    endpoint,
+    model = DEFAULT_SECOND_CHAIR_MODEL,
+    minGroundedProb = 0.50,
+    timeoutMs = 30_000,
+    fetchImpl = globalThis.fetch
+} = {}) {
+    const baseEndpoint = String(endpoint || DEFAULT_SECOND_CHAIR_HOST)
+        .trim()
+        .replace(/\/+$/, '')
+        .replace(/\/v1\/chat\/completions$/, '');
+    const url = `${baseEndpoint}/v1/chat/completions`;
+    const userState = buildCandidateState({ fileName, content, summary, tags });
+    const systemPrompt = 'You are a strict code-metadata verifier. Evaluate whether the candidate summary and tags accurately, specifically, and faithfully describe the source code without hallucinations or generic filler (such as "This file contains code"). Reply ONLY with compact JSON: {"verdict":"approve"|"deny","grounded":0.0-1.0}';
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const resp = await fetchImpl(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model,
+                temperature: 0,
+                max_tokens: 48,
+                reasoning_budget: 0,
+                messages: [
+                    { role: 'system', content: systemPrompt },
+                    { role: 'user', content: userState }
+                ]
+            }),
+            signal: controller.signal
+        });
+
+        if (!resp.ok) {
+            const errText = typeof resp.text === 'function' ? await resp.text().catch(() => '') : '';
+            return {
+                approved: false,
+                choice: 'deny',
+                approveProb: 0,
+                denyProb: 0,
+                groundedProb: 0,
+                reason: 'second_chair_error',
+                error: `HTTP ${resp.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`,
+                verifierChair: 'second_chair'
+            };
+        }
+
+        const data = await resp.json();
+        const raw = typeof data?.choices?.[0]?.message?.content === 'string'
+            ? data.choices[0].message.content.trim()
+            : '';
+        if (!raw) {
+            return {
+                approved: false,
+                choice: 'deny',
+                approveProb: 0,
+                denyProb: 0,
+                groundedProb: 0,
+                reason: 'second_chair_error',
+                error: 'Empty response content',
+                verifierChair: 'second_chair'
+            };
+        }
+
+        let cleaned = raw.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '').trim();
+        const firstBrace = cleaned.indexOf('{');
+        const lastBrace = cleaned.lastIndexOf('}');
+        if (firstBrace >= 0 && lastBrace > firstBrace) {
+            cleaned = cleaned.substring(firstBrace, lastBrace + 1);
+        }
+        const parsed = JSON.parse(cleaned);
+        const verdict = parsed?.verdict === 'approve' || parsed?.verdict === 'deny' ? parsed.verdict : null;
+        const grounded = toFiniteNumber(parsed?.grounded);
+
+        if (!verdict || !Number.isFinite(grounded) || grounded < 0 || grounded > 1) {
+            return {
+                approved: false,
+                choice: 'deny',
+                approveProb: 0,
+                denyProb: 0,
+                groundedProb: 0,
+                reason: 'second_chair_error',
+                error: 'Invalid verifier JSON payload',
+                verifierChair: 'second_chair'
+            };
+        }
+
+        let reason = 'approved';
+        if (verdict !== 'approve') {
+            reason = 'classifier_denied';
+        } else if (grounded < minGroundedProb) {
+            reason = 'low_grounded_prob';
+        }
+
+        return {
+            approved: reason === 'approved',
+            choice: verdict,
+            approveProb: verdict === 'approve' ? grounded : 0,
+            denyProb: verdict === 'deny' ? 1 : 0,
+            groundedProb: grounded,
+            reason,
+            verifierChair: 'second_chair'
+        };
+    } catch (err) {
+        return {
+            approved: false,
+            choice: 'deny',
+            approveProb: 0,
+            denyProb: 0,
+            groundedProb: 0,
+            reason: 'second_chair_error',
+            error: err.message,
+            verifierChair: 'second_chair'
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+export function createChairVerifierPool({
+    systemOne = null,
+    secondChair = null,
+    cooldownMs = 30_000,
+    fetchImpl = globalThis.fetch
+} = {}) {
+    const sysEnabled = Boolean(systemOne?.enabled);
+    const q4Enabled = Boolean(secondChair?.enabled);
+    let q4InFlight = false;
+    let q4CooldownUntil = 0;
+    const counters = {
+        firstChair: 0,
+        secondChair: 0,
+        secondChairYielded: 0,
+        secondChairFallbacks: 0
+    };
+
+    return {
+        enabled: sysEnabled || q4Enabled,
+        stats() {
+            return { ...counters };
+        },
+        async verify(candidate) {
+            if (q4Enabled && !q4InFlight && Date.now() >= q4CooldownUntil) {
+                q4InFlight = true;
+                try {
+                    const idle = await isLlamaServerIdle(secondChair.endpoint, { fetchImpl });
+                    if (idle) {
+                        const res = await verifyTagCandidateWithSecondChair({
+                            ...candidate,
+                            endpoint: secondChair.endpoint,
+                            model: secondChair.model,
+                            minGroundedProb: secondChair.minGroundedProb,
+                            timeoutMs: candidate.timeoutMs,
+                            fetchImpl
+                        });
+                        if (res.reason !== 'second_chair_error') {
+                            counters.secondChair++;
+                            return res;
+                        }
+                        q4CooldownUntil = Date.now() + cooldownMs;
+                        counters.secondChairFallbacks++;
+                        if (!sysEnabled) {
+                            return res;
+                        }
+                    } else {
+                        counters.secondChairYielded++;
+                    }
+                } finally {
+                    q4InFlight = false;
+                }
+            }
+
+            if (sysEnabled) {
+                counters.firstChair++;
+                return verifyTagCandidateWithSystemOne({
+                    ...candidate,
+                    endpoint: systemOne.endpoint,
+                    model: systemOne.model,
+                    minApproveProb: systemOne.minApproveProb,
+                    minGroundedProb: systemOne.minGroundedProb,
+                    timeoutMs: candidate.timeoutMs,
+                    fetchImpl
+                });
+            }
+
+            counters.secondChair++;
+            return verifyTagCandidateWithSecondChair({
+                ...candidate,
+                endpoint: secondChair.endpoint,
+                model: secondChair.model,
+                minGroundedProb: secondChair.minGroundedProb,
+                timeoutMs: candidate.timeoutMs,
+                fetchImpl
+            });
+        }
+    };
 }
 
 function parseTagJson(raw, maxTags = 8) {
@@ -416,18 +676,23 @@ export async function generateVerifiedTags({
             return { status: 'unverified', result, verification: null, attempts: attempt + 1 };
         }
 
-        const verification = await verifyTagCandidateWithSystemOne({
+        const candidate = {
             content,
             fileName,
             summary: result.summary,
             tags: result.tags,
-            endpoint: verifier.endpoint,
-            model: verifier.model,
-            minApproveProb: verifier.minApproveProb,
-            minGroundedProb: verifier.minGroundedProb,
-            timeoutMs: verifier.timeoutMs ?? timeoutMs,
-            fetchImpl
-        });
+            timeoutMs: verifier.timeoutMs ?? timeoutMs
+        };
+        const verification = typeof verifier.verify === 'function'
+            ? await verifier.verify(candidate)
+            : await verifyTagCandidateWithSystemOne({
+                ...candidate,
+                endpoint: verifier.endpoint,
+                model: verifier.model,
+                minApproveProb: verifier.minApproveProb,
+                minGroundedProb: verifier.minGroundedProb,
+                fetchImpl
+            });
 
         lastCandidate = result;
         lastVerification = verification;
