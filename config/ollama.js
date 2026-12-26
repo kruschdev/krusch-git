@@ -384,8 +384,8 @@ export async function verifyTagCandidateWithSecondChair({
             body: JSON.stringify({
                 model,
                 temperature: 0,
-                max_tokens: 48,
-                reasoning_budget: 0,
+                max_tokens: 384,
+                response_format: { type: 'json_object' },
                 messages: [
                     { role: 'system', content: systemPrompt },
                     { role: 'user', content: userState }
@@ -484,12 +484,16 @@ export function createChairVerifierPool({
     systemOne = null,
     secondChair = null,
     cooldownMs = 30_000,
+    yieldBackoffMs = 2_000,
     fetchImpl = globalThis.fetch
 } = {}) {
     const sysEnabled = Boolean(systemOne?.enabled);
     const q4Enabled = Boolean(secondChair?.enabled);
     let q4InFlight = false;
+    let d3InFlight = false;
     let q4CooldownUntil = 0;
+    let q4YieldUntil = 0;
+    const waiters = [];
     const counters = {
         firstChair: 0,
         secondChair: 0,
@@ -497,18 +501,111 @@ export function createChairVerifierPool({
         secondChairFallbacks: 0
     };
 
+    const wakeNextWaiter = () => {
+        if (waiters.length > 0) {
+            const wake = waiters.shift();
+            wake();
+        }
+    };
+
+    const waitForSlot = (fallbackMs = null) => new Promise((resolve) => {
+        let timer = null;
+        const done = () => {
+            if (timer) clearTimeout(timer);
+            const idx = waiters.indexOf(done);
+            if (idx >= 0) waiters.splice(idx, 1);
+            resolve();
+        };
+        waiters.push(done);
+        if (fallbackMs !== null && fallbackMs > 0) {
+            timer = setTimeout(done, fallbackMs);
+        }
+    });
+
     return {
         enabled: sysEnabled || q4Enabled,
         stats() {
             return { ...counters };
         },
         async verify(candidate) {
-            if (q4Enabled && !q4InFlight && Date.now() >= q4CooldownUntil) {
-                q4InFlight = true;
-                try {
-                    const idle = await isLlamaServerIdle(secondChair.endpoint, { fetchImpl });
-                    if (idle) {
-                        const res = await verifyTagCandidateWithSecondChair({
+            let triedQ4 = false;
+            while (true) {
+                const now = Date.now();
+                const q4Eligible = q4Enabled && !triedQ4 && !q4InFlight && now >= q4CooldownUntil && now >= q4YieldUntil;
+                if (q4Eligible) {
+                    triedQ4 = true;
+                    q4InFlight = true;
+                    let retryWithOtherChair = false;
+                    try {
+                        const idle = await isLlamaServerIdle(secondChair.endpoint, { fetchImpl });
+                        if (idle) {
+                            const res = await verifyTagCandidateWithSecondChair({
+                                ...candidate,
+                                endpoint: secondChair.endpoint,
+                                model: secondChair.model,
+                                minGroundedProb: secondChair.minGroundedProb,
+                                timeoutMs: candidate.timeoutMs,
+                                fetchImpl
+                            });
+                            if (res.reason !== 'second_chair_error') {
+                                counters.secondChair++;
+                                return res;
+                            }
+                            q4CooldownUntil = Date.now() + cooldownMs;
+                            counters.secondChairFallbacks++;
+                            if (!sysEnabled) {
+                                return res;
+                            }
+                            retryWithOtherChair = true;
+                        } else {
+                            counters.secondChairYielded++;
+                            q4YieldUntil = Date.now() + yieldBackoffMs;
+                            if (!sysEnabled) {
+                                counters.secondChair++;
+                                return await verifyTagCandidateWithSecondChair({
+                                    ...candidate,
+                                    endpoint: secondChair.endpoint,
+                                    model: secondChair.model,
+                                    minGroundedProb: secondChair.minGroundedProb,
+                                    timeoutMs: candidate.timeoutMs,
+                                    fetchImpl
+                                });
+                            }
+                            retryWithOtherChair = true;
+                        }
+                    } finally {
+                        q4InFlight = false;
+                        wakeNextWaiter();
+                    }
+                    if (retryWithOtherChair) {
+                        continue;
+                    }
+                }
+
+                if (sysEnabled && !d3InFlight) {
+                    d3InFlight = true;
+                    try {
+                        counters.firstChair++;
+                        return await verifyTagCandidateWithSystemOne({
+                            ...candidate,
+                            endpoint: systemOne.endpoint,
+                            model: systemOne.model,
+                            minApproveProb: systemOne.minApproveProb,
+                            minGroundedProb: systemOne.minGroundedProb,
+                            timeoutMs: candidate.timeoutMs,
+                            fetchImpl
+                        });
+                    } finally {
+                        d3InFlight = false;
+                        wakeNextWaiter();
+                    }
+                }
+
+                if (!sysEnabled && !q4InFlight) {
+                    q4InFlight = true;
+                    try {
+                        counters.secondChair++;
+                        return await verifyTagCandidateWithSecondChair({
                             ...candidate,
                             endpoint: secondChair.endpoint,
                             model: secondChair.model,
@@ -516,45 +613,20 @@ export function createChairVerifierPool({
                             timeoutMs: candidate.timeoutMs,
                             fetchImpl
                         });
-                        if (res.reason !== 'second_chair_error') {
-                            counters.secondChair++;
-                            return res;
-                        }
-                        q4CooldownUntil = Date.now() + cooldownMs;
-                        counters.secondChairFallbacks++;
-                        if (!sysEnabled) {
-                            return res;
-                        }
-                    } else {
-                        counters.secondChairYielded++;
+                    } finally {
+                        q4InFlight = false;
+                        wakeNextWaiter();
                     }
-                } finally {
-                    q4InFlight = false;
                 }
-            }
 
-            if (sysEnabled) {
-                counters.firstChair++;
-                return verifyTagCandidateWithSystemOne({
-                    ...candidate,
-                    endpoint: systemOne.endpoint,
-                    model: systemOne.model,
-                    minApproveProb: systemOne.minApproveProb,
-                    minGroundedProb: systemOne.minGroundedProb,
-                    timeoutMs: candidate.timeoutMs,
-                    fetchImpl
-                });
+                const nextRetryMs = !sysEnabled
+                    ? Math.max(50, Math.min(q4YieldUntil, q4CooldownUntil) - Date.now())
+                    : (q4Enabled && !q4InFlight ? Math.max(50, Math.min(
+                        q4YieldUntil > now ? q4YieldUntil - now : Infinity,
+                        q4CooldownUntil > now ? q4CooldownUntil - now : Infinity
+                    )) : null);
+                await waitForSlot(Number.isFinite(nextRetryMs) ? nextRetryMs : null);
             }
-
-            counters.secondChair++;
-            return verifyTagCandidateWithSecondChair({
-                ...candidate,
-                endpoint: secondChair.endpoint,
-                model: secondChair.model,
-                minGroundedProb: secondChair.minGroundedProb,
-                timeoutMs: candidate.timeoutMs,
-                fetchImpl
-            });
         }
     };
 }

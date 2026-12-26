@@ -438,7 +438,7 @@ test('isLlamaServerIdle checks /slots and fails closed on errors', async () => {
     );
 });
 
-test('verifyTagCandidateWithSecondChair sends reasoning_budget:0 and fails closed on deny, low grounded, bad JSON, and HTTP 500', async () => {
+test('verifyTagCandidateWithSecondChair sends max_tokens:384 + json_object and fails closed on deny, low grounded, bad JSON, and HTTP 500', async () => {
     let capturedBody = null;
     const approved = await verifyTagCandidateWithSecondChair({
         content: 'export function resolveConfig() {}',
@@ -454,7 +454,8 @@ test('verifyTagCandidateWithSecondChair sends reasoning_budget:0 and fails close
             });
         }
     });
-    assert.equal(capturedBody.reasoning_budget, 0);
+    assert.equal(capturedBody.max_tokens, 384);
+    assert.deepEqual(capturedBody.response_format, { type: 'json_object' });
     assert.equal(approved.approved, true);
     assert.equal(approved.verifierChair, 'second_chair');
     assert.equal(approved.groundedProb, 0.92);
@@ -544,6 +545,7 @@ test('createChairVerifierPool routes idle Q4, prevents double-booking, yields wh
         systemOne: { enabled: true, endpoint: 'http://192.168.1.240:18080', model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
         secondChair: { enabled: true, endpoint: 'http://192.168.1.225:18080', model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
         cooldownMs: 60_000,
+        yieldBackoffMs: 0,
         fetchImpl
     });
 
@@ -573,6 +575,80 @@ test('createChairVerifierPool routes idle Q4, prevents double-booking, yields wh
     const r5 = await poolVerifier.verify({ content: 'const e = 5;', fileName: 'e.js', summary: 'Defines e.', tags: ['const'] });
     assert.equal(r5.verifierChair, 'first_chair');
     assert.equal(q4Calls.length, q4CountAfterError);
+});
+
+test('createChairVerifierPool queues excess workers until Q4 or D3 frees up without D3 HTTP pile-up', async () => {
+    const q4Gates = [];
+    let releaseD3;
+    const d3Gate = new Promise((r) => { releaseD3 = r; });
+    const assignments = [];
+
+    const fetchImpl = async (url, init) => {
+        if (url.endsWith('/slots')) {
+            return jsonResponse([{ id: 0, is_processing: false }]);
+        }
+        if (url.endsWith('/v1/chat/completions')) {
+            const body = JSON.parse(init.body);
+            const name = body.messages[1].content.match(/File: (\S+)/)[1];
+            assignments.push({ name, chair: 'second_chair' });
+            await new Promise((r) => { q4Gates.push(r); });
+            return jsonResponse({ choices: [{ message: { content: '{"verdict":"approve","grounded":0.95}' } }] });
+        }
+        if (url.endsWith('/v1/systemone')) {
+            const body = JSON.parse(init.body);
+            const name = body.state.match(/File: (\S+)/)[1];
+            assignments.push({ name, chair: 'first_chair' });
+            await d3Gate;
+            return jsonResponse({
+                answers: {
+                    verdict: { choice: 'approve', probabilities: { approve: 0.99, deny: 0.01 } },
+                    is_grounded: { noul: 0.97 }
+                }
+            });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const poolVerifier = createChairVerifierPool({
+        systemOne: { enabled: true, endpoint: 'http://192.168.1.240:18080', model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
+        secondChair: { enabled: true, endpoint: 'http://192.168.1.225:18080', model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
+        fetchImpl
+    });
+
+    const p1 = poolVerifier.verify({ content: 'const a = 1;', fileName: 'f1.js', summary: 'One.', tags: ['one'] });
+    const p2 = poolVerifier.verify({ content: 'const b = 2;', fileName: 'f2.js', summary: 'Two.', tags: ['two'] });
+    const p3 = poolVerifier.verify({ content: 'const c = 3;', fileName: 'f3.js', summary: 'Three.', tags: ['three'] });
+    const p4 = poolVerifier.verify({ content: 'const d = 4;', fileName: 'f4.js', summary: 'Four.', tags: ['four'] });
+
+    try {
+        // Let microtasks advance so f1 enters Q4 and f2 enters D3; f3 & f4 must wait (not pile into D3)
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(assignments.length, 2);
+        assert.deepEqual(
+            [...assignments].sort((a, b) => a.name.localeCompare(b.name)),
+            [
+                { name: 'f1.js', chair: 'second_chair' },
+                { name: 'f2.js', chair: 'first_chair' }
+            ]
+        );
+
+        // Release Q4 #1 — f3 must immediately take Q4 while D3 is still busy with f2
+        q4Gates.shift()();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.deepEqual(assignments[2], { name: 'f3.js', chair: 'second_chair' });
+        assert.equal(assignments.length, 3);
+
+        // Release Q4 #2 — f4 takes Q4 while D3 is still busy with f2
+        q4Gates.shift()();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.deepEqual(assignments[3], { name: 'f4.js', chair: 'second_chair' });
+    } finally {
+        while (q4Gates.length > 0) q4Gates.shift()();
+        releaseD3();
+    }
+    await Promise.all([p1, p2, p3, p4]);
+    assert.equal(poolVerifier.stats().secondChair, 3);
+    assert.equal(poolVerifier.stats().firstChair, 1);
 });
 
 after(async () => {

@@ -149,7 +149,7 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
     const formatChairStats = () => {
         if (typeof verifier?.stats !== 'function') return '';
         const s = verifier.stats();
-        return ` | D3: ${s.firstChair} | Q4: ${s.secondChair} | Q4-yield: ${s.secondChairYielded}`;
+        return ` | D3: ${s.firstChair} | Q4: ${s.secondChair} | Q4-yield: ${s.secondChairYielded} | Q4-fb: ${s.secondChairFallbacks}`;
     };
 
     console.log(`[Tagger] Spawning ${concurrency} parallel workers to optimize ${blobs.length} blobs...\n`);
