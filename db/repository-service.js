@@ -87,7 +87,6 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
                        SELECT 1 FROM repo_snapshot_staging_objects so
                         JOIN repo_snapshots rs ON rs.id = so.snapshot_id
                         WHERE rs.status = 'staging'
-                          AND rs.lease_expires_at > clock_timestamp()
                           AND so.object_type = 'commit'
                           AND so.object_id = c.id
                    )
@@ -121,7 +120,6 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
                        SELECT 1 FROM repo_snapshot_staging_objects so
                         JOIN repo_snapshots rs ON rs.id = so.snapshot_id
                         WHERE rs.status = 'staging'
-                          AND rs.lease_expires_at > clock_timestamp()
                           AND so.object_type = 'tree'
                           AND so.object_id = t.id
                    )
@@ -143,7 +141,7 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
             if (count === 0) break;
         }
 
-        // 3. Delete unreferenced blobs (respecting repo_files, tree_entries, symbols/edges, and active staging leases)
+        // 3. Delete unreferenced blobs (respecting repo_files, tree_entries, symbols/edges, and all remaining staging pins)
         const blobDel = await dbClient.query(`
             DELETE FROM blobs b
              WHERE NOT EXISTS (SELECT 1 FROM repo_files rf WHERE rf.blob_id = b.id)
@@ -154,7 +152,6 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
                    SELECT 1 FROM repo_snapshot_staging_objects so
                     JOIN repo_snapshots rs ON rs.id = so.snapshot_id
                     WHERE rs.status = 'staging'
-                      AND rs.lease_expires_at > clock_timestamp()
                       AND so.object_type = 'blob'
                       AND so.object_id = b.id
                )

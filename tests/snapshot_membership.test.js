@@ -259,8 +259,9 @@ test('snapshot membership: shared-SHA isolation, unscoped read survival, FTS pat
         'buildBackfillQuery must exclude deleted original owner and inactive ghost membership'
     );
 
-    // Verify FTS superset prefilter never drops unsplit camelCase->lowercase lexeme matches (e.g. fooBar matching foobar in summary)
-    await query(`UPDATE blobs SET summary = 'handles foobar normalization cleanly' WHERE id = $1`, [sharedBlobId]);
+    // Verify FTS superset prefilter never drops unsplit camelCase->lowercase lexeme matches (fooBar -> foobar)
+    // AND never double-stems English lexemes (defenSive -> defensive)
+    await query(`UPDATE blobs SET summary = 'handles foobar normalization cleanly with defensive checks' WHERE id = $1`, [sharedBlobId]);
     const camelHits = await searchBlobs('fooBar', 10, snapB.repoId, {
         search_type: 'keyword',
         include_bridges: false
@@ -268,6 +269,14 @@ test('snapshot membership: shared-SHA isolation, unscoped read survival, FTS pat
     assert.ok(
         camelHits.some((r) => r.id === sharedBlobId),
         'FTS prefilter must preserve unsplit simple/english lexeme matches like fooBar -> foobar'
+    );
+    const stemHits = await searchBlobs('defenSive', 10, snapB.repoId, {
+        search_type: 'keyword',
+        include_bridges: false
+    });
+    assert.ok(
+        stemHits.some((r) => r.id === sharedBlobId),
+        'FTS prefilter must not double-stem English lexemes like defenSive -> defensive'
     );
 
     // No-op deleteRepositorySafely must include gcCommits: 0

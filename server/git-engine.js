@@ -71,13 +71,17 @@ function inlineMissingFtsColumns(sqlText, { includeSymbolSpine = true } = {}) {
 
 function buildDisjunctiveTsQueryExpr(rawParam, expandedParam) {
     return `(
-        CASE WHEN array_length(tsvector_to_array(to_tsvector('simple', ${rawParam})), 1) > 0
-             THEN to_tsquery('simple', array_to_string(tsvector_to_array(to_tsvector('simple', ${rawParam})), ' | '))
-             ELSE ''::tsquery END
+        COALESCE(
+            (SELECT string_agg('''' || replace(replace(lex, E'\\\\', E'\\\\\\\\'), '''', '''''') || '''', ' | ')
+               FROM unnest(tsvector_to_array(to_tsvector('simple', ${rawParam}))) AS lex)::tsquery,
+            ''::tsquery
+        )
         ||
-        CASE WHEN array_length(tsvector_to_array(to_tsvector('english', ${rawParam})), 1) > 0
-             THEN to_tsquery('english', array_to_string(tsvector_to_array(to_tsvector('english', ${rawParam})), ' | '))
-             ELSE ''::tsquery END
+        COALESCE(
+            (SELECT string_agg('''' || replace(replace(lex, E'\\\\', E'\\\\\\\\'), '''', '''''') || '''', ' | ')
+               FROM unnest(tsvector_to_array(to_tsvector('english', ${rawParam}))) AS lex)::tsquery,
+            ''::tsquery
+        )
         ||
         CASE WHEN ${expandedParam} <> ''
              THEN (websearch_to_tsquery('simple', ${expandedParam}) || websearch_to_tsquery('english', ${expandedParam}))
@@ -89,7 +93,7 @@ function buildPositiveDisjunctionClause(tsqAlias = 'tsq_any') {
     return `(b.content_tsv @@ ${tsqAlias}.q OR rf.path_tsv @@ ${tsqAlias}.q)`;
 }
 
-async function querySnapshotFtsWithTargetedFallback(sql, params, legacySql, buildNoModelSqlAndParams) {
+async function querySnapshotFtsWithTargetedFallback(sql, params, legacySql, buildNoModelSqlAndParams, buildNoSpineOnly = null) {
     try {
         return await query(sql, params);
     } catch (err) {
@@ -103,8 +107,23 @@ async function querySnapshotFtsWithTargetedFallback(sql, params, legacySql, buil
                     return await query(inlineMissingFtsColumns(sql, { includeSymbolSpine: true }), params);
                 } catch (err2) {
                     if (!err2 || err2.code !== '42703') throw err2;
+                    if (typeof buildNoSpineOnly === 'function') {
+                        try {
+                            const noSpineSql = buildNoSpineOnly(inlineMissingFtsColumns(sql, { includeSymbolSpine: false }));
+                            return await query(noSpineSql, params);
+                        } catch (err3) {
+                            if (!err3 || err3.code !== '42703') throw err3;
+                        }
+                    }
                     const downgraded = buildNoModelSqlAndParams(inlineMissingFtsColumns(sql, { includeSymbolSpine: false }));
                     return await query(downgraded.sql, downgraded.params);
+                }
+            }
+            if (typeof buildNoSpineOnly === 'function') {
+                try {
+                    return await query(buildNoSpineOnly(sql), params);
+                } catch (err2) {
+                    if (!err2 || err2.code !== '42703') throw err2;
                 }
             }
             const downgraded = buildNoModelSqlAndParams(sql);
@@ -1007,12 +1026,18 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
         const params = [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery, activeModel];
         let res;
         try {
-            res = await querySnapshotFtsWithTargetedFallback(sql, params, legacySql, (targetSql) => ({
-                sql: targetSql
-                    .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '')
-                    .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
-                params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
-            }));
+            res = await querySnapshotFtsWithTargetedFallback(
+                sql,
+                params,
+                legacySql,
+                (targetSql) => ({
+                    sql: targetSql
+                        .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '')
+                        .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                    params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
+                }),
+                (targetSql) => targetSql.replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
+            );
         } catch (pgErr) {
             if (isHydraGitEnabled()) {
                 const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);

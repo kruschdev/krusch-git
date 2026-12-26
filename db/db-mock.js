@@ -391,6 +391,28 @@ export function createMockDbPool() {
             return { rows: [row], rowCount: 1 };
         }
 
+        // GC expiry CTE: WITH expired AS (UPDATE repo_snapshots SET status = 'aborted' ...) DELETE FROM repo_snapshot_staging_objects
+        if (norm.startsWith('WITH EXPIRED AS') && norm.includes('UPDATE REPO_SNAPSHOTS')) {
+            const nowMs = Date.now();
+            const expiredIds = new Set();
+            for (const snap of repoSnapshots.values()) {
+                if (snap.status === 'staging' && snap.lease_expires_at && new Date(snap.lease_expires_at).getTime() <= nowMs) {
+                    snap.status = 'aborted';
+                    snap.error_message = snap.error_message || 'Staging lease expired during GC';
+                    expiredIds.add(Number(snap.id));
+                }
+            }
+            let deletedPins = 0;
+            for (const [k, v] of repoStagingObjects.entries()) {
+                const snap = repoSnapshots.get(Number(v.snapshot_id));
+                if (expiredIds.has(Number(v.snapshot_id)) || (snap && snap.status === 'aborted')) {
+                    repoStagingObjects.delete(k);
+                    deletedPins++;
+                }
+            }
+            return { rows: [], rowCount: deletedPins };
+        }
+
         // Atomic abort CTE: WITH aborted AS (UPDATE repo_snapshots SET status = 'aborted' ...) DELETE FROM repo_snapshot_staging_objects
         if (norm.startsWith('WITH ABORTED AS') && norm.includes('UPDATE REPO_SNAPSHOTS')) {
             const id = Number(params[0]);
@@ -398,10 +420,14 @@ export function createMockDbPool() {
             if (!snap || snap.status !== 'staging') return { rows: [], rowCount: 0 };
             snap.status = 'aborted';
             snap.error_message = params[1] ?? null;
+            let deletedPins = 0;
             for (const [k, v] of repoStagingObjects.entries()) {
-                if (Number(v.snapshot_id) === id) repoStagingObjects.delete(k);
+                if (Number(v.snapshot_id) === id) {
+                    repoStagingObjects.delete(k);
+                    deletedPins++;
+                }
             }
-            return { rows: [], rowCount: 1 };
+            return { rows: [], rowCount: deletedPins };
         }
 
         // UPDATE repo_snapshots (params[0] is always snapshotId; honor conditional staging & lease predicates)

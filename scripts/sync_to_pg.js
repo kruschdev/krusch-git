@@ -656,11 +656,34 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
     const queryFn = collector?.options?.queryFn || query;
     
     if (collector?.options?.snapshotId) {
-        await queryFn(
-            `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
-             VALUES ($1, 'tree', $2) ON CONFLICT DO NOTHING`,
-            [collector.options.snapshotId, treeSha]
-        );
+        const activePool = collector.options.poolImpl || pool;
+        const pinClient = await activePool.connect();
+        try {
+            await pinClient.query('BEGIN');
+            await pinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
+            const leaseRes = await pinClient.query(
+                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > clock_timestamp() FOR UPDATE`,
+                [collector.options.snapshotId]
+            );
+            if (!leaseRes.rows.length) {
+                throw new Error(`Staging snapshot ${collector.options.snapshotId} lease expired or lost`);
+            }
+            await pinClient.query(
+                `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
+                 VALUES ($1, 'tree', $2) ON CONFLICT DO NOTHING`,
+                [collector.options.snapshotId, treeSha]
+            );
+            await pinClient.query('COMMIT');
+        } catch (pinErr) {
+            try {
+                await pinClient.query('ROLLBACK');
+            } catch (rbErr) {
+                console.error(`[processDirectory] Tree pin rollback failed for ${treeSha}: ${rbErr.message}`);
+            }
+            throw pinErr;
+        } finally {
+            pinClient.release();
+        }
     }
 
     // Insert Tree if not exists

@@ -275,7 +275,35 @@ async function processTree(treeHash, repoId, targetDir, prefix = '', tracker = n
     assertValidSha(treeHash, 'tree SHA');
     if (tracker) {
         tracker.trees.add(treeHash);
-        await pinStagingObject(tracker.snapshotId, 'tree', treeHash);
+        if (tracker.snapshotId) {
+            const pinClient = await pool.connect();
+            try {
+                await pinClient.query('BEGIN');
+                await pinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
+                const leaseRes = await pinClient.query(
+                    `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > clock_timestamp() FOR UPDATE`,
+                    [tracker.snapshotId]
+                );
+                if (!leaseRes.rows.length) {
+                    throw new Error(`Staging snapshot ${tracker.snapshotId} lease expired or lost`);
+                }
+                await pinClient.query(
+                    `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
+                     VALUES ($1, 'tree', $2) ON CONFLICT DO NOTHING`,
+                    [tracker.snapshotId, treeHash]
+                );
+                await pinClient.query('COMMIT');
+            } catch (pinErr) {
+                try {
+                    await pinClient.query('ROLLBACK');
+                } catch (rbErr) {
+                    console.error(`[Import] Tree pin rollback failed for ${treeHash}: ${rbErr.message}`);
+                }
+                throw pinErr;
+            } finally {
+                pinClient.release();
+            }
+        }
     }
 
     const { stdout } = await execFilePromise('git', ['ls-tree', '-z', treeHash], {
