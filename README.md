@@ -104,7 +104,7 @@ node db/migrate.js
 **2. Import Your GitHub History**
 
 > [!WARNING]
-> **Choose your embedding model carefully.** Set your preferred `1024`-dim model (via the Web UI Settings tab or `EMBED_MODEL` in `.env`) *before* running your first import or snapshot. Mixing incompatible vector spaces without re-embedding will degrade semantic search recall.
+> **Choose your embedding model carefully.** Set your preferred `1024`-dim model (via `EMBED_MODEL` in `.env` or `config.json`) *before* running your first import or snapshot. Mixing incompatible vector spaces without re-embedding will degrade semantic search recall.
 
 You can instantly import any local `.git` repository. Krusch-Git will natively parse the Git history, generate semantic embeddings for all blobs and AST symbols, and securely deduplicate them into PostgreSQL:
 ```bash

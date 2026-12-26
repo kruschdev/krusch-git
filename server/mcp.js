@@ -460,7 +460,18 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             let resolvedRepoId = null;
 
             if (blob_id) {
+                const repoParam = repo || project;
+                const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
+                if (hasExplicitRepo) {
+                    resolvedRepoId = await resolveRepoId(repoParam, repository_id);
+                    if (!resolvedRepoId) {
+                        throw new McpError(ErrorCode.InvalidParams, `Repository '${repoParam || repository_id}' not found.`);
+                    }
+                }
                 blob = await getBlob(blob_id);
+                if (blob && resolvedRepoId && Number(blob.repository_id) !== Number(resolvedRepoId)) {
+                    throw new McpError(ErrorCode.InvalidParams, `Blob '${blob_id}' does not belong to repository ${resolvedRepoId}.`);
+                }
             } else if (cleanFilePath) {
                 const repoParam = repo || project;
                 const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
@@ -687,7 +698,19 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
 
             if (blob_id) {
                 assertNoNullByte(String(blob_id), 'blob_id');
-                symbols = await getSymbolsForBlob(blob_id);
+                const repoParam = repo || project;
+                const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
+                let resolvedRepoId = null;
+                if (hasExplicitRepo) {
+                    resolvedRepoId = await resolveRepoId(repoParam, repository_id);
+                    if (!resolvedRepoId) {
+                        throw new McpError(ErrorCode.InvalidParams, `Repository '${repoParam || repository_id}' not found.`);
+                    }
+                }
+                const blobSyms = await getSymbolsForBlob(blob_id);
+                symbols = resolvedRepoId
+                    ? blobSyms.filter(s => Number(s.repository_id) === Number(resolvedRepoId))
+                    : blobSyms;
             } else if (cleanFilePath) {
                 const repoParam = repo || project;
                 const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
@@ -705,7 +728,7 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                       ${resolvedRepoId ? 'AND s.repository_id = $4' : ''}
                     ORDER BY s.start_line ASC, s.symbol_name ASC, s.symbol_type ASC, s.id DESC
                 `, resolvedRepoId ? [cleanFilePath, file_path, escapedPath, resolvedRepoId] : [cleanFilePath, file_path, escapedPath]);
-                symbols = symRes.rows;
+                symbols = symRes.rows.filter(s => !isSensitiveRepoPath(s.file_path));
             }
 
             if (symbols.length === 0) {
@@ -768,7 +791,9 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                 }
             }
 
-            const graph = await getSymbolGraph(targetFilePath, resolvedRepoId);
+            const graph = await getSymbolGraph(targetFilePath, resolvedRepoId, {
+                repoName: repoParam || undefined
+            });
             let output = `=== 🕸️ Dependency Graph for ${targetFilePath}${targetSymbol ? ` (focus: ${targetSymbol})` : ''} ===\n\n`;
 
             if (targetSymbol) {

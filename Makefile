@@ -13,7 +13,7 @@ logs:
 	docker-compose logs -f
 
 shell:
-	docker-compose exec pg-git-app sh
+	docker-compose exec app sh
 
 deploy:
 	@echo "Run /deploy workflow for safe deployment with rsync excludes and health checks"

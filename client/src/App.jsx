@@ -181,6 +181,8 @@ export default function App() {
     const controller = new AbortController();
     blobAbortRef.current = controller;
     const encodedBlobId = encodeURIComponent(blobId);
+    setFileSymbols([]);
+    setGraphData(null);
 
     try {
       const data = await fetchJson(`${API_BASE}/api/blobs/${encodedBlobId}`, controller.signal);
@@ -506,9 +508,13 @@ export default function App() {
                       <li key={item.id} className="search-item" onClick={() => handleSearchResultClick(item)}>
                         <div className="search-item-header">
                           <span className="result-name">{item.file_name || item.id.substring(0, 10)}</span>
-                          {Number(item.similarity) > 0 && (
+                          {Number(item.dense_sim) > 0 ? (
                             <span className="result-score">
-                              {(Number(item.similarity) * 100).toFixed(1)}% match
+                              {(Number(item.dense_sim) * 100).toFixed(1)}% sem
+                            </span>
+                          ) : Number(item.similarity) > 0 && (
+                            <span className="result-score">
+                              score {Number(item.similarity).toFixed(3)}
                             </span>
                           )}
                         </div>

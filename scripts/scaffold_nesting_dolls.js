@@ -14,25 +14,44 @@ import { fileURLToPath } from 'url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MONOREPO_ROOT = path.resolve(__dirname, '../../..');
 const PROJECTS_DIR = path.join(MONOREPO_ROOT, 'projects');
-const PG_GIT_SYNC = 'node $(git rev-parse --show-toplevel)/projects/pg-git/scripts/sync_to_pg.js';
+const PG_GIT_SYNC = 'node $(git rev-parse --show-toplevel)/projects/krusch-git/scripts/sync_to_pg.js';
 
-// Active projects from sync_all_projects.js + sentinel
-const ACTIVE_PROJECTS = [
+// Active projects from env override or default workspace list
+const DEFAULT_ACTIVE_PROJECTS = [
   'annotated', 'berean', 'caren', 'first-things-first', 'heyjb',
   'hivemind-companion-ext', 'home-ai', 'krusch-agentic-mcp',
   'krusch-infra-mcp', 'krusch', 'lightmind', 'money-machine',
   'perkins_snow_removal', 'pocket-lawyer', 'pocket-lawyer-marketing',
   'roughin-suite', 'signet', 'spark', 'krusch-sentinel-mcp'
 ];
+const ACTIVE_PROJECTS = process.env.PROJECTS_LIST
+  ? process.env.PROJECTS_LIST.split(',').map((s) => s.trim()).filter(Boolean)
+  : DEFAULT_ACTIVE_PROJECTS;
 
 // Already scaffolded
-const SKIP = new Set(['pg-git', 'krusch-memory-mcp']);
+const SKIP = new Set(['pg-git', 'krusch-git', 'krusch-memory-mcp']);
+
+export function sanitizeGitRemoteUrl(rawUrl) {
+  const value = String(rawUrl || '').trim();
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.username || parsed.password) {
+      parsed.username = '';
+      parsed.password = '';
+    }
+    return parsed.href.replace(/\/$/, '');
+  } catch {
+    // Handle SCP-like SSH remotes (git@host:org/repo.git) by stripping embedded tokens if present
+    return value.replace(/:\/\/[^/@\s]+@/, '://').replace(/^[^/@\s]+:[^/@\s]+@/, '');
+  }
+}
 
 function hasOwnGitRemote(projPath) {
   try {
     if (!fs.existsSync(path.join(projPath, '.git'))) return null;
     const remote = execSync('git remote get-url origin 2>/dev/null', { cwd: projPath }).toString().trim();
-    return remote || null;
+    return sanitizeGitRemoteUrl(remote);
   } catch { return null; }
 }
 
@@ -139,41 +158,47 @@ git push origin main
 `;
 }
 
-// Main
-let created = 0, skipped = 0, updated = 0;
+function main() {
+  let created = 0, skipped = 0;
 
-for (const name of ACTIVE_PROJECTS) {
-  if (SKIP.has(name)) { skipped++; continue; }
-  
-  const projPath = path.join(PROJECTS_DIR, name);
-  if (!fs.existsSync(projPath)) {
-    console.log(`⏭️  ${name} — directory not found, skipping`);
-    skipped++;
-    continue;
+  for (const name of ACTIVE_PROJECTS) {
+    if (SKIP.has(name)) { skipped++; continue; }
+    
+    const projPath = path.join(PROJECTS_DIR, name);
+    if (!fs.existsSync(projPath)) {
+      console.log(`⏭️  ${name} — directory not found, skipping`);
+      skipped++;
+      continue;
+    }
+
+    if (isAlreadyUpdated(projPath)) {
+      console.log(`✅ ${name} — already up-to-date`);
+      skipped++;
+      continue;
+    }
+
+    const wfDir = path.join(projPath, '.agent/workflows');
+    fs.mkdirSync(wfDir, { recursive: true });
+
+    // Always create close + continue
+    fs.writeFileSync(path.join(wfDir, 'close.md'), generateClose(name));
+    fs.writeFileSync(path.join(wfDir, 'continue.md'), generateContinue(name));
+    
+    // Only create commit.md if project has own git remote
+    const remote = hasOwnGitRemote(projPath);
+    if (remote) {
+      fs.writeFileSync(path.join(wfDir, 'commit.md'), generateCommit(name, remote));
+      console.log(`📦 ${name} — close + continue + commit (remote: ${remote})`);
+    } else {
+      console.log(`📦 ${name} — close + continue (monorepo)`);
+    }
+    created++;
   }
 
-  if (isAlreadyUpdated(projPath)) {
-    console.log(`✅ ${name} — already up-to-date`);
-    skipped++;
-    continue;
-  }
-
-  const wfDir = path.join(projPath, '.agent/workflows');
-  fs.mkdirSync(wfDir, { recursive: true });
-
-  // Always create close + continue
-  fs.writeFileSync(path.join(wfDir, 'close.md'), generateClose(name));
-  fs.writeFileSync(path.join(wfDir, 'continue.md'), generateContinue(name));
-  
-  // Only create commit.md if project has own git remote
-  const remote = hasOwnGitRemote(projPath);
-  if (remote) {
-    fs.writeFileSync(path.join(wfDir, 'commit.md'), generateCommit(name, remote));
-    console.log(`📦 ${name} — close + continue + commit (remote: ${remote})`);
-  } else {
-    console.log(`📦 ${name} — close + continue (monorepo)`);
-  }
-  created++;
+  console.log(`\n✅ Done. Created: ${created}, Skipped: ${skipped}`);
 }
 
-console.log(`\n✅ Done. Created: ${created}, Skipped: ${skipped}`);
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isDirectRun) {
+  main();
+}
