@@ -398,7 +398,7 @@ export function createMockDbPool() {
             for (const snap of repoSnapshots.values()) {
                 if (snap.status === 'staging' && snap.lease_expires_at && new Date(snap.lease_expires_at).getTime() <= nowMs) {
                     snap.status = 'aborted';
-                    snap.error_message = snap.error_message || 'Staging lease expired during GC';
+                    snap.error_message = snap.error_message ?? 'Staging lease expired during GC';
                     expiredIds.add(Number(snap.id));
                 }
             }
@@ -786,8 +786,50 @@ export function createMockDbPool() {
             return { rows: [], rowCount: deleted };
         }
 
+        // GC handlers: DELETE FROM commits / trees / blobs (prevents matching nested FROM repositories)
+        if (norm.startsWith('DELETE FROM COMMITS') || norm.startsWith('DELETE FROM TREES')) {
+            return { rows: [], rowCount: 0 };
+        }
+        if (norm.startsWith('DELETE FROM BLOBS')) {
+            const activeStagingBlobIds = new Set();
+            for (const so of repoStagingObjects.values()) {
+                if (so.object_type !== 'blob') continue;
+                const snap = repoSnapshots.get(Number(so.snapshot_id));
+                if (snap && snap.status === 'staging') {
+                    activeStagingBlobIds.add(so.object_id);
+                }
+            }
+            const refRepoFileBlobIds = new Set();
+            for (const rf of repoFiles.values()) refRepoFileBlobIds.add(rf.blob_id);
+            const refSymbolBlobIds = new Set(codeSymbols.map(s => s.blob_id));
+            const refEdgeBlobIds = new Set(codeSymbolEdges.map(e => e.source_blob_id));
+            const reposWithSnapshots = new Set();
+            for (const snap of repoSnapshots.values()) reposWithSnapshots.add(Number(snap.repository_id));
+
+            const deletedIds = [];
+            for (const [bId, b] of blobs.entries()) {
+                if (refRepoFileBlobIds.has(bId)) continue;
+                if (refSymbolBlobIds.has(bId)) continue;
+                if (refEdgeBlobIds.has(bId)) continue;
+                if (activeStagingBlobIds.has(bId)) continue;
+                const isOrphanOwner = b.repository_id === null || b.repository_id === undefined;
+                let isManagedOwner = false;
+                if (!isOrphanOwner && b.file_path !== null && b.file_path !== undefined) {
+                    const owner = repositories.get(Number(b.repository_id));
+                    if (owner && (owner.active_snapshot_id != null || reposWithSnapshots.has(Number(owner.id)))) {
+                        isManagedOwner = true;
+                    }
+                }
+                if (isOrphanOwner || isManagedOwner) {
+                    blobs.delete(bId);
+                    deletedIds.push(bId);
+                }
+            }
+            return { rows: deletedIds.map(id => ({ id })), rowCount: deletedIds.length };
+        }
+
         // SELECT ... FROM repositories
-        if (norm.includes('FROM REPOSITORIES') && !norm.includes('JOIN REPOSITORIES')) {
+        if (norm.startsWith('SELECT ') && norm.includes('FROM REPOSITORIES') && !norm.includes('JOIN REPOSITORIES')) {
             if (norm.includes("IN ('KRUSCH-GIT', 'PG-GIT', 'GIT')")) {
                 const found = Array.from(repositories.values()).filter(r =>
                     ['krusch-git', 'pg-git', 'git'].includes(r.name)

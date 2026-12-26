@@ -159,6 +159,7 @@ async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = nu
     let existing;
     if (snapshotId) {
         const pinClient = await pool.connect();
+        let rollbackErr = null;
         try {
             await pinClient.query('BEGIN');
             await pinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
@@ -180,11 +181,12 @@ async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = nu
             try {
                 await pinClient.query('ROLLBACK');
             } catch (rbErr) {
+                rollbackErr = rbErr;
                 console.error(`[Import] Pin rollback failed for ${relPath}: ${rbErr.message}`);
             }
             throw pinErr;
         } finally {
-            pinClient.release();
+            pinClient.release(rollbackErr);
         }
     } else {
         existing = await query(`SELECT id FROM blobs WHERE id = $1`, [blobHash]);
@@ -277,6 +279,7 @@ async function processTree(treeHash, repoId, targetDir, prefix = '', tracker = n
         tracker.trees.add(treeHash);
         if (tracker.snapshotId) {
             const pinClient = await pool.connect();
+            let rollbackErr = null;
             try {
                 await pinClient.query('BEGIN');
                 await pinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
@@ -297,11 +300,12 @@ async function processTree(treeHash, repoId, targetDir, prefix = '', tracker = n
                 try {
                     await pinClient.query('ROLLBACK');
                 } catch (rbErr) {
+                    rollbackErr = rbErr;
                     console.error(`[Import] Tree pin rollback failed for ${treeHash}: ${rbErr.message}`);
                 }
                 throw pinErr;
             } finally {
-                pinClient.release();
+                pinClient.release(rollbackErr);
             }
         }
     }
@@ -456,6 +460,7 @@ async function main() {
             // Pin commit & check existence atomically under krusch_git_gc lock
             let existingCommit;
             const commitPinClient = await pool.connect();
+            let rollbackErr = null;
             try {
                 await commitPinClient.query('BEGIN');
                 await commitPinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
@@ -477,11 +482,12 @@ async function main() {
                 try {
                     await commitPinClient.query('ROLLBACK');
                 } catch (rbErr) {
+                    rollbackErr = rbErr;
                     console.error(`[Import] Commit pin rollback failed for ${hash}: ${rbErr.message}`);
                 }
                 throw pinErr;
             } finally {
-                commitPinClient.release();
+                commitPinClient.release(rollbackErr);
             }
             if (existingCommit.rows.length > 0) {
                 const existingTreeId = existingCommit.rows[0].tree_id;

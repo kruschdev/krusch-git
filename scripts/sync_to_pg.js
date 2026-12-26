@@ -353,6 +353,7 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
     let existing;
     if (options.snapshotId) {
         const pinClient = await activePool.connect();
+        let rollbackErr = null;
         try {
             await pinClient.query('BEGIN');
             await pinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
@@ -374,11 +375,12 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
             try {
                 await pinClient.query('ROLLBACK');
             } catch (rbErr) {
+                rollbackErr = rbErr;
                 console.error(`[insertBlob] Pin rollback failed for ${relativePath}: ${rbErr.message}`);
             }
             throw pinErr;
         } finally {
-            pinClient.release();
+            pinClient.release(rollbackErr);
         }
     } else {
         existing = await queryFn(`SELECT id, embedding, embed_model, symbol_spine, summary FROM blobs WHERE id = $1`, [sha]);
@@ -658,6 +660,7 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
     if (collector?.options?.snapshotId) {
         const activePool = collector.options.poolImpl || pool;
         const pinClient = await activePool.connect();
+        let rollbackErr = null;
         try {
             await pinClient.query('BEGIN');
             await pinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
@@ -678,11 +681,12 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
             try {
                 await pinClient.query('ROLLBACK');
             } catch (rbErr) {
+                rollbackErr = rbErr;
                 console.error(`[processDirectory] Tree pin rollback failed for ${treeSha}: ${rbErr.message}`);
             }
             throw pinErr;
         } finally {
-            pinClient.release();
+            pinClient.release(rollbackErr);
         }
     }
 

@@ -93,35 +93,66 @@ function buildPositiveDisjunctionClause(tsqAlias = 'tsq_any') {
     return `(b.content_tsv @@ ${tsqAlias}.q OR rf.path_tsv @@ ${tsqAlias}.q)`;
 }
 
-async function querySnapshotFtsWithTargetedFallback(sql, params, legacySql, buildNoModelSqlAndParams, buildNoSpineOnly = null) {
+async function querySnapshotFtsWithTargetedFallback(
+    sql,
+    params,
+    legacySql,
+    buildNoModelSqlAndParams,
+    buildNoSpineOnly = null,
+    buildNoModelKeepSpine = null
+) {
     try {
         return await query(sql, params);
     } catch (err) {
         if (sql !== legacySql && isMissingTableError(err)) {
-            return await queryWithLegacySchemaFallback(legacySql, params, () => buildNoModelSqlAndParams(legacySql));
+            return await querySnapshotFtsWithTargetedFallback(
+                legacySql,
+                params,
+                legacySql,
+                buildNoModelSqlAndParams,
+                buildNoSpineOnly,
+                buildNoModelKeepSpine
+            );
         }
         if (err && err.code === '42703') {
             const hasFtsRefs = /b\.content_tsv|rf\.path_tsv/.test(sql);
             if (hasFtsRefs) {
+                const spineInlined = inlineMissingFtsColumns(sql, { includeSymbolSpine: true });
                 try {
-                    return await query(inlineMissingFtsColumns(sql, { includeSymbolSpine: true }), params);
+                    return await query(spineInlined, params);
                 } catch (err2) {
                     if (!err2 || err2.code !== '42703') throw err2;
+                    const noSpineInlined = inlineMissingFtsColumns(sql, { includeSymbolSpine: false });
                     if (typeof buildNoSpineOnly === 'function') {
                         try {
-                            const noSpineSql = buildNoSpineOnly(inlineMissingFtsColumns(sql, { includeSymbolSpine: false }));
-                            return await query(noSpineSql, params);
+                            return await query(buildNoSpineOnly(noSpineInlined), params);
                         } catch (err3) {
                             if (!err3 || err3.code !== '42703') throw err3;
                         }
                     }
-                    const downgraded = buildNoModelSqlAndParams(inlineMissingFtsColumns(sql, { includeSymbolSpine: false }));
+                    if (typeof buildNoModelKeepSpine === 'function') {
+                        try {
+                            const noModelKeepSpine = buildNoModelKeepSpine(spineInlined);
+                            return await query(noModelKeepSpine.sql, noModelKeepSpine.params);
+                        } catch (err3) {
+                            if (!err3 || err3.code !== '42703') throw err3;
+                        }
+                    }
+                    const downgraded = buildNoModelSqlAndParams(noSpineInlined);
                     return await query(downgraded.sql, downgraded.params);
                 }
             }
             if (typeof buildNoSpineOnly === 'function') {
                 try {
                     return await query(buildNoSpineOnly(sql), params);
+                } catch (err2) {
+                    if (!err2 || err2.code !== '42703') throw err2;
+                }
+            }
+            if (typeof buildNoModelKeepSpine === 'function') {
+                try {
+                    const noModelKeepSpine = buildNoModelKeepSpine(sql);
+                    return await query(noModelKeepSpine.sql, noModelKeepSpine.params);
                 } catch (err2) {
                     if (!err2 || err2.code !== '42703') throw err2;
                 }
@@ -1026,17 +1057,21 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
         const params = [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery, activeModel];
         let res;
         try {
+            const stripHybridModel = (targetSql) => targetSql.replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '');
+            const stripHybridSpine = (targetSql) => targetSql.replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,');
             res = await querySnapshotFtsWithTargetedFallback(
                 sql,
                 params,
                 legacySql,
                 (targetSql) => ({
-                    sql: targetSql
-                        .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '')
-                        .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                    sql: stripHybridSpine(stripHybridModel(targetSql)),
                     params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
                 }),
-                (targetSql) => targetSql.replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
+                stripHybridSpine,
+                (targetSql) => ({
+                    sql: stripHybridModel(targetSql),
+                    params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
+                })
             );
         } catch (pgErr) {
             if (isHydraGitEnabled()) {
@@ -1281,27 +1316,24 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
         const params = [vectorStr, scopedRepoId, safeLimit, activeModel];
         let res;
         try {
-            try {
-                res = await queryWithLegacySchemaFallback(sql, params, () => ({
-                    sql: sql
-                        .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$4\)/g, '')
-                        .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
-                        .replace(/c\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+            const stripDenseModel = (targetSql) => targetSql.replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$4\)/g, '');
+            const stripDenseSpine = (targetSql) => targetSql
+                .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
+                .replace(/c\.symbol_spine,/g, 'NULL::text AS symbol_spine,');
+            res = await querySnapshotFtsWithTargetedFallback(
+                sql,
+                params,
+                legacySql,
+                (targetSql) => ({
+                    sql: stripDenseSpine(stripDenseModel(targetSql)),
                     params: [vectorStr, scopedRepoId, safeLimit]
-                }));
-            } catch (schemaErr) {
-                if (sql !== legacySql && isMissingTableError(schemaErr)) {
-                    res = await queryWithLegacySchemaFallback(legacySql, params, () => ({
-                        sql: legacySql
-                            .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$4\)/g, '')
-                            .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
-                            .replace(/c\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
-                        params: [vectorStr, scopedRepoId, safeLimit]
-                    }));
-                } else {
-                    throw schemaErr;
-                }
-            }
+                }),
+                stripDenseSpine,
+                (targetSql) => ({
+                    sql: stripDenseModel(targetSql),
+                    params: [vectorStr, scopedRepoId, safeLimit]
+                })
+            );
         } catch (pgErr) {
             if (isHydraGitEnabled() && textQuery) {
                 const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
