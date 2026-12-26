@@ -28,6 +28,10 @@ async function isGitRepo(targetDir) {
     }
 }
 
+function truncateSymbolName(name) {
+    return Array.from(String(name || '')).slice(0, 255).join('');
+}
+
 export async function populateSymbolsAndEdges(blobHash, repoId, name, parsedSymbols, parsedImports) {
     const client = await pool.connect();
     try {
@@ -44,7 +48,7 @@ export async function populateSymbolsAndEdges(blobHash, repoId, name, parsedSymb
                 let pIdx = 1;
                 for (const sym of batch) {
                     const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
-                    const safeSymName = String(sym.name || '').slice(0, 255);
+                    const safeSymName = truncateSymbolName(sym.name);
                     values.push(`($${pIdx}, $${pIdx+1}, $${pIdx+2}, $${pIdx+3}, $${pIdx+4}, $${pIdx+5}, $${pIdx+6}, $${pIdx+7}, $${pIdx+8}, $${pIdx+9})`);
                     params.push(blobHash, repoId, name, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash);
                     pIdx += 10;
@@ -133,10 +137,10 @@ async function collectReachableTrees(treeHash, targetDir, importedTrees, visited
 async function renewStagingLease(snapshotId) {
     const res = await query(
         `UPDATE repo_snapshots
-            SET lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '30 minutes'
+            SET lease_expires_at = clock_timestamp() + INTERVAL '30 minutes'
           WHERE id = $1
             AND status = 'staging'
-            AND lease_expires_at > CURRENT_TIMESTAMP
+            AND lease_expires_at > clock_timestamp()
           RETURNING id`,
         [snapshotId]
     );
@@ -159,7 +163,7 @@ async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = nu
             await pinClient.query('BEGIN');
             await pinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
             const leaseRes = await pinClient.query(
-                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > CURRENT_TIMESTAMP FOR UPDATE`,
+                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > clock_timestamp() FOR UPDATE`,
                 [snapshotId]
             );
             if (!leaseRes.rows.length) {
@@ -420,9 +424,37 @@ async function main() {
 
             await renewStagingLease(snapshotId);
             lastLeaseRenewAt = Date.now();
-            await pinStagingObject(snapshotId, 'commit', hash);
 
-            const existingCommit = await query(`SELECT id, tree_id FROM commits WHERE id = $1`, [hash]);
+            // Pin commit & check existence atomically under krusch_git_gc lock
+            let existingCommit;
+            const commitPinClient = await pool.connect();
+            try {
+                await commitPinClient.query('BEGIN');
+                await commitPinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
+                const commitLeaseRes = await commitPinClient.query(
+                    `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > clock_timestamp() FOR UPDATE`,
+                    [snapshotId]
+                );
+                if (!commitLeaseRes.rows.length) {
+                    throw new Error(`Staging snapshot ${snapshotId} lease expired or lost`);
+                }
+                await commitPinClient.query(
+                    `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
+                     VALUES ($1, 'commit', $2) ON CONFLICT DO NOTHING`,
+                    [snapshotId, hash]
+                );
+                existingCommit = await commitPinClient.query(`SELECT id, tree_id FROM commits WHERE id = $1`, [hash]);
+                await commitPinClient.query('COMMIT');
+            } catch (pinErr) {
+                try {
+                    await commitPinClient.query('ROLLBACK');
+                } catch (rbErr) {
+                    console.error(`[Import] Commit pin rollback failed for ${hash}: ${rbErr.message}`);
+                }
+                throw pinErr;
+            } finally {
+                commitPinClient.release();
+            }
             if (existingCommit.rows.length > 0) {
                 const existingTreeId = existingCommit.rows[0].tree_id;
                 await collectReachableTrees(existingTreeId, targetDir, importedTrees, visitedTrees);
@@ -486,7 +518,7 @@ async function main() {
             await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
 
             const leaseCheck = await client.query(
-                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > CURRENT_TIMESTAMP FOR UPDATE`,
+                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > clock_timestamp() FOR UPDATE`,
                 [snapshotId]
             );
             if (!leaseCheck.rows.length) {
@@ -550,7 +582,7 @@ async function main() {
                         let pIdx = 1;
                         for (const sym of batch) {
                             const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
-                            const safeSymName = String(sym.name || '').slice(0, 255);
+                            const safeSymName = truncateSymbolName(sym.name);
                             values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9})`);
                             params.push(entry.blobHash, entry.repoId, entry.relPath, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash);
                             pIdx += 10;
@@ -611,15 +643,21 @@ async function main() {
                 );
             }
 
-            await client.query(
+            const pubRes = await client.query(
                 `UPDATE repo_snapshots
                     SET status = 'published',
                         root_tree_id = $2,
                         commit_id = $3,
-                        published_at = CURRENT_TIMESTAMP
-                  WHERE id = $1`,
+                        published_at = clock_timestamp()
+                  WHERE id = $1
+                    AND status = 'staging'
+                    AND lease_expires_at > clock_timestamp()
+                  RETURNING id`,
                 [snapshotId, latestTreeSha, latestCommitSha]
             );
+            if (!pubRes?.rows?.length) {
+                throw new Error(`Staging snapshot ${snapshotId} lease expired before final publish`);
+            }
             await client.query(`UPDATE repositories SET active_snapshot_id = $2 WHERE id = $1`, [repoId, snapshotId]);
             await client.query(`DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`, [snapshotId]);
             await client.query('COMMIT');
@@ -641,10 +679,17 @@ async function main() {
         if (!published) {
             try {
                 await query(
-                    `UPDATE repo_snapshots SET status = 'aborted', error_message = $2 WHERE id = $1 AND status = 'staging'`,
+                    `WITH aborted AS (
+                        UPDATE repo_snapshots
+                           SET status = 'aborted',
+                               error_message = $2
+                         WHERE id = $1 AND status = 'staging'
+                        RETURNING id
+                    )
+                    DELETE FROM repo_snapshot_staging_objects
+                     WHERE snapshot_id IN (SELECT id FROM aborted)`,
                     [snapshotId, String(err?.message || err).slice(0, 1000)]
                 );
-                await query(`DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`, [snapshotId]);
             } catch (abortErr) {
                 console.error(`[Import] Failed marking snapshot ${snapshotId} aborted: ${abortErr.message}`);
             }

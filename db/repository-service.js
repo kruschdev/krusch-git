@@ -57,18 +57,22 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
             await dbClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
         }
 
-        // 0. Atomically expire stale staging snapshots and delete their pin rows
+        // 0. Atomically expire stale staging snapshots and sweep pins from expired or aborted snapshots
         await dbClient.query(`
             WITH expired AS (
                 UPDATE repo_snapshots
                    SET status = 'aborted',
                        error_message = COALESCE(error_message, 'Staging lease expired during GC')
                  WHERE status = 'staging'
-                   AND lease_expires_at <= CURRENT_TIMESTAMP
+                   AND lease_expires_at <= clock_timestamp()
                 RETURNING id
             )
-            DELETE FROM repo_snapshot_staging_objects
-             WHERE snapshot_id IN (SELECT id FROM expired)
+            DELETE FROM repo_snapshot_staging_objects so
+             WHERE so.snapshot_id IN (SELECT id FROM expired)
+                OR EXISTS (
+                    SELECT 1 FROM repo_snapshots rs
+                     WHERE rs.id = so.snapshot_id AND rs.status = 'aborted'
+                )
         `);
 
         // 1. Delete unreferenced commits bottom-up (checking branches, snapshots, parent ancestry, and active staging leases)
@@ -83,7 +87,7 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
                        SELECT 1 FROM repo_snapshot_staging_objects so
                         JOIN repo_snapshots rs ON rs.id = so.snapshot_id
                         WHERE rs.status = 'staging'
-                          AND rs.lease_expires_at > CURRENT_TIMESTAMP
+                          AND rs.lease_expires_at > clock_timestamp()
                           AND so.object_type = 'commit'
                           AND so.object_id = c.id
                    )
@@ -117,7 +121,7 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
                        SELECT 1 FROM repo_snapshot_staging_objects so
                         JOIN repo_snapshots rs ON rs.id = so.snapshot_id
                         WHERE rs.status = 'staging'
-                          AND rs.lease_expires_at > CURRENT_TIMESTAMP
+                          AND rs.lease_expires_at > clock_timestamp()
                           AND so.object_type = 'tree'
                           AND so.object_id = t.id
                    )
@@ -150,7 +154,7 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
                    SELECT 1 FROM repo_snapshot_staging_objects so
                     JOIN repo_snapshots rs ON rs.id = so.snapshot_id
                     WHERE rs.status = 'staging'
-                      AND rs.lease_expires_at > CURRENT_TIMESTAMP
+                      AND rs.lease_expires_at > clock_timestamp()
                       AND so.object_type = 'blob'
                       AND so.object_id = b.id
                )

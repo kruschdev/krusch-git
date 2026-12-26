@@ -31,6 +31,10 @@ const MAX_BINARY_SIZE = 100 * 1024; // 100KB
 /** Max file size for embeddable text files (skip massive minified bundles) */
 const MAX_EMBEDDABLE_SIZE = 500 * 1024; // 500KB
 
+function truncateSymbolName(name) {
+    return Array.from(String(name || '')).slice(0, 255).join('');
+}
+
 export function createSyncProgress() {
     return { processed: 0, total: 0, embedded: 0, skipped: 0, symbols: 0, edges: 0 };
 }
@@ -353,7 +357,7 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
             await pinClient.query('BEGIN');
             await pinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
             const leaseRes = await pinClient.query(
-                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > CURRENT_TIMESTAMP FOR UPDATE`,
+                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > clock_timestamp() FOR UPDATE`,
                 [options.snapshotId]
             );
             if (!leaseRes.rows.length) {
@@ -458,17 +462,9 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
         }
     }
 
-    // Pin staged blob before inserting so concurrent GC cannot collect it prior to publish
-    if (options.snapshotId) {
-        await queryFn(
-            `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
-             VALUES ($1, 'blob', $2) ON CONFLICT DO NOTHING`,
-            [options.snapshotId, sha]
-        );
-    }
-
     // Pointer-based storage: summary + file_path + embed_model, no full content
     // Preserve existing verified summaries on re-embed / conflict
+    // (Staging pin was already recorded under krusch_git_gc lock at the start of insertBlob.)
     if (embeddingStr) {
         await queryFn(
             `INSERT INTO blobs (id, repository_id, size, embedding, embed_model, file_name, file_path, summary, storage_mode) VALUES ($1, $2, $3, $4::vector, $5, $6, $7, $8, 'pointer') ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding, embed_model = EXCLUDED.embed_model, file_name = COALESCE(blobs.file_name, EXCLUDED.file_name), file_path = COALESCE(blobs.file_path, EXCLUDED.file_path), summary = COALESCE(blobs.summary, EXCLUDED.summary), last_seen_at = CURRENT_TIMESTAMP`,
@@ -504,10 +500,10 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
 async function renewStagingLease(queryFn, snapshotId) {
     const res = await queryFn(
         `UPDATE repo_snapshots
-            SET lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '30 minutes'
+            SET lease_expires_at = clock_timestamp() + INTERVAL '30 minutes'
           WHERE id = $1
             AND status = 'staging'
-            AND lease_expires_at > CURRENT_TIMESTAMP
+            AND lease_expires_at > clock_timestamp()
           RETURNING id`,
         [snapshotId]
     );
@@ -759,7 +755,7 @@ export async function snapshotDirectory(targetDir, options = {}) {
             await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
 
             const leaseCheck = await client.query(
-                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > CURRENT_TIMESTAMP FOR UPDATE`,
+                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > clock_timestamp() FOR UPDATE`,
                 [snapshotId]
             );
             if (!leaseCheck.rows.length) {
@@ -864,7 +860,7 @@ export async function snapshotDirectory(targetDir, options = {}) {
                                 const vec = symbolVectors?.[sIdx];
                                 const vecStr = Array.isArray(vec) && vec.length > 0 ? `[${vec.join(',')}]` : null;
                                 const symEmbedModel = vecStr ? entry.activeModel : null;
-                                const safeSymName = String(sym.name || '').slice(0, 255);
+                                const safeSymName = truncateSymbolName(sym.name);
                                 values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9}, $${pIdx + 10}::vector, $${pIdx + 11})`);
                                 params.push(entry.sha, entry.repoId, entry.relativePath, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, storedContent, symHash, vecStr, symEmbedModel);
                                 pIdx += 12;
@@ -880,7 +876,7 @@ export async function snapshotDirectory(targetDir, options = {}) {
                                     ? `[POINTER_TOKENS]\n${extractCompactSymbolTokens(sym.content, sym.signature)}`
                                     : sym.content;
                                 const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
-                                const safeSymName = String(sym.name || '').slice(0, 255);
+                                const safeSymName = truncateSymbolName(sym.name);
                                 values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9})`);
                                 params.push(entry.sha, entry.repoId, entry.relativePath, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, storedContent, symHash);
                                 pIdx += 10;
@@ -948,15 +944,21 @@ export async function snapshotDirectory(targetDir, options = {}) {
                 }
             }
 
-            await client.query(
+            const pubRes = await client.query(
                 `UPDATE repo_snapshots
                     SET status = 'published',
                         root_tree_id = $2,
                         commit_id = $3,
-                        published_at = CURRENT_TIMESTAMP
-                  WHERE id = $1`,
+                        published_at = clock_timestamp()
+                  WHERE id = $1
+                    AND status = 'staging'
+                    AND lease_expires_at > clock_timestamp()
+                  RETURNING id`,
                 [snapshotId, rootTreeSha, commitSha]
             );
+            if (!pubRes?.rows?.length) {
+                throw new Error(`Staging snapshot ${snapshotId} lease expired before final publish`);
+            }
             await client.query(
                 `UPDATE repositories SET active_snapshot_id = $2 WHERE id = $1`,
                 [repoId, snapshotId]
@@ -1018,12 +1020,16 @@ export async function snapshotDirectory(targetDir, options = {}) {
         if (!published) {
             try {
                 await queryFn(
-                    `UPDATE repo_snapshots SET status = 'aborted', error_message = $2 WHERE id = $1 AND status = 'staging'`,
+                    `WITH aborted AS (
+                        UPDATE repo_snapshots
+                           SET status = 'aborted',
+                               error_message = $2
+                         WHERE id = $1 AND status = 'staging'
+                        RETURNING id
+                    )
+                    DELETE FROM repo_snapshot_staging_objects
+                     WHERE snapshot_id IN (SELECT id FROM aborted)`,
                     [snapshotId, String(err?.message || err).slice(0, 1000)]
-                );
-                await queryFn(
-                    `DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`,
-                    [snapshotId]
                 );
             } catch (abortErr) {
                 console.error(`[sync_to_pg] Failed marking snapshot ${snapshotId} aborted: ${abortErr.message}`);

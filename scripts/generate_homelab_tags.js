@@ -88,6 +88,7 @@ export function buildHomelabTagQuery({ repoFilter = null, limit = null, useRepoF
             JOIN blobs b ON b.id = rf.blob_id
             JOIN repositories r ON r.id = rf.repository_id
             WHERE r.active_snapshot_id IS NOT NULL
+              AND rf.snapshot_id = r.active_snapshot_id
               AND rf.file_name ~ '\\.(js|ts|jsx|tsx|py|sql|sh)$'${repoClause}
             UNION ALL
             (SELECT DISTINCT ON (b.repository_id, b.file_path)

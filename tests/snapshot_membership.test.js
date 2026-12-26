@@ -221,7 +221,21 @@ test('snapshot membership: shared-SHA isolation, unscoped read survival, FTS pat
     assert.ok(graphBAfter.symbols.some((s) => s.symbol_name === helperSym));
     assert.ok(graphBAfter.dependents.some((d) => d.source_path === 'src/entry.js'));
 
-    // Verify production query builders return the exact surviving renamed active row (not empty / not original owner)
+    // Seed an inactive residual ghost.js membership under Repo B (snapshot_id = NULL)
+    // to prove BOTH buildHomelabTagQuery and buildBackfillQuery enforce rf.snapshot_id = r.active_snapshot_id
+    const ghostBlobId = `gho${suffix.replace(/[^a-z0-9]/gi, '').padEnd(37, '0').slice(0, 37)}`;
+    await query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, summary, storage_mode, embedding, embed_model)
+         VALUES ($1, $2, 120, 'ghost.js', 'src/ghost.js', NULL, 'pointer', NULL, NULL)`,
+        [ghostBlobId, snapB.repoId]
+    );
+    await query(
+        `INSERT INTO repo_files (repository_id, file_path, file_name, blob_id, snapshot_id)
+         VALUES ($1, 'src/ghost.js', 'ghost.js', $2, NULL)`,
+        [snapB.repoId, ghostBlobId]
+    );
+
+    // Verify production query builders return the exact surviving renamed active row (not empty / not original owner / not ghost.js)
     await query(`UPDATE blobs SET embedding = NULL, embed_model = NULL, summary = NULL WHERE id = $1`, [sharedBlobId]);
     const tagQ = buildHomelabTagQuery({ repoFilter: repoBName, useRepoFiles: true });
     const tagRes = await query(tagQ.queryText, tagQ.params);
@@ -230,8 +244,8 @@ test('snapshot membership: shared-SHA isolation, unscoped read survival, FTS pat
         'buildHomelabTagQuery(useRepoFiles: true) must select surviving renamed shared blob'
     );
     assert.ok(
-        !tagRes.rows.some((r) => r.repo_name === repoAName || r.file_path === `src/${origNameA}.js`),
-        'buildHomelabTagQuery must exclude deleted original owner path'
+        !tagRes.rows.some((r) => r.repo_name === repoAName || r.file_path === `src/${origNameA}.js` || r.file_path === 'src/ghost.js'),
+        'buildHomelabTagQuery must exclude deleted original owner and inactive ghost membership'
     );
 
     const bfQ = buildBackfillQuery({ projectFilter: repoBName, useRepoFiles: true });
@@ -241,8 +255,19 @@ test('snapshot membership: shared-SHA isolation, unscoped read survival, FTS pat
         'buildBackfillQuery(useRepoFiles: true) must select surviving renamed unembedded shared blob'
     );
     assert.ok(
-        !bfRes.rows.some((r) => r.repo_name === repoAName || r.file_path === `src/${origNameA}.js`),
-        'buildBackfillQuery must exclude deleted original owner path'
+        !bfRes.rows.some((r) => r.repo_name === repoAName || r.file_path === `src/${origNameA}.js` || r.file_path === 'src/ghost.js'),
+        'buildBackfillQuery must exclude deleted original owner and inactive ghost membership'
+    );
+
+    // Verify FTS superset prefilter never drops unsplit camelCase->lowercase lexeme matches (e.g. fooBar matching foobar in summary)
+    await query(`UPDATE blobs SET summary = 'handles foobar normalization cleanly' WHERE id = $1`, [sharedBlobId]);
+    const camelHits = await searchBlobs('fooBar', 10, snapB.repoId, {
+        search_type: 'keyword',
+        include_bridges: false
+    });
+    assert.ok(
+        camelHits.some((r) => r.id === sharedBlobId),
+        'FTS prefilter must preserve unsplit simple/english lexeme matches like fooBar -> foobar'
     );
 
     // No-op deleteRepositorySafely must include gcCommits: 0

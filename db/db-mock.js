@@ -391,11 +391,30 @@ export function createMockDbPool() {
             return { rows: [row], rowCount: 1 };
         }
 
-        // UPDATE repo_snapshots (params[0] is always snapshotId)
+        // Atomic abort CTE: WITH aborted AS (UPDATE repo_snapshots SET status = 'aborted' ...) DELETE FROM repo_snapshot_staging_objects
+        if (norm.startsWith('WITH ABORTED AS') && norm.includes('UPDATE REPO_SNAPSHOTS')) {
+            const id = Number(params[0]);
+            const snap = repoSnapshots.get(id);
+            if (!snap || snap.status !== 'staging') return { rows: [], rowCount: 0 };
+            snap.status = 'aborted';
+            snap.error_message = params[1] ?? null;
+            for (const [k, v] of repoStagingObjects.entries()) {
+                if (Number(v.snapshot_id) === id) repoStagingObjects.delete(k);
+            }
+            return { rows: [], rowCount: 1 };
+        }
+
+        // UPDATE repo_snapshots (params[0] is always snapshotId; honor conditional staging & lease predicates)
         if (norm.startsWith('UPDATE REPO_SNAPSHOTS')) {
             const id = Number(params[0]);
             const snap = repoSnapshots.get(id);
             if (!snap) return { rows: [], rowCount: 0 };
+            if (norm.includes("WHERE ID = $1 AND STATUS = 'STAGING'") && snap.status !== 'staging') {
+                return { rows: [], rowCount: 0 };
+            }
+            if (norm.includes('LEASE_EXPIRES_AT >') && snap.lease_expires_at && new Date(snap.lease_expires_at).getTime() <= Date.now()) {
+                return { rows: [], rowCount: 0 };
+            }
             if (norm.includes("STATUS = 'ABORTED'")) {
                 snap.status = 'aborted';
                 snap.error_message = params[1] ?? null;
@@ -410,11 +429,24 @@ export function createMockDbPool() {
             return { rows: [snap], rowCount: 1 };
         }
 
-        // INSERT / DELETE repo_snapshot_staging_objects
+        // INSERT / DELETE repo_snapshot_staging_objects (supports literal 'blob'/'tree'/'commit' or 3-param form)
         if (norm.startsWith('INSERT INTO REPO_SNAPSHOT_STAGING_OBJECTS')) {
             const snapId = Number(params[0]);
-            const objType = String(params[1] || 'blob');
-            const objId = String(params[2] || '');
+            let objType;
+            let objId;
+            if (norm.includes("'BLOB'")) {
+                objType = 'blob';
+                objId = String(params[1] || '');
+            } else if (norm.includes("'TREE'")) {
+                objType = 'tree';
+                objId = String(params[1] || '');
+            } else if (norm.includes("'COMMIT'")) {
+                objType = 'commit';
+                objId = String(params[1] || '');
+            } else {
+                objType = String(params[1] || 'blob');
+                objId = String(params[2] || '');
+            }
             repoStagingObjects.set(`${snapId}::${objType}::${objId}`, { snapshot_id: snapId, object_type: objType, object_id: objId });
             return { rows: [], rowCount: 1 };
         }

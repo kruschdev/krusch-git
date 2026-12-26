@@ -59,14 +59,59 @@ function isMissingTableError(err) {
     return Boolean(err && err.code === '42P01');
 }
 
-function inlineMissingFtsColumns(sqlText) {
+function inlineMissingFtsColumns(sqlText, { includeSymbolSpine = true } = {}) {
+    const contentExpr = includeSymbolSpine
+        ? `(setweight(to_tsvector('english', translate(regexp_replace(coalesce(b.symbol_spine, ''), '([a-z0-9])([A-Z])', '\\1 \\2', 'g'), '_/.-', '    ')), 'A') || setweight(to_tsvector('simple', coalesce(b.symbol_spine, '')), 'B') || setweight(to_tsvector('english', coalesce(b.summary, '')), 'C'))`
+        : `(setweight(to_tsvector('english', coalesce(b.summary, '')), 'C'))`;
+    const pathExpr = `(setweight(to_tsvector('simple', coalesce(rf.file_name, '') || ' ' || coalesce(rf.file_path, '')), 'A') || setweight(to_tsvector('english', translate(regexp_replace(coalesce(rf.file_name, '') || ' ' || coalesce(rf.file_path, ''), '([a-z0-9])([A-Z])', '\\1 \\2', 'g'), '_/.-', '    ')), 'A'))`;
     return sqlText
-        .replace(/b\.content_tsv/g, `(setweight(to_tsvector('english', coalesce(b.summary, '')), 'C'))`)
-        .replace(/rf\.path_tsv/g, `(setweight(to_tsvector('simple', coalesce(rf.file_name, '') || ' ' || coalesce(rf.file_path, '')), 'A'))`);
+        .replace(/b\.content_tsv/g, contentExpr)
+        .replace(/rf\.path_tsv/g, pathExpr);
+}
+
+function buildDisjunctiveTsQueryExpr(rawParam, expandedParam) {
+    return `(
+        CASE WHEN array_length(tsvector_to_array(to_tsvector('simple', ${rawParam})), 1) > 0
+             THEN to_tsquery('simple', array_to_string(tsvector_to_array(to_tsvector('simple', ${rawParam})), ' | '))
+             ELSE ''::tsquery END
+        ||
+        CASE WHEN array_length(tsvector_to_array(to_tsvector('english', ${rawParam})), 1) > 0
+             THEN to_tsquery('english', array_to_string(tsvector_to_array(to_tsvector('english', ${rawParam})), ' | '))
+             ELSE ''::tsquery END
+        ||
+        CASE WHEN ${expandedParam} <> ''
+             THEN (websearch_to_tsquery('simple', ${expandedParam}) || websearch_to_tsquery('english', ${expandedParam}))
+             ELSE ''::tsquery END
+    )`;
 }
 
 function buildPositiveDisjunctionClause(tsqAlias = 'tsq_any') {
     return `(b.content_tsv @@ ${tsqAlias}.q OR rf.path_tsv @@ ${tsqAlias}.q)`;
+}
+
+async function querySnapshotFtsWithTargetedFallback(sql, params, legacySql, buildNoModelSqlAndParams) {
+    try {
+        return await query(sql, params);
+    } catch (err) {
+        if (sql !== legacySql && isMissingTableError(err)) {
+            return await queryWithLegacySchemaFallback(legacySql, params, () => buildNoModelSqlAndParams(legacySql));
+        }
+        if (err && err.code === '42703') {
+            const hasFtsRefs = /b\.content_tsv|rf\.path_tsv/.test(sql);
+            if (hasFtsRefs) {
+                try {
+                    return await query(inlineMissingFtsColumns(sql, { includeSymbolSpine: true }), params);
+                } catch (err2) {
+                    if (!err2 || err2.code !== '42703') throw err2;
+                    const downgraded = buildNoModelSqlAndParams(inlineMissingFtsColumns(sql, { includeSymbolSpine: false }));
+                    return await query(downgraded.sql, downgraded.params);
+                }
+            }
+            const downgraded = buildNoModelSqlAndParams(sql);
+            return await query(downgraded.sql, downgraded.params);
+        }
+        throw err;
+    }
 }
 
 function escapesRoot(relPath) {
@@ -665,10 +710,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 ) AS q
             ),
             tsq_any AS MATERIALIZED (
-                SELECT CASE
-                    WHEN $5 <> '' THEN (websearch_to_tsquery('simple', $5) || websearch_to_tsquery('english', $5))
-                    ELSE (SELECT q FROM tsq)
-                END AS q
+                SELECT ${buildDisjunctiveTsQueryExpr('$4', '$5')} AS q
             ),
             dense_matches AS (
                 SELECT
@@ -774,10 +816,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 ) AS q
             ),
             tsq_any AS MATERIALIZED (
-                SELECT CASE
-                    WHEN $5 <> '' THEN (websearch_to_tsquery('simple', $5) || websearch_to_tsquery('english', $5))
-                    ELSE (SELECT q FROM tsq)
-                END AS q
+                SELECT ${buildDisjunctiveTsQueryExpr('$4', '$5')} AS q
             ),
             dense_hnsw AS MATERIALIZED (
                 SELECT
@@ -968,25 +1007,12 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
         const params = [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery, activeModel];
         let res;
         try {
-            try {
-                res = await queryWithLegacySchemaFallback(sql, params, () => ({
-                    sql: inlineMissingFtsColumns(sql)
-                        .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '')
-                        .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
-                    params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
-                }));
-            } catch (schemaErr) {
-                if (sql !== legacySql && isMissingTableError(schemaErr)) {
-                    res = await queryWithLegacySchemaFallback(legacySql, params, () => ({
-                        sql: legacySql
-                            .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '')
-                            .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
-                        params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
-                    }));
-                } else {
-                    throw schemaErr;
-                }
-            }
+            res = await querySnapshotFtsWithTargetedFallback(sql, params, legacySql, (targetSql) => ({
+                sql: targetSql
+                    .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '')
+                    .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
+            }));
         } catch (pgErr) {
             if (isHydraGitEnabled()) {
                 const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
@@ -1399,7 +1425,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                   AND r.active_snapshot_id IS NOT NULL
                   AND rf.snapshot_id = r.active_snapshot_id
                   AND (
-                      (tsq.q <> ''::tsquery AND (b.content_tsv @@ (CASE WHEN $3 <> '' THEN websearch_to_tsquery('simple', $3) || websearch_to_tsquery('english', $3) ELSE tsq.q END) OR rf.path_tsv @@ (CASE WHEN $3 <> '' THEN websearch_to_tsquery('simple', $3) || websearch_to_tsquery('english', $3) ELSE tsq.q END)) AND (b.content_tsv || rf.path_tsv) @@ tsq.q)
+                      (tsq.q <> ''::tsquery AND (b.content_tsv @@ ${buildDisjunctiveTsQueryExpr('$1', '$3')} OR rf.path_tsv @@ ${buildDisjunctiveTsQueryExpr('$1', '$3')}) AND (b.content_tsv || rf.path_tsv) @@ tsq.q)
                       OR rf.file_name ILIKE '%' || $2 || '%'
                       OR rf.file_path ILIKE '%' || $2 || '%'
                   )
@@ -1460,7 +1486,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                   AND rf.snapshot_id = r.active_snapshot_id
                   AND ($4::integer IS NULL)
                   AND (
-                      (tsq.q <> ''::tsquery AND (b.content_tsv @@ (CASE WHEN $3 <> '' THEN websearch_to_tsquery('simple', $3) || websearch_to_tsquery('english', $3) ELSE tsq.q END) OR rf.path_tsv @@ (CASE WHEN $3 <> '' THEN websearch_to_tsquery('simple', $3) || websearch_to_tsquery('english', $3) ELSE tsq.q END)) AND (b.content_tsv || rf.path_tsv) @@ tsq.q)
+                      (tsq.q <> ''::tsquery AND (b.content_tsv @@ ${buildDisjunctiveTsQueryExpr('$1', '$3')} OR rf.path_tsv @@ ${buildDisjunctiveTsQueryExpr('$1', '$3')}) AND (b.content_tsv || rf.path_tsv) @@ tsq.q)
                       OR rf.file_name ILIKE '%' || $2 || '%'
                       OR rf.file_path ILIKE '%' || $2 || '%'
                   )
@@ -1531,26 +1557,12 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
             : crossRepoSnapshotSql;
         const params = [textQuery, escapedLike, expandedQuery, scopedRepoId, safeLimit];
         try {
-            let res;
-            try {
-                res = await queryWithLegacySchemaFallback(sql, params, () => ({
-                    sql: inlineMissingFtsColumns(sql)
-                        .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
-                        .replace(/l\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
-                    params
-                }));
-            } catch (schemaErr) {
-                if (sql !== legacySql && isMissingTableError(schemaErr)) {
-                    res = await queryWithLegacySchemaFallback(legacySql, params, () => ({
-                        sql: legacySql
-                            .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
-                            .replace(/l\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
-                        params
-                    }));
-                } else {
-                    throw schemaErr;
-                }
-            }
+            const res = await querySnapshotFtsWithTargetedFallback(sql, params, legacySql, (targetSql) => ({
+                sql: targetSql
+                    .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
+                    .replace(/l\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                params
+            }));
             const safeLexRows = res.rows.filter(r => !isSensitiveRow(r));
             if (shouldBridge && safeLexRows.length > 0) {
                 const bridged = await expandCodeGraphBridges(safeLexRows, textQuery, {
