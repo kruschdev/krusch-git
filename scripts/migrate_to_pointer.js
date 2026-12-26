@@ -5,11 +5,13 @@
  * Safely migrates eligible local project blobs from full-content storage to pointer-based storage.
  *
  * Safeguards (P0-01):
- * - Defaults to --dry-run (pass --apply to mutate rows).
+ * - Defaults to --dry-run (requires strict `apply === true` / `--apply` to mutate rows).
  * - Never touches imported Git history (`storage_mode = 'direct'`) or HF dataset repos.
- * - Requires an existing regular local file inside PROJECTS_ROOT/<repo> (or allowlisted monorepo dir)
- *   whose SHA-1 content hash exactly matches the blob row's `id`.
- * - Wraps updates in BEGIN/COMMIT/ROLLBACK transactions.
+ * - Requires an existing regular local file <= MAX_BLOB_READ_BYTES inside PROJECTS_ROOT/<repo>
+ *   (or allowlisted monorepo dir) whose SHA-1 content hash exactly matches the blob row's `id`.
+ * - Re-verifies the file immediately before UPDATE inside a transaction, scopes UPDATE to
+ *   `(id, repository_id, file_path)`, preserves null summary for binary/invalid-UTF-8 content,
+ *   and sums `freedBytes` strictly from `RETURNING id`.
  */
 
 import fs from 'node:fs/promises';
@@ -17,7 +19,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { query, pool } from '../db/pool.js';
 import { hashContent } from '../lib/hash.js';
-import { isSensitiveRepoPath } from '../server/git-engine.js';
+import { isSensitiveRepoPath, MAX_BLOB_READ_BYTES } from '../server/git-engine.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECTS_ROOT = path.resolve(__dirname, '..', '..');
@@ -30,7 +32,22 @@ function escapesRoot(relPath) {
     return relPath === '..' || relPath.startsWith('..' + path.sep) || path.isAbsolute(relPath);
 }
 
-async function resolveAndHashLocalFile(repoName, filePath, { projectsRoot = PROJECTS_ROOT, monorepoRoot = MONOREPO_ROOT } = {}) {
+function isValidUtf8Buffer(buf) {
+    if (!buf || buf.length === 0) return true;
+    if (buf.subarray(0, 1024).includes(0)) return false;
+    try {
+        new TextDecoder('utf-8', { fatal: true }).decode(buf);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function resolveAndHashLocalFile(
+    repoName,
+    filePath,
+    { projectsRoot = PROJECTS_ROOT, monorepoRoot = MONOREPO_ROOT, maxBytes = MAX_BLOB_READ_BYTES } = {}
+) {
     const rawRepo = String(repoName || '').trim();
     const cleanRel = String(filePath || '').trim().replace(/^[/\\]+/, '');
     if (!rawRepo || rawRepo.includes('/') || rawRepo.includes('\\') || rawRepo === '.' || rawRepo === '..' || !cleanRel) {
@@ -58,8 +75,17 @@ async function resolveAndHashLocalFile(repoName, filePath, { projectsRoot = PROJ
             }
             const stat = await fs.stat(realTarget);
             if (!stat.isFile()) continue;
+            if (stat.size > maxBytes) {
+                return { oversized: true, size: stat.size, path: realTarget };
+            }
             const diskBytes = await fs.readFile(realTarget);
-            return { sha: hashContent(diskBytes), size: diskBytes.length, path: realTarget };
+            return {
+                oversized: false,
+                sha: hashContent(diskBytes),
+                size: diskBytes.length,
+                isValidUtf8: isValidUtf8Buffer(diskBytes),
+                path: realTarget
+            };
         } catch {
             // Try next candidate or report missing
         }
@@ -91,13 +117,19 @@ export async function migrateEligibleBlobs({
     apply = false,
     projectsRoot = PROJECTS_ROOT,
     monorepoRoot = MONOREPO_ROOT,
+    maxBytes = MAX_BLOB_READ_BYTES,
     batchSize = 100
 } = {}) {
+    if (!Number.isSafeInteger(batchSize) || batchSize <= 0) {
+        throw new TypeError(`batchSize must be a positive safe integer (got ${batchSize})`);
+    }
+    const doApply = apply === true;
     const candidates = await selectPointerCandidates(queryFn);
     const verified = [];
     let skippedMissing = 0;
     let skippedMismatch = 0;
     let skippedSensitive = 0;
+    let skippedOversized = 0;
     let skippedIneligible = 0;
 
     for (const row of candidates) {
@@ -117,39 +149,79 @@ export async function migrateEligibleBlobs({
             skippedSensitive++;
             continue;
         }
-        const local = await resolveAndHashLocalFile(row.repo_name, row.file_path, { projectsRoot, monorepoRoot });
+        const local = await resolveAndHashLocalFile(row.repo_name, row.file_path, { projectsRoot, monorepoRoot, maxBytes });
         if (!local) {
             skippedMissing++;
+            continue;
+        }
+        if (local.oversized) {
+            skippedOversized++;
             continue;
         }
         if (local.sha !== row.id) {
             skippedMismatch++;
             continue;
         }
-        verified.push({ id: row.id, contentSize: Number(row.content_size || local.size || 0) });
+        verified.push({
+            id: row.id,
+            repositoryId: row.repository_id,
+            repoName: row.repo_name,
+            filePath: row.file_path,
+            isValidUtf8: local.isValidUtf8,
+            contentSize: Number(row.content_size || local.size || 0)
+        });
     }
 
     let migrated = 0;
     let freedBytes = 0;
 
-    if (apply && verified.length > 0) {
+    if (doApply && verified.length > 0) {
         const client = await connectFn();
         try {
             await client.query('BEGIN');
             for (let i = 0; i < verified.length; i += batchSize) {
                 const batch = verified.slice(i, i + batchSize);
-                const ids = batch.map((b) => b.id);
-                const upd = await client.query(`
-                    UPDATE blobs
-                    SET summary = COALESCE(summary, substring(convert_from(content, 'UTF8') FROM 1 FOR 500)),
-                        storage_mode = 'pointer',
-                        content = NULL
-                    WHERE id = ANY($1)
-                      AND (storage_mode = 'full' OR storage_mode IS NULL)
-                      AND content IS NOT NULL
-                `, [ids]);
-                migrated += upd.rowCount ?? batch.length;
-                freedBytes += batch.reduce((sum, b) => sum + b.contentSize, 0);
+                for (const item of batch) {
+                    // Re-verify immediately before destructive NULL update to close TOCTOU window
+                    const recheck = await resolveAndHashLocalFile(item.repoName, item.filePath, {
+                        projectsRoot,
+                        monorepoRoot,
+                        maxBytes
+                    });
+                    if (!recheck || recheck.oversized || recheck.sha !== item.id) {
+                        skippedMismatch++;
+                        continue;
+                    }
+                    const upd = recheck.isValidUtf8
+                        ? await client.query(`
+                            UPDATE blobs
+                            SET summary = COALESCE(summary, substring(convert_from(content, 'UTF8') FROM 1 FOR 500)),
+                                storage_mode = 'pointer',
+                                content = NULL
+                            WHERE id = $1
+                              AND repository_id = $2
+                              AND file_path = $3
+                              AND (storage_mode = 'full' OR storage_mode IS NULL)
+                              AND content IS NOT NULL
+                            RETURNING id
+                        `, [item.id, item.repositoryId, item.filePath])
+                        : await client.query(`
+                            UPDATE blobs
+                            SET storage_mode = 'pointer',
+                                content = NULL
+                            WHERE id = $1
+                              AND repository_id = $2
+                              AND file_path = $3
+                              AND (storage_mode = 'full' OR storage_mode IS NULL)
+                              AND content IS NOT NULL
+                            RETURNING id
+                        `, [item.id, item.repositoryId, item.filePath]);
+
+                    if (Array.isArray(upd?.rows) ? upd.rows.length > 0 : (upd?.rowCount || 0) > 0) {
+                        migrated++;
+                        freedBytes += item.contentSize;
+                    }
+                }
             }
             await client.query('COMMIT');
         } catch (err) {
@@ -165,7 +237,7 @@ export async function migrateEligibleBlobs({
     }
 
     return {
-        apply,
+        apply: doApply,
         totalCandidates: candidates.length,
         verifiedCount: verified.length,
         migrated,
@@ -173,6 +245,7 @@ export async function migrateEligibleBlobs({
         skippedMissing,
         skippedMismatch,
         skippedSensitive,
+        skippedOversized,
         skippedIneligible
     };
 }
@@ -191,6 +264,7 @@ async function main(cliArgs = process.argv.slice(2)) {
     console.log(`  Skipped missing:  ${summary.skippedMissing}`);
     console.log(`  Skipped mismatch: ${summary.skippedMismatch}`);
     console.log(`  Skipped sensitive:${summary.skippedSensitive}`);
+    console.log(`  Skipped oversized:${summary.skippedOversized}`);
 
     await pool.end();
 }

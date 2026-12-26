@@ -13,7 +13,7 @@
  */
 
 import { query, pool } from '../db/pool.js';
-import { getEmbedding, MAX_EMBED_CHARS } from '../lib/embedding.js';
+import { getEmbedding, getActiveEmbedModel, MAX_EMBED_CHARS } from '../lib/embedding.js';
 import crypto from 'crypto';
 
 const HF_API_BASE = 'https://datasets-server.huggingface.co/rows';

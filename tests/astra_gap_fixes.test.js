@@ -19,7 +19,7 @@ import {
     getSymbolGraph,
     resolveBlobContent
 } from '../server/git-engine.js';
-import { hashContent } from '../lib/hash.js';
+import { hashContent, readPrefixAndHashHandle } from '../lib/hash.js';
 import { pool } from '../db/pool.js';
 import { migrateEligibleBlobs } from '../scripts/migrate_to_pointer.js';
 import { migrateVectorColumn } from '../scripts/migrate_to_1024.js';
@@ -68,18 +68,64 @@ test('P0-01: migrate_to_pointer defaults to dry-run and converts only matching-S
     ];
 
     const updatedIds = [];
+    // Omit `apply` to verify default is strictly dry-run
     const dryRun = await migrateEligibleBlobs({
-        apply: false,
         projectsRoot,
         monorepoRoot: tmpDir,
         queryFn: async () => ({ rows }),
         connectFn: async () => { throw new Error('dry-run must not connect'); }
     });
+    assert.strictEqual(dryRun.apply, false);
     assert.strictEqual(dryRun.verifiedCount, 1);
     assert.strictEqual(dryRun.migrated, 0);
     assert.strictEqual(dryRun.skippedMismatch, 1);
     assert.strictEqual(dryRun.skippedMissing, 1);
     assert.strictEqual(dryRun.skippedIneligible, 1);
+
+    // Non-boolean truthy apply: 'false' must NOT mutate
+    const strApply = await migrateEligibleBlobs({
+        apply: 'false',
+        projectsRoot,
+        monorepoRoot: tmpDir,
+        queryFn: async () => ({ rows }),
+        connectFn: async () => { throw new Error('truthy string apply must not mutate'); }
+    });
+    assert.strictEqual(strApply.apply, false);
+
+    // batchSize: 0 must throw instead of looping forever
+    await assert.rejects(
+        () => migrateEligibleBlobs({ batchSize: 0, queryFn: async () => ({ rows: [] }) }),
+        TypeError
+    );
+
+    // Oversized local files (> maxBytes) are skipped before content is nulled
+    const oversizedBuf = Buffer.from('0123456789ABCDEF');
+    const oversizedSha = hashContent(oversizedBuf);
+    await fs.writeFile(path.join(repoDir, 'big.js'), oversizedBuf);
+    const bigRes = await migrateEligibleBlobs({
+        maxBytes: 8,
+        projectsRoot,
+        monorepoRoot: tmpDir,
+        queryFn: async () => ({
+            rows: [{ id: oversizedSha, repository_id: 1, repo_name: 'demo-repo', file_path: 'big.js', file_name: 'big.js', storage_mode: 'full', content_size: oversizedBuf.length }]
+        }),
+        connectFn: async () => { throw new Error('oversized must not connect'); }
+    });
+    assert.strictEqual(bigRes.skippedOversized, 1);
+
+    // Verify RETURNING id drives freedBytes accurately (0 freed when concurrent writer won)
+    const lostRace = await migrateEligibleBlobs({
+        apply: true,
+        projectsRoot,
+        monorepoRoot: tmpDir,
+        queryFn: async () => ({ rows: [rows[0]] }),
+        connectFn: async () => ({
+            query: async (sql) => (sql.includes('UPDATE blobs') ? { rows: [], rowCount: 0 } : { rows: [] }),
+            release: () => {}
+        })
+    });
+    assert.strictEqual(lostRace.migrated, 0);
+    assert.strictEqual(lostRace.freedBytes, 0);
 
     const applied = await migrateEligibleBlobs({
         apply: true,
@@ -89,8 +135,8 @@ test('P0-01: migrate_to_pointer defaults to dry-run and converts only matching-S
         connectFn: async () => ({
             query: async (sql, params) => {
                 if (sql.includes('UPDATE blobs')) {
-                    updatedIds.push(...params[0]);
-                    return { rowCount: params[0].length };
+                    updatedIds.push(params[0]);
+                    return { rows: [{ id: params[0] }], rowCount: 1 };
                 }
                 return { rows: [], rowCount: 0 };
             },
@@ -98,12 +144,13 @@ test('P0-01: migrate_to_pointer defaults to dry-run and converts only matching-S
         })
     });
     assert.strictEqual(applied.migrated, 1);
+    assert.strictEqual(applied.freedBytes, matchBuf.length);
     assert.deepStrictEqual(updatedIds, [matchSha]);
 
     await fs.rm(tmpDir, { recursive: true, force: true });
 });
 
-test('P0-02: migrate_to_1024 no-ops when already vector(1024) and refuses unforced drop of non-1024 vectors', async () => {
+test('P0-02: migrate_to_1024 locks table before check, no-ops on vector(1024), and requires strict force === true', async () => {
     const executed = [];
     const res1024 = await migrateVectorColumn({
         client: {
@@ -114,16 +161,19 @@ test('P0-02: migrate_to_1024 no-ops when already vector(1024) and refuses unforc
         }
     });
     assert.strictEqual(res1024.status, 'already_1024');
+    assert.strictEqual(executed[0], 'BEGIN');
+    assert.match(executed[1], /LOCK TABLE blobs IN ACCESS EXCLUSIVE MODE/i);
     assert.ok(executed.every((s) => !/\b(DROP|ALTER)\b/i.test(s)));
 
+    // Truthy non-boolean force: 'false' must still refuse to drop populated vectors
     await assert.rejects(
         () => migrateVectorColumn({
-            force: false,
+            force: 'false',
             client: {
                 query: async (sql) => {
                     if (sql.includes('pg_attribute')) return { rows: [{ col_type: 'vector(1536)' }] };
                     if (sql.includes('count(*)')) return { rows: [{ cnt: 12 }] };
-                    throw new Error(`Unexpected DDL: ${sql}`);
+                    return { rows: [] };
                 }
             }
         }),
@@ -148,6 +198,15 @@ test('P0-04: searchBlobs, searchSymbols, getSymbolsForBlob, and getSymbolGraph s
             [blobId, repoId]
         );
 
+        await pool.query(
+            `INSERT INTO code_symbol_edges (repository_id, source_blob_id, source_path, target_path, relation, symbols)
+             VALUES
+               ($1, $2, 'src/safe.js', '.env.prod', 'imports', ARRAY['secret']),
+               ($1, $2, '.env.prod', 'src/safe.js', 'imports', ARRAY['safeFn']),
+               ($1, $2, 'src/safe.js', 'src/helper.js', 'imports', ARRAY['helperFn'])`,
+            [repoId, blobId]
+        );
+
         const hits = await searchBlobs('SENSITIVE_MARKER_XYZ', 10, repoId, { search_type: 'keyword' });
         assert.strictEqual(hits.length, 0);
 
@@ -161,17 +220,53 @@ test('P0-04: searchBlobs, searchSymbols, getSymbolsForBlob, and getSymbolGraph s
         assert.deepStrictEqual(graph.symbols, []);
         assert.deepStrictEqual(graph.imports, []);
         assert.deepStrictEqual(graph.dependents, []);
+
+        const safeGraph = await getSymbolGraph('src/safe.js', repoId);
+        assert.deepStrictEqual(safeGraph.imports.map((e) => e.target_path), ['src/helper.js']);
+        assert.strictEqual(safeGraph.dependents.length, 0);
     } finally {
         await pool.query(`DELETE FROM repositories WHERE id = $1`, [repoId]);
     }
 });
 
-test('P1-02: buildHomelabTagQuery filters size after latest-per-file and resolveBlobContent verifies SHA-1', async () => {
-    const { queryText } = buildHomelabTagQuery({});
-    const ctePart = queryText.split('SELECT b.id, b.file_name')[0];
-    const outerPart = queryText.split('SELECT b.id, b.file_name')[1];
-    assert.ok(!ctePart.includes('b.size >= 40'), 'size filter must not live inside latest_blobs CTE');
-    assert.ok(outerPart.includes('b.size >= 40') && outerPart.includes('b.size < 50000'));
+test('P1-02: buildHomelabTagQuery executes latest-per-file BEFORE size filter, streaming SHA detects oversized mismatch, and resolveBlobContent verifies SHA-1', async () => {
+    const repoName = `astra-latest-${Date.now()}`;
+    const repoRes = await pool.query(`INSERT INTO repositories (name, description) VALUES ($1, 'Latest size test') RETURNING id`, [repoName]);
+    const repoId = repoRes.rows[0].id;
+    const oldBlob = `oldb${Date.now()}`.padEnd(40, '0').slice(0, 40);
+    const newBlob = `newb${Date.now()}`.padEnd(40, '0').slice(0, 40);
+
+    try {
+        await pool.query(
+            `INSERT INTO blobs (id, repository_id, size, storage_mode, file_name, file_path, summary, last_seen_at)
+             VALUES
+               ($1, $3, 500, 'pointer', 'growing.js', 'src/growing.js', NULL, NOW() - INTERVAL '1 day'),
+               ($2, $3, 60000, 'pointer', 'growing.js', 'src/growing.js', NULL, NOW())`,
+            [oldBlob, newBlob, repoId]
+        );
+        const { queryText, params } = buildHomelabTagQuery({ repoFilter: repoName });
+        const qRes = await pool.query(queryText, params);
+        assert.strictEqual(qRes.rows.length, 0, 'Older smaller revision must not be selected when newer revision is >= 50000 bytes');
+    } finally {
+        await pool.query(`DELETE FROM repositories WHERE id = $1`, [repoId]);
+    }
+
+    // Streaming SHA-1 over file > prefix limit catches tail modification
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-stream-'));
+    const bigFile = path.join(tmpDir, 'big.js');
+    const fullBytes = Buffer.alloc(200 * 1024, 'a');
+    fullBytes[fullBytes.length - 1] = 0x62; // 'b' at tail beyond 128 KiB prefix
+    const expectedSha = hashContent(fullBytes);
+    await fs.writeFile(bigFile, fullBytes);
+    const handle = await fs.open(bigFile, 'r');
+    try {
+        const { prefix, sha } = await readPrefixAndHashHandle(handle, fullBytes.length, 128 * 1024);
+        assert.strictEqual(prefix.length, 128 * 1024);
+        assert.strictEqual(sha, expectedSha);
+    } finally {
+        await handle.close();
+        await fs.rm(tmpDir, { recursive: true, force: true });
+    }
 
     const realBuf = Buffer.from('verified content');
     const realSha = hashContent(realBuf);
@@ -306,10 +401,14 @@ test('P1-11 & P2-07: packaging allowlist includes config/, Dockerfile copies lib
     );
 });
 
-test('P2-03: extractHybridSymbolsAndImports extracts combined ES imports and merges duplicate target symbols', () => {
+test('P2-03: extractHybridSymbolsAndImports extracts compact/combined ES imports, ignores template literals, and merges duplicate target symbols', () => {
     const src = [
         "import DefaultMod, { alpha, beta as betaAlias } from './mod.js';",
-        "import { gamma } from './mod.js';"
+        "import { gamma } from './mod.js';",
+        'import D,{x}from"compact-mod";',
+        'const tpl = `',
+        'import Fake, { nope } from "fake-template-mod";',
+        '`;'
     ].join('\n');
     const res = extractHybridSymbolsAndImports(src, 'src/example.js');
     const modEdges = res.imports.filter((i) => i.targetPath === './mod.js');
@@ -317,6 +416,10 @@ test('P2-03: extractHybridSymbolsAndImports extracts combined ES imports and mer
     for (const sym of ['DefaultMod', 'alpha', 'beta', 'gamma']) {
         assert.ok(modEdges[0].symbols.includes(sym), `Expected symbol '${sym}' in ${JSON.stringify(modEdges[0].symbols)}`);
     }
+    const compactEdge = res.imports.find((i) => i.targetPath === 'compact-mod');
+    assert.ok(compactEdge, 'Compact combined import must be extracted');
+    assert.deepStrictEqual(compactEdge.symbols, ['D', 'x']);
+    assert.ok(!res.imports.some((i) => i.targetPath === 'fake-template-mod'), 'Imports inside template literals must be ignored');
 });
 
 test('P2-05: MCP krusch_git_read_blob enforces repository_id when blob_id is supplied', async () => {

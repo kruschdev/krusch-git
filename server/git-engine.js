@@ -26,7 +26,7 @@ import {
 } from '../lib/hydradb-bridge.js';
 
 const MONOREPO_ROOT_ALLOWLIST = new Set(['lib', 'lib-py', 'scripts', 'docs', '.agent']);
-const MAX_BLOB_READ_BYTES = 10 * 1024 * 1024;
+export const MAX_BLOB_READ_BYTES = 10 * 1024 * 1024;
 const MAX_INT4 = 2147483647;
 
 function escapesRoot(relPath) {

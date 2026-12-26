@@ -17,7 +17,7 @@ import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { pool } from '../db/pool.js';
-import { hashContent } from '../lib/hash.js';
+import { readPrefixAndHashHandle } from '../lib/hash.js';
 import {
     resolveTagModel,
     resolveTagHost,
@@ -230,25 +230,18 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
                     skipped++;
                     continue;
                 }
-                const bytesToRead = Math.min(stat.size, MAX_TAG_READ_BYTES);
                 const handle = await fs.open(realFullPath, 'r');
                 try {
-                    const buf = Buffer.allocUnsafe(bytesToRead);
-                    if (bytesToRead === 0) {
+                    if (stat.size === 0) {
                         content = '';
                     } else {
-                        const { bytesRead } = await handle.read(buf, 0, bytesToRead, 0);
-                        const slice = buf.subarray(0, bytesRead);
-                        if (
-                            stat.size <= MAX_TAG_READ_BYTES &&
-                            /^[0-9a-f]{40}$/i.test(String(blob.id || '')) &&
-                            hashContent(slice) !== String(blob.id).toLowerCase()
-                        ) {
+                        const { prefix, sha } = await readPrefixAndHashHandle(handle, stat.size, MAX_TAG_READ_BYTES);
+                        if (/^[0-9a-f]{40}$/i.test(String(blob.id || '')) && sha !== String(blob.id).toLowerCase()) {
                             console.warn(`[Tagger] Skipping stale blob ${blob.repo_name}/${blob.file_path}: disk SHA-1 mismatch`);
                             skipped++;
                             continue;
                         }
-                        content = slice.toString('utf-8');
+                        content = prefix.toString('utf-8');
                     }
                 } finally {
                     await handle.close();

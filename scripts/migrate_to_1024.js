@@ -4,11 +4,10 @@
  * Dimension-aware, transactional vector(1024) migration scoped exclusively to krusch-git `blobs`.
  *
  * Safeguards (P0-02):
- * - Inspects existing `blobs.embedding` column type via `pg_attribute` / `format_type`.
+ * - Acquires BEGIN + ACCESS EXCLUSIVE lock on `blobs` BEFORE inspecting column type or counting rows.
  * - No-ops cleanly if already `vector(1024)` (never drops existing vectors).
- * - Refuses to drop non-1024 populated embeddings unless `force: true` (`--force`) is explicitly passed.
+ * - Requires strict `force === true` (`--force`) to drop non-1024 populated embeddings.
  * - Does NOT alter unrelated tables (e.g., `ide_agent_memory`, `ide_agent_nuggets`).
- * - Wraps DDL in BEGIN/COMMIT/ROLLBACK.
  */
 
 import path from 'node:path';
@@ -19,37 +18,41 @@ export async function migrateVectorColumn({ client, force = false } = {}) {
     if (!client || typeof client.query !== 'function') {
         throw new TypeError('client with query() is required');
     }
-
-    const colRes = await client.query(`
-        SELECT format_type(a.atttypid, a.atttypmod) AS col_type
-        FROM pg_attribute a
-        JOIN pg_class c ON a.attrelid = c.oid
-        JOIN pg_namespace n ON c.relnamespace = n.oid
-        WHERE c.relname = 'blobs'
-          AND a.attname = 'embedding'
-          AND a.attnum > 0
-          AND NOT a.attisdropped
-          AND n.nspname = current_schema()
-        LIMIT 1
-    `);
-
-    const currentType = colRes.rows[0]?.col_type || null;
-    if (currentType === 'vector(1024)') {
-        return { status: 'already_1024', previousType: currentType };
-    }
-
-    if (currentType && !force) {
-        const countRes = await client.query(`SELECT count(*)::int AS cnt FROM blobs WHERE embedding IS NOT NULL`);
-        const populatedCount = Number(countRes.rows[0]?.cnt || 0);
-        if (populatedCount > 0) {
-            throw new Error(
-                `Refusing to drop blobs.embedding (${currentType}) containing ${populatedCount} populated vector(s). Re-run with --force after backup.`
-            );
-        }
-    }
+    const allowForce = force === true;
 
     await client.query('BEGIN');
     try {
+        await client.query('LOCK TABLE blobs IN ACCESS EXCLUSIVE MODE');
+
+        const colRes = await client.query(`
+            SELECT format_type(a.atttypid, a.atttypmod) AS col_type
+            FROM pg_attribute a
+            JOIN pg_class c ON a.attrelid = c.oid
+            JOIN pg_namespace n ON c.relnamespace = n.oid
+            WHERE c.relname = 'blobs'
+              AND a.attname = 'embedding'
+              AND a.attnum > 0
+              AND NOT a.attisdropped
+              AND n.nspname = current_schema()
+            LIMIT 1
+        `);
+
+        const currentType = colRes.rows[0]?.col_type || null;
+        if (currentType === 'vector(1024)') {
+            await client.query('COMMIT');
+            return { status: 'already_1024', previousType: currentType };
+        }
+
+        if (currentType && !allowForce) {
+            const countRes = await client.query(`SELECT count(*)::int AS cnt FROM blobs WHERE embedding IS NOT NULL`);
+            const populatedCount = Number(countRes.rows[0]?.cnt || 0);
+            if (populatedCount > 0) {
+                throw new Error(
+                    `Refusing to drop blobs.embedding (${currentType}) containing ${populatedCount} populated vector(s). Re-run with --force after backup.`
+                );
+            }
+        }
+
         await client.query('DROP INDEX IF EXISTS blobs_embedding_idx');
         if (currentType) {
             await client.query('ALTER TABLE blobs DROP COLUMN embedding');
@@ -71,8 +74,9 @@ export async function migrateVectorColumn({ client, force = false } = {}) {
 async function migrate(cliArgs = process.argv.slice(2)) {
     const force = cliArgs.includes('--force');
     console.log('Connecting to database...');
-    const client = await pool.connect();
+    let client = null;
     try {
+        client = await pool.connect();
         const result = await migrateVectorColumn({ client, force });
         if (result.status === 'already_1024') {
             console.log('✅ blobs.embedding is already vector(1024); no-op.');
@@ -83,12 +87,17 @@ async function migrate(cliArgs = process.argv.slice(2)) {
         console.error('❌ Migration failed:', err.message);
         process.exitCode = 1;
     } finally {
-        client.release();
+        if (client) {
+            client.release();
+        }
         await pool.end();
     }
 }
 
 const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isDirectRun) {
-    migrate();
+    migrate().catch((err) => {
+        console.error('Fatal:', err.message);
+        process.exit(1);
+    });
 }

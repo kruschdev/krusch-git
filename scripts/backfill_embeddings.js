@@ -25,7 +25,7 @@ import {
     ollamaQueue
 } from '../lib/embedding.js';
 import { pool } from '../db/pool.js';
-import { hashContent } from '../lib/hash.js';
+import { hashContent, readPrefixAndHashHandle } from '../lib/hash.js';
 
 // Active homelab projects to include by default (aligned with AGENTS.md & sync_all_projects.js;
 // excludes third-party checkouts like vllm / agent-toolkit-for-aws and legacy umbrella 'homelab')
@@ -243,21 +243,14 @@ export async function main(cliArgs = process.argv.slice(2)) {
                     if (!stat.isFile()) {
                         throw new Error('Target is not a regular file');
                     }
-                    const bytesToRead = Math.min(stat.size, MAX_READ_BYTES);
                     const handle = await fs.open(realTarget, 'r');
                     try {
-                        const buf = Buffer.allocUnsafe(bytesToRead);
-                        if (bytesToRead === 0) return '';
-                        const { bytesRead } = await handle.read(buf, 0, bytesToRead, 0);
-                        const slice = buf.subarray(0, bytesRead);
-                        if (
-                            stat.size <= MAX_READ_BYTES &&
-                            /^[0-9a-f]{40}$/i.test(String(row.id || '')) &&
-                            hashContent(slice) !== String(row.id).toLowerCase()
-                        ) {
+                        if (stat.size === 0) return '';
+                        const { prefix, sha } = await readPrefixAndHashHandle(handle, stat.size, MAX_READ_BYTES);
+                        if (/^[0-9a-f]{40}$/i.test(String(row.id || '')) && sha !== String(row.id).toLowerCase()) {
                             throw new Error(`Disk SHA-1 mismatch for blob ${row.id}`);
                         }
-                        return slice.toString('utf-8');
+                        return prefix.toString('utf-8');
                     } finally {
                         await handle.close();
                     }
