@@ -152,11 +152,12 @@ async function processRow(rowObj, repoId, datasetSlug, formatter) {
 
         const filePath = `datasets/${datasetSlug}/${fileName}`;
         if (embeddingStr) {
+            const activeModel = getActiveEmbedModel();
             await query(
-                `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, embedding)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7::vector)
+                `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, embedding, embed_model)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7::vector, $8)
                  ON CONFLICT (id) DO NOTHING`,
-                [blobHash, repoId, contentBuffer, contentBuffer.length, fileName, filePath, embeddingStr]
+                [blobHash, repoId, contentBuffer, contentBuffer.length, fileName, filePath, embeddingStr, activeModel]
             );
         } else {
             await query(

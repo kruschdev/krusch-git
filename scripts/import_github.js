@@ -3,10 +3,11 @@
 import { execFile } from 'child_process';
 import util from 'util';
 import path from 'path';
-import crypto from 'crypto';
+import { fileURLToPath } from 'url';
 import { query, pool } from '../db/pool.js';
-import { getEmbedding, isEmbeddable, MAX_EMBED_CHARS } from '../lib/embedding.js';
+import { getEmbedding, getActiveEmbedModel, isEmbeddable, MAX_EMBED_CHARS } from '../lib/embedding.js';
 import { extractSymbolsAndImports, computeSymbolHash } from '../lib/ast-chunker.js';
+import { isSensitiveRepoPath } from '../server/git-engine.js';
 
 const execFilePromise = util.promisify(execFile);
 const HEX_SHA_RE = /^[0-9a-f]{40}$/i;
@@ -85,111 +86,113 @@ export async function populateSymbolsAndEdges(blobHash, repoId, name, parsedSymb
     }
 }
 
-async function processBlob(blobHash, name, repoId, targetDir) {
+async function processBlob(blobHash, relPath, repoId, targetDir) {
     assertValidSha(blobHash, 'blob SHA');
+    if (isSensitiveRepoPath(relPath)) {
+        console.log(`[Import] Skipping sensitive path: ${relPath}`);
+        return;
+    }
     const existing = await query(`SELECT id FROM blobs WHERE id = $1`, [blobHash]);
     if (existing.rows.length > 0) {
         await query(`UPDATE blobs SET last_seen_at = CURRENT_TIMESTAMP WHERE id = $1`, [blobHash]);
         return;
     }
 
-    try {
-        const { stdout } = await execFilePromise('git', ['cat-file', '-p', blobHash], {
-            cwd: targetDir,
-            encoding: 'buffer',
-            maxBuffer: 1024 * 1024 * 50
-        }); // 50MB max
-        const ext = path.extname(name).toLowerCase();
-        let embeddingStr = null;
-        let parsedSymbols = [];
-        let parsedImports = [];
+    const { stdout } = await execFilePromise('git', ['cat-file', '-p', blobHash], {
+        cwd: targetDir,
+        encoding: 'buffer',
+        maxBuffer: 1024 * 1024 * 50
+    }); // 50MB max
+    const ext = path.extname(relPath).toLowerCase();
+    let embeddingStr = null;
+    let parsedSymbols = [];
+    let parsedImports = [];
+    const activeModel = getActiveEmbedModel();
 
-        if (isEmbeddable(ext)) {
-            const text = stdout.toString('utf-8');
-            if (text.length < MAX_EMBED_CHARS) {
-                console.log(`[Embed] Generating vector for blob: ${blobHash.substring(0, 7)} (${name})`);
-                const vector = await getEmbedding(text);
-                if (vector) {
-                    embeddingStr = `[${vector.join(',')}]`;
-                }
-            }
-
-            try {
-                const extracted = extractSymbolsAndImports(text, name);
-                parsedSymbols = extracted.symbols || [];
-                parsedImports = extracted.imports || [];
-            } catch (err) {
-                console.warn(`[AST] Symbol extraction skipped for ${name} (${blobHash.substring(0, 7)}): ${err.message}`);
+    if (isEmbeddable(ext)) {
+        const text = stdout.toString('utf-8');
+        if (text.length < MAX_EMBED_CHARS) {
+            console.log(`[Embed] Generating vector for blob: ${blobHash.substring(0, 7)} (${relPath})`);
+            const vector = await getEmbedding(text);
+            if (vector) {
+                embeddingStr = `[${vector.join(',')}]`;
             }
         }
 
-        const fileName = path.basename(name);
-        if (embeddingStr) {
-            await query(
-                `INSERT INTO blobs (id, repository_id, content, size, embedding, file_name, file_path, storage_mode) VALUES ($1, $2, $3, $4, $5::vector, $6, $7, 'direct') ON CONFLICT (id) DO UPDATE SET file_name = EXCLUDED.file_name, file_path = EXCLUDED.file_path`,
-                [blobHash, repoId, stdout, stdout.length, embeddingStr, fileName, name]
-            );
-        } else {
-            await query(
-                `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, storage_mode) VALUES ($1, $2, $3, $4, $5, $6, 'direct') ON CONFLICT (id) DO UPDATE SET file_name = EXCLUDED.file_name, file_path = EXCLUDED.file_path`,
-                [blobHash, repoId, stdout, stdout.length, fileName, name]
-            );
+        try {
+            const extracted = extractSymbolsAndImports(text, relPath);
+            parsedSymbols = extracted.symbols || [];
+            parsedImports = extracted.imports || [];
+        } catch (err) {
+            console.warn(`[AST] Symbol extraction skipped for ${relPath} (${blobHash.substring(0, 7)}): ${err.message}`);
         }
+    }
 
-        if (isEmbeddable(ext)) {
-            await populateSymbolsAndEdges(blobHash, repoId, name, parsedSymbols, parsedImports);
-        }
-    } catch (e) {
-        console.error(`Failed to process blob ${blobHash}:`, e.message);
+    const fileName = path.basename(relPath);
+    if (embeddingStr) {
+        await query(
+            `INSERT INTO blobs (id, repository_id, content, size, embedding, embed_model, file_name, file_path, storage_mode) VALUES ($1, $2, $3, $4, $5::vector, $6, $7, $8, 'direct') ON CONFLICT (id) DO UPDATE SET file_name = EXCLUDED.file_name, file_path = EXCLUDED.file_path, embed_model = EXCLUDED.embed_model`,
+            [blobHash, repoId, stdout, stdout.length, embeddingStr, activeModel, fileName, relPath]
+        );
+    } else {
+        await query(
+            `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, storage_mode) VALUES ($1, $2, $3, $4, $5, $6, 'direct') ON CONFLICT (id) DO UPDATE SET file_name = EXCLUDED.file_name, file_path = EXCLUDED.file_path`,
+            [blobHash, repoId, stdout, stdout.length, fileName, relPath]
+        );
+    }
+
+    if (isEmbeddable(ext)) {
+        await populateSymbolsAndEdges(blobHash, repoId, relPath, parsedSymbols, parsedImports);
     }
 }
 
-async function processTree(treeHash, repoId, targetDir) {
+async function processTree(treeHash, repoId, targetDir, prefix = '') {
     assertValidSha(treeHash, 'tree SHA');
     const existing = await query(`SELECT id FROM trees WHERE id = $1`, [treeHash]);
-    if (existing.rows.length > 0) return;
+    if (existing.rows.length > 0 && !prefix) return;
 
-    try {
-        const { stdout } = await execFilePromise('git', ['ls-tree', treeHash], { cwd: targetDir });
-        const lines = stdout.trim().split('\n').filter(l => l.length > 0);
+    const { stdout } = await execFilePromise('git', ['ls-tree', treeHash], { cwd: targetDir });
+    const lines = stdout.trim().split('\n').filter(l => l.length > 0);
 
-        // Insert tree first
-        await query(`INSERT INTO trees (id, repository_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [treeHash, repoId]);
+    // Insert tree first
+    await query(`INSERT INTO trees (id, repository_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [treeHash, repoId]);
 
-        const entries = [];
-        for (const line of lines) {
-            // Format: 100644 blob hash    filename
-            const match = line.match(/^\d+ (\w+) ([a-f0-9]{40})\t(.*)$/i);
-            if (!match) continue;
-            
-            const [_, type, objectId, name] = match;
+    const entries = [];
+    for (const line of lines) {
+        // Format: 100644 blob hash    filename
+        const match = line.match(/^\d+ (\w+) ([a-f0-9]{40})\t(.*)$/i);
+        if (!match) continue;
+        
+        const [_, type, objectId, name] = match;
+        const fullRelPath = prefix ? `${prefix}/${name}` : name;
 
-            if (type === 'tree') {
-                await processTree(objectId, repoId, targetDir);
-            } else if (type === 'blob') {
-                await processBlob(objectId, name, repoId, targetDir);
+        if (type === 'tree') {
+            await processTree(objectId, repoId, targetDir, fullRelPath);
+        } else if (type === 'blob') {
+            if (isSensitiveRepoPath(fullRelPath)) {
+                console.log(`[Import] Skipping sensitive path: ${fullRelPath}`);
+                continue;
             }
-            entries.push({ type, name, objectId });
+            await processBlob(objectId, fullRelPath, repoId, targetDir);
         }
+        entries.push({ type, name, objectId });
+    }
 
-        const BATCH_SIZE = 100;
-        for (let i = 0; i < entries.length; i += BATCH_SIZE) {
-            const batch = entries.slice(i, i + BATCH_SIZE);
-            const values = [];
-            const params = [];
-            let pIdx = 1;
-            for (const entry of batch) {
-                values.push(`($${pIdx}, $${pIdx+1}, $${pIdx+2}, $${pIdx+3})`);
-                params.push(treeHash, entry.type, entry.name, entry.objectId);
-                pIdx += 4;
-            }
-            await query(
-                `INSERT INTO tree_entries (tree_id, type, name, object_id) VALUES ${values.join(', ')} ON CONFLICT (tree_id, name) DO NOTHING`,
-                params
-            );
+    const BATCH_SIZE = 100;
+    for (let i = 0; i < entries.length; i += BATCH_SIZE) {
+        const batch = entries.slice(i, i + BATCH_SIZE);
+        const values = [];
+        const params = [];
+        let pIdx = 1;
+        for (const entry of batch) {
+            values.push(`($${pIdx}, $${pIdx+1}, $${pIdx+2}, $${pIdx+3})`);
+            params.push(treeHash, entry.type, entry.name, entry.objectId);
+            pIdx += 4;
         }
-    } catch (e) {
-        console.error(`Failed to process tree ${treeHash}:`, e.message);
+        await query(
+            `INSERT INTO tree_entries (tree_id, type, name, object_id) VALUES ${values.join(', ')} ON CONFLICT (tree_id, name) DO NOTHING`,
+            params
+        );
     }
 }
 
@@ -277,7 +280,7 @@ async function main() {
     await pool.end();
 }
 
-const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isDirectRun) {
     main().catch(err => {
         console.error('Fatal Error:', err);

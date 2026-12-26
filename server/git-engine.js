@@ -118,7 +118,7 @@ export async function getBlob(blobId, queryFn = query) {
     }
 }
 
-export async function resolveBlobContent(blob) {
+export async function resolveBlobContent(blob, options = {}) {
     if (!blob) return null;
 
     if (
@@ -130,6 +130,13 @@ export async function resolveBlobContent(blob) {
     }
 
     if (blob.storage_mode !== 'pointer') {
+        if (options?.verifyHash === true && blob.content && /^[0-9a-f]{40}$/i.test(String(blob.id || ''))) {
+            const buf = Buffer.isBuffer(blob.content) ? blob.content : Buffer.from(blob.content);
+            if (hashContent(buf) !== String(blob.id).toLowerCase()) {
+                console.error(`[resolveBlobContent] Hash mismatch for inline blob ${blob.id}`);
+                return null;
+            }
+        }
         return blob.content;
     }
     
@@ -207,7 +214,13 @@ export async function resolveBlobContent(blob) {
             throw new Error(`Symlink resolves to sensitive file path: ${relReal}`);
         }
 
-        return await readFileBounded(realTarget, MAX_BLOB_READ_BYTES);
+        const diskBuf = await readFileBounded(realTarget, MAX_BLOB_READ_BYTES);
+        if (diskBuf && options?.verifyHash === true && /^[0-9a-f]{40}$/i.test(String(blob.id || ''))) {
+            if (hashContent(diskBuf) !== String(blob.id).toLowerCase()) {
+                throw new Error(`Content hash mismatch for blob ${blob.id}`);
+            }
+        }
+        return diskBuf;
     } catch (e) {
         console.error(`[resolveBlobContent] Failed to read pointer file for blob ${blob.id}: ${e.message}`);
         return null;
@@ -235,6 +248,32 @@ async function queryWithLegacySchemaFallback(modernSql, modernParams, buildLegac
             return await query(legacySql, legacyParams);
         }
         throw err;
+    }
+}
+
+function isSensitiveRow(row) {
+    if (!row || typeof row !== 'object') return false;
+    return (
+        (row.file_path && isSensitiveRepoPath(row.file_path)) ||
+        (row.file_name && isSensitiveRepoPath(row.file_name)) ||
+        (row.source_path && isSensitiveRepoPath(row.source_path)) ||
+        (row.target_path && isSensitiveRepoPath(row.target_path))
+    );
+}
+
+async function resolveRepoNameForHydra(scopedRepoId, explicitName = null) {
+    if (explicitName && String(explicitName).trim()) {
+        return String(explicitName).trim();
+    }
+    if (scopedRepoId === null || scopedRepoId === undefined) return null;
+    if (typeof scopedRepoId === 'string' && !/^\d+$/.test(scopedRepoId.trim())) {
+        return scopedRepoId.trim();
+    }
+    try {
+        const res = await query('SELECT name FROM repositories WHERE id = $1 LIMIT 1', [Number(scopedRepoId)]);
+        return res.rows[0]?.name || scopedRepoId;
+    } catch {
+        return scopedRepoId;
     }
 }
 
@@ -465,25 +504,36 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
             LIMIT $3;
         `;
         const params = [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery, activeModel];
-        const res = await queryWithLegacySchemaFallback(sql, params, () => ({
-            sql: sql
-                .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '')
-                .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
-            params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
-        }));
-        if (res.rows.length > 0) {
-            const calibratedRows = res.rows.map((row) => ({
+        let res;
+        try {
+            res = await queryWithLegacySchemaFallback(sql, params, () => ({
+                sql: sql
+                    .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '')
+                    .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
+            }));
+        } catch (pgErr) {
+            if (isHydraGitEnabled()) {
+                const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
+                return (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo)).filter(r => !isSensitiveRow(r));
+            }
+            throw pgErr;
+        }
+        const safeRows = res.rows.filter(r => !isSensitiveRow(r));
+        if (safeRows.length > 0) {
+            const calibratedRows = safeRows.map((row) => ({
                 ...row,
                 dense_sim: Number(row.dense_sim) > 0
                     ? calibrateQuerySimilarity(Number(row.dense_sim), { model: activeModel, queryVec: vector })
                     : 0
             }));
             if (shouldBridge) {
-                return await expandCodeGraphBridges(calibratedRows, textQuery, {
+                const bridged = await expandCodeGraphBridges(calibratedRows, textQuery, {
                     queryFn: query,
                     repositoryId: scopedRepoId,
                     limit: safeLimit
                 });
+                return bridged.filter(r => !isSensitiveRow(r));
             }
             return calibratedRows;
         }
@@ -553,15 +603,25 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
             LIMIT $3;
         `;
         const params = [vectorStr, scopedRepoId, safeLimit, activeModel];
-        const res = await queryWithLegacySchemaFallback(sql, params, () => ({
-            sql: sql
-                .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$4\)/g, '')
-                .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
-                .replace(/c\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
-            params: [vectorStr, scopedRepoId, safeLimit]
-        }));
-        if (res.rows.length > 0 || !textQuery) {
-            const calibratedRows = res.rows.map((row) => {
+        let res;
+        try {
+            res = await queryWithLegacySchemaFallback(sql, params, () => ({
+                sql: sql
+                    .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$4\)/g, '')
+                    .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
+                    .replace(/c\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                params: [vectorStr, scopedRepoId, safeLimit]
+            }));
+        } catch (pgErr) {
+            if (isHydraGitEnabled() && textQuery) {
+                const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
+                return (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo)).filter(r => !isSensitiveRow(r));
+            }
+            throw pgErr;
+        }
+        const safeDenseRows = res.rows.filter(r => !isSensitiveRow(r));
+        if (safeDenseRows.length > 0 || !textQuery) {
+            const calibratedRows = safeDenseRows.map((row) => {
                 const rawDense = row.raw_dense_sim !== undefined
                     ? Number(row.raw_dense_sim)
                     : Number(row.similarity || 0);
@@ -580,11 +640,12 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 };
             });
             if (shouldBridge && calibratedRows.length > 0) {
-                return await expandCodeGraphBridges(calibratedRows, textQuery, {
+                const bridged = await expandCodeGraphBridges(calibratedRows, textQuery, {
                     queryFn: query,
                     repositoryId: scopedRepoId,
                     limit: safeLimit
                 });
+                return bridged.filter(r => !isSensitiveRow(r));
             }
             return calibratedRows;
         }
@@ -670,17 +731,20 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                     .replace(/l\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
                 params
             }));
-            if (shouldBridge && res.rows.length > 0) {
-                return await expandCodeGraphBridges(res.rows, textQuery, {
+            const safeLexRows = res.rows.filter(r => !isSensitiveRow(r));
+            if (shouldBridge && safeLexRows.length > 0) {
+                const bridged = await expandCodeGraphBridges(safeLexRows, textQuery, {
                     queryFn: query,
                     repositoryId: scopedRepoId,
                     limit: safeLimit
                 });
+                return bridged.filter(r => !isSensitiveRow(r));
             }
-            return res.rows;
+            return safeLexRows;
         } catch (pgErr) {
             if (isHydraGitEnabled()) {
-                return await searchHydraCodeBlobs(textQuery, safeLimit, scopedRepoId);
+                const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
+                return (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo)).filter(r => !isSensitiveRow(r));
             }
             throw pgErr;
         }
@@ -803,6 +867,7 @@ export async function searchSymbols(queryText, limit = 10, repositoryId = null, 
     const seen = new Set();
     const uniqueRows = [];
     for (const row of res.rows) {
+        if (isSensitiveRow(row)) continue;
         const key = `${row.repository_id}:${row.file_path}:${row.symbol_name}:${row.symbol_type}:${row.start_line}`;
         if (!seen.has(key)) {
             seen.add(key);
@@ -883,6 +948,7 @@ export async function searchSymbols(queryText, limit = 10, repositoryId = null, 
                     return { sql: legacySql, params: legacyParams };
                 });
                 for (const row of semRes.rows) {
+                    if (isSensitiveRow(row)) continue;
                     const rawSim = Number(row.similarity);
                     const calibratedSim = calibrateQuerySimilarity(rawSim, { model: activeModel, queryVec: qVec });
                     if (rawSim < 0.35 && calibratedSim < 0.55) continue;
@@ -933,8 +999,9 @@ export async function getSymbolsForBlob(blobId) {
         ORDER BY s.start_line ASC
     `, [blobId]);
     const fileCache = new Map();
+    const safeSymRows = res.rows.filter(r => !isSensitiveRow(r));
     return Promise.all(
-        res.rows.map(async (row) => {
+        safeSymRows.map(async (row) => {
             let content = row.content;
             if (!content || String(content).startsWith('[POINTER_TOKENS]')) {
                 content = await resolveSymbolSnippet(row, fileCache);
@@ -1041,18 +1108,23 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
             LIMIT 200
         `, [repositoryId, cleanFilePath, filePath]);
 
+        if (isSensitiveRepoPath(cleanFilePath)) {
+            return { filePath: cleanFilePath, repositoryId, symbols: [], imports: [], dependents: [] };
+        }
+
         return {
             filePath: cleanFilePath,
             repositoryId,
-            symbols: symbolsRes.rows,
-            imports: importsRes.rows,
-            dependents: dependentsRes.rows
+            symbols: symbolsRes.rows.filter(r => !isSensitiveRow(r)),
+            imports: importsRes.rows.filter(r => !isSensitiveRow(r)),
+            dependents: dependentsRes.rows.filter(r => !isSensitiveRow(r))
         };
     } catch (pgErr) {
         if (isHydraGitEnabled({ hydraClient: options.hydraClient })) {
+            const hydraRepo = await resolveRepoNameForHydra(repositoryId, options.repoName);
             return await getHydraSymbolGraph(cleanFilePath, repositoryId, {
                 hydraClient: options.hydraClient,
-                repoName: options.repoName || repositoryId
+                repoName: hydraRepo
             });
         }
         throw pgErr;

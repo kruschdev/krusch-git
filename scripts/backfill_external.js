@@ -11,12 +11,11 @@
  *   node scripts/backfill_external.js --project=agent-framework
  *   node scripts/backfill_external.js --all-external
  */
-import pg from 'pg';
 import path from 'path';
-import { getChunkedCentroidEmbedding, isEmbeddable } from '../lib/embedding.js';
-import { ollamaQueue } from '../lib/embedding.js';
-
-import { pool, query } from '../db/pool.js';
+import { fileURLToPath } from 'url';
+import { getChunkedCentroidEmbedding, getActiveEmbedModel, ollamaQueue } from '../lib/embedding.js';
+import { isSensitiveRepoPath } from '../server/git-engine.js';
+import { pool } from '../db/pool.js';
 
 // External reference repos worth embedding
 const EXTERNAL_REPOS = new Set([
@@ -95,6 +94,7 @@ async function main() {
         return;
     }
 
+    const activeModel = getActiveEmbedModel();
     let processed = 0;
     let skipped = 0;
     let failed = 0;
@@ -105,61 +105,77 @@ async function main() {
         const pct = ((processed + skipped + failed) / missing.rows.length * 100).toFixed(1);
         console.log(`[${elapsed}s] Embedded: ${processed} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s`);
     }, 15_000);
+    logInterval.unref?.();
 
-    for (const row of missing.rows) {
-        const content = typeof row.content === 'string' ? row.content : row.content.toString('utf-8');
-
-        // Skip binary/non-embeddable content
-        if (isLikelyBinary(content)) {
-            skipped++;
-            continue;
-        }
-
-        // Skip translation duplicates for ai-agents-for-beginners
-        if (row.repo_name === 'ai-agents-for-beginners' && row.file_path) {
-            const fp = row.file_path;
-            // Keep only English originals and translations/en — skip other languages
-            if (fp.startsWith('translations/') && !fp.startsWith('translations/en/')) {
-                skipped++;
-                continue;
-            }
-            if (fp.startsWith('translated_images/')) {
-                skipped++;
-                continue;
-            }
-        }
-
-        // Use chunked centroid for quality
-        const text = content.substring(0, 20000); // Cap at 20KB to prevent context explosion
-        const vector = await getChunkedCentroidEmbedding(text);
-
-        if (vector) {
-            const embeddingStr = `[${vector.join(',')}]`;
-            await pool.query(
-                'UPDATE blobs SET embedding = $1::vector WHERE id = $2',
-                [embeddingStr, row.id]
-            );
-            processed++;
-        } else {
-            failed++;
-            if (failed <= 5) console.warn(`Failed: ${row.file_path || row.file_name || row.id} (${row.repo_name}, ${row.size}B)`);
-        }
-    }
-
-    clearInterval(logInterval);
-    const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`\nDone: ${processed} embedded, ${skipped} skipped, ${failed} failed (${totalTime}s)`);
-
-    // Print fleet health
     try {
-        const health = ollamaQueue.health();
-        console.log(`Fleet: ${health.map(h => `${h.endpoint.split('//')[1]} (✓${h.successes}/✗${h.failures})`).join(', ')}`);
-    } catch (_) { /* queue not initialized */ }
+        for (const row of missing.rows) {
+            if (isSensitiveRepoPath(row.file_path) || isSensitiveRepoPath(row.file_name)) {
+                skipped++;
+                continue;
+            }
+            const content = typeof row.content === 'string' ? row.content : row.content.toString('utf-8');
 
-    await pool.end();
+            // Skip binary/non-embeddable content
+            if (isLikelyBinary(content)) {
+                skipped++;
+                continue;
+            }
+
+            // Skip translation duplicates for ai-agents-for-beginners
+            if (row.repo_name === 'ai-agents-for-beginners' && row.file_path) {
+                const fp = row.file_path;
+                // Keep only English originals and translations/en — skip other languages
+                if (fp.startsWith('translations/') && !fp.startsWith('translations/en/')) {
+                    skipped++;
+                    continue;
+                }
+                if (fp.startsWith('translated_images/')) {
+                    skipped++;
+                    continue;
+                }
+            }
+
+            // Use chunked centroid for quality
+            const text = content.substring(0, 20000); // Cap at 20KB to prevent context explosion
+            const vector = await getChunkedCentroidEmbedding(text);
+
+            if (vector) {
+                const embeddingStr = `[${vector.join(',')}]`;
+                await pool.query(
+                    'UPDATE blobs SET embedding = $1::vector, embed_model = $2 WHERE id = $3',
+                    [embeddingStr, activeModel, row.id]
+                );
+                processed++;
+            } else {
+                failed++;
+                if (failed <= 5) console.warn(`Failed: ${row.file_path || row.file_name || row.id} (${row.repo_name}, ${row.size}B)`);
+            }
+        }
+
+        const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
+        console.log(`\nDone: ${processed} embedded, ${skipped} skipped, ${failed} failed (${totalTime}s)`);
+
+        // Print fleet health
+        try {
+            const health = ollamaQueue.health();
+            console.log(`Fleet: ${health.map(h => `${h.endpoint.split('//')[1]} (✓${h.successes}/✗${h.failures})`).join(', ')}`);
+        } catch (healthErr) {
+            console.warn(`Fleet health telemetry unavailable: ${healthErr.message}`);
+        }
+
+        if (failed > 0) {
+            process.exitCode = 1;
+        }
+    } finally {
+        clearInterval(logInterval);
+        await pool.end();
+    }
 }
 
-main().catch(e => {
-    console.error('Fatal:', e);
-    process.exit(1);
-});
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isDirectRun) {
+    main().catch(e => {
+        console.error('Fatal:', e);
+        process.exit(1);
+    });
+}
