@@ -4,6 +4,7 @@ import fs from 'fs/promises';
 import fsSync from 'fs';
 import path from 'path';
 import crypto from 'crypto';
+import { fileURLToPath } from 'url';
 import { query, pool } from '../db/pool.js';
 import { hashContent } from '../server/git-engine.js';
 import {
@@ -20,7 +21,7 @@ import {
 } from '../lib/embedding.js';
 import { extractSymbolsAndImports, extractCompactSymbolTokens, computeSymbolHash } from '../lib/ast-chunker.js';
 import { initKruschGitTreeSitter, extractHybridSymbolsAndImports } from '../lib/treesitter-chunker.js';
-import { resolveSummaryModel, resolveSystemOneConfig, verifyTagCandidateWithSystemOne } from '../config/ollama.js';
+import { resolveSummaryModel, resolveSystemOneConfig, extractCodeWindow, verifyTagCandidateWithSystemOne } from '../config/ollama.js';
 import { isHydraGitEnabled, syncFileAstToHydraDb } from '../lib/hydradb-bridge.js';
 
 const EXCLUDED_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-ext', 'build', '__pycache__', '.ruff_cache', '.mypy_cache', 'data', 'tmp', '.gemini', '.credentials', '.secrets', '.venv', 'venv', 'bench_venv', 'mcp_env', '.vscode', 'nodes', 'sandbox', 'logs', 'sandbox-audits', 'scratch', 'mnt', '.agent', '.turbo', '.next', 'out', '.nyc_output', '.source', 'public', 'r', 'kaggle_games_our']);
@@ -87,7 +88,7 @@ export async function generateInlineSummary(text, fileName, options = {}) {
     const sysOne = resolveSystemOneConfig();
     const shouldVerify = options.verifySystemOne === true || (options.verifySystemOne !== false && sysOne.mode === 'strict');
     try {
-        const prompt = `Provide a concise 1-line summary of what this code does. Respond ONLY with the summary.\n\nFile: ${fileName}\n\nCode:\n${text.substring(0, 3000)}`;
+        const prompt = `Provide a concise 1-line summary of what this code does. Respond ONLY with the summary.\n\nFile: ${fileName}\n\nCode:\n${extractCodeWindow(text, 2500)}`;
         const targetModel = options.model || resolveSummaryModel();
 
         const makeRequest = async (host) => {
@@ -144,7 +145,10 @@ export async function generateInlineSummary(text, fileName, options = {}) {
             }
         };
 
-        const explicitHost = options.host || process.env.OLLAMA_SUMMARY_HOST;
+        const rawExplicitHost = options.host || process.env.OLLAMA_SUMMARY_HOST;
+        const explicitHost = typeof rawExplicitHost === 'string' && rawExplicitHost.trim()
+            ? rawExplicitHost.trim().replace(/\/+$/, '')
+            : null;
         if (explicitHost) {
             return await makeRequest(explicitHost);
         } else {
@@ -174,21 +178,39 @@ export async function populateSymbolsAndEdges(sha, repoId, buffer, relativePath,
     const progress = options.progress || createSyncProgress();
     const shouldEmbedSymbols = options.embedSymbols === true || process.env.EMBED_CODE_SYMBOLS === 'true';
     const activeModel = shouldEmbedSymbols ? canonicalizeEmbedModel(options.embedModel || getActiveEmbedModel()) : null;
+    const text = buffer.toString('utf-8');
+    const BATCH_SIZE = 50;
+
+    // When embedding symbols over HTTP, extract & embed BEFORE opening a PG transaction/client lock
+    let preExtracted = null;
+    const precomputedVectors = [];
+    if (shouldEmbedSymbols) {
+        preExtracted = extractFn(text, relativePath);
+        if (preExtracted.symbols && preExtracted.symbols.length > 0) {
+            for (let i = 0; i < preExtracted.symbols.length; i += BATCH_SIZE) {
+                const batch = preExtracted.symbols.slice(i, i + BATCH_SIZE);
+                const symbolInputs = batch.map(
+                    (sym) => `${relativePath} :: ${sym.type} ${sym.name}\n${sym.signature || ''}\n${(sym.content || '').slice(0, 950)}`
+                );
+                precomputedVectors.push(await embedBatchFn(symbolInputs, PRIORITY.LOW, { model: activeModel }));
+            }
+        }
+    }
+
     const client = await activePool.connect();
     try {
-        const text = buffer.toString('utf-8');
-        const { symbols, imports } = extractFn(text, relativePath);
-        const symbolSpine = buildSymbolSpine(symbols);
-        
         await client.query('BEGIN');
-        // Always purge stale symbols & edges scoped strictly to this repository
-        await client.query(`DELETE FROM code_symbols WHERE repository_id = $2 AND (blob_id = $1 OR file_path = $3)`, [sha, repoId, relativePath]);
-        await client.query(`DELETE FROM code_symbol_edges WHERE repository_id = $2 AND (source_blob_id = $1 OR source_path = $3)`, [sha, repoId, relativePath]);
+        const { symbols, imports } = preExtracted || extractFn(text, relativePath);
+        const symbolSpine = buildSymbolSpine(symbols);
+        // Always purge stale symbols & edges scoped strictly to (repository_id, file_path)
+        // so identical-content sibling files sharing a SHA never wipe each other.
+        await client.query(`DELETE FROM code_symbols WHERE repository_id = $1 AND file_path = $2`, [repoId, relativePath]);
+        await client.query(`DELETE FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2`, [repoId, relativePath]);
         await client.query('UPDATE blobs SET symbol_spine = $2 WHERE id = $1', [sha, symbolSpine || null]);
 
         if (symbols && symbols.length > 0) {
             const usePointerTokens = process.env.SYMBOL_STORAGE_MODE !== 'full';
-            const BATCH_SIZE = 50;
+            let batchIdx = 0;
             for (let i = 0; i < symbols.length; i += BATCH_SIZE) {
                 const batch = symbols.slice(i, i + BATCH_SIZE);
                 const values = [];
@@ -196,10 +218,7 @@ export async function populateSymbolsAndEdges(sha, repoId, buffer, relativePath,
                 let pIdx = 1;
 
                 if (shouldEmbedSymbols) {
-                    const symbolInputs = batch.map(
-                        (sym) => `${relativePath} :: ${sym.type} ${sym.name}\n${sym.signature || ''}\n${(sym.content || '').slice(0, 950)}`
-                    );
-                    const symbolVectors = await embedBatchFn(symbolInputs, PRIORITY.LOW, { model: activeModel });
+                    const symbolVectors = precomputedVectors[batchIdx++] || [];
                     for (let sIdx = 0; sIdx < batch.length; sIdx++) {
                         const sym = batch[sIdx];
                         const storedContent = usePointerTokens
@@ -303,9 +322,11 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
     const resolvedRepoName = repoName || path.basename(path.resolve(String(rootDir || '')));
     
     // Check if the blob already exists to avoid re-embedding unless missing or stale model re-embed requested
-    const existing = await queryFn(`SELECT id, embedding, embed_model, symbol_spine FROM blobs WHERE id = $1`, [sha]);
+    const existing = await queryFn(`SELECT id, embedding, embed_model, symbol_spine, summary FROM blobs WHERE id = $1`, [sha]);
+    let existingSummary = null;
     if (existing.rows.length > 0) {
         const existingRow = existing.rows[0];
+        existingSummary = existingRow.summary || null;
         await queryFn(
             `UPDATE blobs SET last_seen_at = CURRENT_TIMESTAMP, file_name = COALESCE(file_name, $2), file_path = COALESCE(file_path, $3) WHERE id = $1`,
             [sha, fileName, relativePath]
@@ -346,6 +367,7 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
                         embedSymbols: options.embedSymbols,
                         embedModel: activeModel,
                         repoName: resolvedRepoName,
+                        summary: existingSummary || '',
                         hydraClient: options.hydraClient
                     });
                 }
@@ -356,12 +378,14 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
     }
 
     let embeddingStr = null;
-    let summary = null;
+    let summary = existingSummary;
     if (isEmbeddable(ext)) {
         const text = buffer.toString('utf-8');
         if (text.trim().length > 0) {
-            // Generate summary inline using LLM, fallback to substring
-            summary = await generateInlineSummary(text, fileName);
+            if (!summary) {
+                // Generate summary inline using LLM, fallback to substring
+                summary = await generateInlineSummary(text, fileName);
+            }
             console.log(`[Embed] Generating semantic vector for: ${path.basename(filePath)} (${activeModel})`);
             // Embed up to 30,000 characters to prevent endless loops on massive minified files
             const textToEmbed = text.substring(0, 30000);
@@ -374,15 +398,16 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
     }
 
     // Pointer-based storage: summary + file_path + embed_model, no full content
+    // Preserve existing verified summaries on re-embed / conflict
     if (embeddingStr) {
         await queryFn(
-            `INSERT INTO blobs (id, repository_id, size, embedding, embed_model, file_name, file_path, summary, storage_mode) VALUES ($1, $2, $3, $4::vector, $5, $6, $7, $8, 'pointer') ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding, embed_model = EXCLUDED.embed_model, file_name = EXCLUDED.file_name, file_path = EXCLUDED.file_path, summary = COALESCE(EXCLUDED.summary, blobs.summary), last_seen_at = CURRENT_TIMESTAMP`,
+            `INSERT INTO blobs (id, repository_id, size, embedding, embed_model, file_name, file_path, summary, storage_mode) VALUES ($1, $2, $3, $4::vector, $5, $6, $7, $8, 'pointer') ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding, embed_model = EXCLUDED.embed_model, file_name = COALESCE(blobs.file_name, EXCLUDED.file_name), file_path = COALESCE(blobs.file_path, EXCLUDED.file_path), summary = COALESCE(blobs.summary, EXCLUDED.summary), last_seen_at = CURRENT_TIMESTAMP`,
             [sha, repoId, buffer.length, embeddingStr, activeModel, fileName, relativePath, summary]
         );
         progress.embedded++;
     } else {
         await queryFn(
-            `INSERT INTO blobs (id, repository_id, size, file_name, file_path, summary, storage_mode) VALUES ($1, $2, $3, $4, $5, $6, 'pointer') ON CONFLICT (id) DO UPDATE SET file_name = EXCLUDED.file_name, file_path = EXCLUDED.file_path, summary = COALESCE(EXCLUDED.summary, blobs.summary), last_seen_at = CURRENT_TIMESTAMP`,
+            `INSERT INTO blobs (id, repository_id, size, file_name, file_path, summary, storage_mode) VALUES ($1, $2, $3, $4, $5, $6, 'pointer') ON CONFLICT (id) DO UPDATE SET file_name = COALESCE(blobs.file_name, EXCLUDED.file_name), file_path = COALESCE(blobs.file_path, EXCLUDED.file_path), summary = COALESCE(blobs.summary, EXCLUDED.summary), last_seen_at = CURRENT_TIMESTAMP`,
             [sha, repoId, buffer.length, fileName, relativePath, summary]
         );
     }
@@ -405,10 +430,10 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
 
 
 function hashTree(entries) {
-    // Standardize sorting by name
-    entries.sort((a, b) => a.name.localeCompare(b.name));
+    // Deterministic byte-order sort and UTF-8 byte length
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     const content = entries.map(e => `${e.type} ${e.object_id} ${e.name}`).join('\n');
-    return crypto.createHash('sha1').update(`tree ${content.length}\0${content}`).digest('hex');
+    return crypto.createHash('sha1').update(`tree ${Buffer.byteLength(content, 'utf8')}\0${content}`).digest('hex');
 }
 
 async function processDirectory(dirPath, repoId, rootDir, progress = createSyncProgress(), repoName = null) {
@@ -460,6 +485,14 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
         ) {
             continue;
         }
+        if (item.isSymbolicLink()) {
+            progress.skipped++;
+            continue;
+        }
+        if (nameLower === '.env' || nameLower.startsWith('.env.') || nameLower.endsWith('.env')) {
+            progress.skipped++;
+            continue;
+        }
         if (item.isDirectory()) {
             const treeSha = await processDirectory(fullPath, repoId, rootDir, progress, repoName);
             if (treeSha) {
@@ -503,13 +536,7 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
                 console.log(`[Skip] Large text file: ${path.relative(rootDir, fullPath)} (${Math.round(stat.size/1024)}KB)`);
                 continue;
             }
-            
-            // General hard cap: no file over 50MB
-            if (stat.size > 50 * 1024 * 1024) {
-                progress.skipped++;
-                continue;
-            }
-            
+
             const buffer = await fs.readFile(fullPath);
             const blobSha = await insertBlob(repoId, buffer, fullPath, rootDir, progress, repoName);
             entries.push({ type: 'blob', name: item.name, object_id: blobSha });
@@ -652,7 +679,7 @@ Environment Variables:
     await pool.end();
 }
 
-const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname);
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isDirectRun) {
     main().catch(err => {
         console.error('Fatal Error:', err);

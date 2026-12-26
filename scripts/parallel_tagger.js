@@ -1,7 +1,7 @@
 import { spawn } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { resolveTagModel, resolveSystemOneConfig } from '../config/ollama.js';
+import { resolveTagModel, resolveTagHost, resolveSystemOneConfig } from '../config/ollama.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const scriptPath = path.join(__dirname, 'generate_tags.js');
@@ -15,13 +15,13 @@ const ALL_EXTERNAL_REPOS = [
 // INV-GIT-05: Multi-GPU Fleet Topology specialization:
 // Default to local Ollama (127.0.0.1:11434) or TAG_OLLAMA_HOST for gemma4:e2b (TAG_MODEL)
 // to prevent VRAM thrashing on secondary compute nodes,
-// unless additional tag hosts are explicitly overridden via environment variables.
+// unless additional tag hosts are explicitly provided via TAG_EXTRA_OLLAMA_HOSTS.
 function buildNodes() {
-    const primaryHost = process.env.TAG_OLLAMA_HOST || process.env.KRUSCH_OLLAMA_HOST || 'http://127.0.0.1:11434';
-    const extraHosts = [
-        process.env.KRUSCHDEV_TAG_HOST || process.env.KRUSCHDEV_OLLAMA_HOST,
-        process.env.KRUSCHSERV_TAG_HOST || process.env.KRUSCHSERV_OLLAMA_HOST
-    ].filter(Boolean);
+    const primaryHost = resolveTagHost();
+    const extraHosts = String(process.env.TAG_EXTRA_OLLAMA_HOSTS || '')
+        .split(',')
+        .map(s => s.trim().replace(/\/+$/, ''))
+        .filter(Boolean);
 
     const activeHosts = [primaryHost, ...extraHosts];
     return activeHosts.map((host, idx) => ({
@@ -39,7 +39,7 @@ export async function runForNode(nodeConfig) {
     for (const repo of nodeConfig.repos) {
         console.log(`Starting ${repo} on ${nodeConfig.host} (model=${tagModel}, verify=${sysOne.mode})`);
         await new Promise((resolve, reject) => {
-            const child = spawn('node', [scriptPath, `--project=${repo}`], {
+            const child = spawn(process.execPath, [scriptPath, `--project=${repo}`], {
                 env: {
                     ...process.env,
                     TAG_OLLAMA_HOST: nodeConfig.host,
@@ -52,7 +52,13 @@ export async function runForNode(nodeConfig) {
                 stdio: ['ignore', 'inherit', 'inherit']
             });
             child.on('error', reject);
-            child.on('close', resolve);
+            child.on('close', (code, signal) => {
+                if (code === 0) {
+                    resolve();
+                } else {
+                    reject(new Error(`generate_tags.js exited abnormally for ${repo} (code=${code}, signal=${signal || 'none'})`));
+                }
+            });
         });
         console.log(`Finished ${repo} on ${nodeConfig.host}`);
     }
@@ -66,6 +72,9 @@ async function main() {
 
 const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isDirectRun) {
-    main().catch(console.error);
+    main().catch((err) => {
+        console.error('Fatal parallel_tagger error:', err);
+        process.exit(1);
+    });
 }
 

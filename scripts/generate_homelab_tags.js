@@ -88,7 +88,7 @@ export function buildHomelabTagQuery({ repoFilter = null, limit = null } = {}) {
             JOIN repositories r ON b.repository_id = r.id
             WHERE b.file_path IS NOT NULL
               AND b.file_name ~ '\\.(js|ts|jsx|tsx|py|sql|sh)$'
-              AND b.size > 30
+              AND b.size >= 40
               AND b.size < 50000${repoClause}
             ORDER BY b.repository_id, b.file_path, COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST, b.id DESC
         )
@@ -98,7 +98,7 @@ export function buildHomelabTagQuery({ repoFilter = null, limit = null } = {}) {
             b.summary IS NULL
             OR b.summary LIKE E'%\\n%'
             OR b.summary ~ '^(#!/|import |export |const |let |var |function |class |from |def |//|/\\*|#|\\{|\\[)'
-            OR b.summary !~ ' \\[[a-z0-9_.+-]+(,\\s*[a-z0-9_.+-]+)+\\]$'
+            OR b.summary !~ ' \\[[a-z0-9_.+-]+(,\\s*[a-z0-9_.+-]+)*\\]$'
         )
         ${orderClause}
     `;
@@ -163,6 +163,7 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
         const pct = ((processed + skipped + denied + failed) / blobs.length * 100).toFixed(1);
         console.log(`[${elapsed}s] Optimized: ${processed} | Denied: ${denied} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s${formatChairStats()}`);
     }, 15_000);
+    logInterval.unref?.();
 
     const queue = [...blobs];
     const workers = Array.from({ length: concurrency }, async () => {
@@ -172,9 +173,19 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
 
             // Resolve local path with strict containment guard
             const rootDirs = ['scripts', 'lib', 'lib-py', '.agent'];
-            const safeRepoName = path.basename(String(blob.repo_name || '').trim());
+            const rawRepoName = String(blob.repo_name || '').trim();
+            const safeRepoName = path.basename(rawRepoName);
             const cleanRel = String(blob.file_path || '').replace(/^[/\\]+/, '');
-            if (!safeRepoName || safeRepoName === '.' || safeRepoName === '..' || !cleanRel || cleanRel.includes('\0') || safeRepoName.includes('\0')) {
+            if (
+                !rawRepoName ||
+                rawRepoName !== safeRepoName ||
+                /[/\\]/.test(rawRepoName) ||
+                safeRepoName === '.' ||
+                safeRepoName === '..' ||
+                !cleanRel ||
+                cleanRel.includes('\0') ||
+                rawRepoName.includes('\0')
+            ) {
                 skipped++;
                 continue;
             }
@@ -183,7 +194,7 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
                 : path.resolve(MONOREPO_ROOT, 'projects', safeRepoName);
             const fullPath = path.resolve(baseDir, cleanRel);
             const relToBase = path.relative(baseDir, fullPath);
-            if (relToBase.startsWith('..') || path.isAbsolute(relToBase) || relToBase === '') {
+            if (relToBase === '..' || relToBase.startsWith('..' + path.sep) || path.isAbsolute(relToBase) || relToBase === '') {
                 skipped++;
                 continue;
             }
@@ -193,7 +204,7 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
                 const realBaseDir = await fs.realpath(baseDir);
                 const realFullPath = await fs.realpath(fullPath);
                 const relReal = path.relative(realBaseDir, realFullPath);
-                if (relReal.startsWith('..') || path.isAbsolute(relReal) || relReal === '') {
+                if (relReal === '..' || relReal.startsWith('..' + path.sep) || path.isAbsolute(relReal) || relReal === '') {
                     skipped++;
                     continue;
                 }
@@ -240,8 +251,11 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
         }
     });
 
-    await Promise.all(workers);
-    clearInterval(logInterval);
+    try {
+        await Promise.all(workers);
+    } finally {
+        clearInterval(logInterval);
+    }
 
     const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log(`\n🎉 Tag & Summary Optimization Complete!`);
@@ -265,8 +279,16 @@ async function main() {
     const noVerify = args.includes('--no-verify');
     const noSecondChair = args.includes('--no-second-chair');
     const limitFlag = args.find(a => a.startsWith('--limit='));
-    const parsedLimit = limitFlag ? parseInt(limitFlag.split('=')[1], 10) : null;
-    const limit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? parsedLimit : null;
+    let limit = null;
+    if (limitFlag !== undefined) {
+        const rawLimit = limitFlag.slice('--limit='.length).trim();
+        if (!/^\d+$/.test(rawLimit) || parseInt(rawLimit, 10) <= 0) {
+            console.error(`Invalid --limit value "${rawLimit}": expected a positive integer.`);
+            await pool.end();
+            process.exit(1);
+        }
+        limit = parseInt(rawLimit, 10);
+    }
 
     if (!repoFilter && !allFlag) {
         console.log('Usage: node scripts/generate_homelab_tags.js --repo=NAME or --all [--limit=N] [--no-verify] [--no-second-chair]');
@@ -330,7 +352,7 @@ async function main() {
                 const detail = !q4Probe.reachable
                     ? q4Probe.error
                     : `model '${secondChair.model}' not loaded (found: ${q4Probe.models.join(', ') || 'none'})`;
-                console.warn(`2nd Chair verifier unavailable at ${secondChair.endpoint} (${detail}); continuing with D3 only.`);
+                console.warn(`2nd Chair verifier unavailable at ${secondChair.endpoint} (${detail}); ${systemOneCfg.enabled ? 'continuing with D3 only.' : 'continuing unverified.'}`);
             }
         }
     } else {

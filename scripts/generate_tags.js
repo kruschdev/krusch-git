@@ -20,6 +20,7 @@ import {
     resolveSystemOneConfig,
     probeOllamaModel,
     probeSystemOne,
+    createChairVerifierPool,
     generateVerifiedTags
 } from '../config/ollama.js';
 
@@ -85,6 +86,7 @@ async function processBatch(blobs, verifier) {
         const pct = ((processed + skipped + denied + failed) / blobs.length * 100).toFixed(1);
         console.log(`[${elapsed}s] Tagged: ${processed} | Denied: ${denied} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s`);
     }, 30_000);
+    logInterval.unref?.();
 
     // Process with concurrency limiter
     const queue = [...blobs];
@@ -133,8 +135,11 @@ async function processBatch(blobs, verifier) {
         }
     });
 
-    await Promise.all(workers);
-    clearInterval(logInterval);
+    try {
+        await Promise.all(workers);
+    } finally {
+        clearInterval(logInterval);
+    }
 
     const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log(`\nDone: ${processed} tagged, ${denied} denied, ${skipped} skipped, ${failed} failed (${totalTime}s)`);
@@ -148,8 +153,23 @@ async function main() {
     const allExternal = args.includes('--all-external');
     const noVerify = args.includes('--no-verify');
     const limitFlag = args.find(a => a.startsWith('--limit='));
-    const parsedLimit = limitFlag ? parseInt(limitFlag.split('=')[1], 10) : null;
-    const limit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? parsedLimit : null;
+    let limit = null;
+    if (limitFlag !== undefined) {
+        const rawLimit = limitFlag.slice('--limit='.length).trim();
+        if (!/^\d+$/.test(rawLimit) || parseInt(rawLimit, 10) <= 0) {
+            console.error(`Invalid --limit value "${rawLimit}": expected a positive integer.`);
+            await pool.end();
+            process.exit(1);
+        }
+        limit = parseInt(rawLimit, 10);
+    }
+
+    if (!projectFilter && !allExternal) {
+        console.log('\nUsage: --project=NAME or --all-external [--limit=N] [--no-verify]');
+        console.log('Available:', [...EXTERNAL_REPOS].join(', '));
+        await pool.end();
+        return;
+    }
 
     console.log('PG-Git Tag Generator');
     console.log('====================');
@@ -171,11 +191,11 @@ async function main() {
     // Configure optional 1st Chair System-1 approve/deny classifier gate
     const sysOne = resolveSystemOneConfig();
     const effectiveMode = noVerify ? 'off' : sysOne.mode;
-    let verifier = { enabled: false };
+    let systemOneCfg = { enabled: false };
     if (effectiveMode !== 'off') {
         const sysOneProbe = await probeSystemOne(sysOne.endpoint, sysOne.model);
         if (sysOneProbe.reachable && sysOneProbe.hasModel) {
-            verifier = {
+            systemOneCfg = {
                 enabled: true,
                 endpoint: sysOne.endpoint,
                 model: sysOne.model,
@@ -197,12 +217,9 @@ async function main() {
         console.log('System-1 Classifier: DISABLED');
     }
 
-    if (!projectFilter && !allExternal) {
-        console.log('\nUsage: --project=NAME or --all-external [--limit=N] [--no-verify]');
-        console.log('Available:', [...EXTERNAL_REPOS].join(', '));
-        await pool.end();
-        return;
-    }
+    const verifier = systemOneCfg.enabled
+        ? createChairVerifierPool({ systemOne: systemOneCfg })
+        : { enabled: false };
 
     // Query blobs that have content but no summary
     let queryText = `

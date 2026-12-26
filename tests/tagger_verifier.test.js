@@ -13,6 +13,7 @@ import {
     resolveSystemOneConfig,
     resolveSecondChairConfig,
     extractCodeWindow,
+    extractFirstJsonObject,
     isLlamaServerIdle,
     verifyTagCandidateWithSystemOne,
     verifyTagCandidateWithSecondChair,
@@ -21,9 +22,12 @@ import {
     probeOllamaModel,
     probeSystemOne
 } from '../config/ollama.js';
-import { generateInlineSummary } from '../scripts/sync_to_pg.js';
+import { generateInlineSummary, insertBlob, populateSymbolsAndEdges } from '../scripts/sync_to_pg.js';
 import { buildHomelabTagQuery, EXCLUDED_ALL_REPOS, CORE_PRIORITY_REPOS } from '../scripts/generate_homelab_tags.js';
 import { pool } from '../db/pool.js';
+
+const SYS1_URL = 'http://sys1.test:18080';
+const CHAIR2_URL = 'http://chair2.test:18081';
 
 function jsonResponse(payload, status = 200) {
     return {
@@ -38,43 +42,46 @@ function jsonResponse(payload, status = 200) {
     };
 }
 
-test('defaults resolve to gemma4:e2b on 3rd Chair and vllm-d3:q4_k_m on 1st Chair while honoring env overrides', () => {
+test('defaults resolve to gemma4:e2b on loopback and honor env overrides and whitespace-only guards', () => {
     assert.equal(DEFAULT_SUMMARY_MODEL, 'gemma4:e2b');
     assert.equal(DEFAULT_TAG_MODEL, 'gemma4:e2b');
-    assert.equal(DEFAULT_SYSTEM_ONE_HOST, 'http://192.168.1.240:18080');
+    assert.equal(DEFAULT_SYSTEM_ONE_HOST, 'http://127.0.0.1:18080');
     assert.equal(DEFAULT_SYSTEM_ONE_MODEL, 'vllm-d3:q4_k_m');
+    assert.equal(DEFAULT_SECOND_CHAIR_HOST, 'http://127.0.0.1:18081');
+    assert.equal(DEFAULT_SECOND_CHAIR_MODEL, 'qwen4-35b-a3b:arete-wave82');
 
-    assert.equal(resolveSummaryModel({}), 'gemma4:e2b');
-    assert.equal(resolveTagModel({}), 'gemma4:e2b');
+    assert.equal(resolveSummaryModel({}, { useResolvedFile: false }), 'gemma4:e2b');
+    assert.equal(resolveTagModel({}, { useResolvedFile: false }), 'gemma4:e2b');
     assert.equal(resolveTagHost({}), 'http://127.0.0.1:11434');
+    assert.equal(resolveTagHost({ TAG_OLLAMA_HOST: '   ' }), 'http://127.0.0.1:11434');
 
-    const defaultSysOne = resolveSystemOneConfig({});
-    assert.equal(defaultSysOne.endpoint, 'http://192.168.1.240:18080');
+    const defaultSysOne = resolveSystemOneConfig({ SYSTEM_ONE_URL: '   ' }, { useResolvedFile: false });
+    assert.equal(defaultSysOne.endpoint, 'http://127.0.0.1:18080');
     assert.equal(defaultSysOne.model, 'vllm-d3:q4_k_m');
     assert.equal(defaultSysOne.mode, 'auto');
     assert.equal(defaultSysOne.minApproveProb, 0.60);
     assert.equal(defaultSysOne.minGroundedProb, 0.50);
 
-    assert.equal(resolveSummaryModel({ OLLAMA_SUMMARY_MODEL: 'custom-sum:1b' }), 'custom-sum:1b');
-    assert.equal(resolveTagModel({ TAG_MODEL: 'custom-tag:2b', OLLAMA_SUMMARY_MODEL: 'custom-sum:1b' }), 'custom-tag:2b');
-    assert.equal(resolveTagModel({ OLLAMA_SUMMARY_MODEL: 'custom-sum:1b' }), 'custom-sum:1b');
-    assert.equal(resolveTagHost({ TAG_OLLAMA_HOST: 'http://10.0.0.5:11434/' }), 'http://10.0.0.5:11434');
+    assert.equal(resolveSummaryModel({ OLLAMA_SUMMARY_MODEL: 'custom-sum:1b' }, { useResolvedFile: false }), 'custom-sum:1b');
+    assert.equal(resolveTagModel({ TAG_MODEL: 'custom-tag:2b', OLLAMA_SUMMARY_MODEL: 'custom-sum:1b' }, { useResolvedFile: false }), 'custom-tag:2b');
+    assert.equal(resolveTagModel({ OLLAMA_SUMMARY_MODEL: 'custom-sum:1b' }, { useResolvedFile: false }), 'custom-sum:1b');
+    assert.equal(resolveTagHost({ TAG_OLLAMA_HOST: 'http://ollama.test:11434/' }), 'http://ollama.test:11434');
 
     const overrideSysOne = resolveSystemOneConfig({
-        SYSTEM_ONE_URL: 'http://10.10.10.1:18080/v1/systemone/',
+        SYSTEM_ONE_URL: 'http://sys1-override.test:18080/v1/systemone/',
         SYSTEM_ONE_MODEL: 'vllm-d3-flash',
         TAG_VERIFY_SYSTEM_ONE: 'true',
         TAG_SYSTEM_ONE_MIN_APPROVE: '0.85',
         TAG_SYSTEM_ONE_MIN_GROUNDED: '0.75'
-    });
-    assert.equal(overrideSysOne.endpoint, 'http://10.10.10.1:18080');
+    }, { useResolvedFile: false });
+    assert.equal(overrideSysOne.endpoint, 'http://sys1-override.test:18080');
     assert.equal(overrideSysOne.model, 'vllm-d3-flash');
     assert.equal(overrideSysOne.mode, 'strict');
     assert.equal(overrideSysOne.minApproveProb, 0.85);
     assert.equal(overrideSysOne.minGroundedProb, 0.75);
 
-    assert.equal(resolveSystemOneConfig({ TAG_VERIFY_SYSTEM_ONE: 'false' }).mode, 'off');
-    assert.equal(resolveSystemOneConfig({ TAG_VERIFY_SYSTEM_ONE: 'off' }).mode, 'off');
+    assert.equal(resolveSystemOneConfig({ TAG_VERIFY_SYSTEM_ONE: 'false' }, { useResolvedFile: false }).mode, 'off');
+    assert.equal(resolveSystemOneConfig({ TAG_VERIFY_SYSTEM_ONE: 'off' }, { useResolvedFile: false }).mode, 'off');
 });
 
 test('probeOllamaModel and probeSystemOne match installed model tags accurately', async () => {
@@ -92,16 +99,16 @@ test('probeOllamaModel and probeSystemOne match installed model tags accurately'
     });
     assert.equal(ollamaLatestMatch.hasModel, true);
 
-    const sysOneOk = await probeSystemOne('http://192.168.1.240:18080', 'vllm-d3:q4_k_m', {
+    const sysOneOk = await probeSystemOne(SYS1_URL, 'vllm-d3:q4_k_m', {
         fetchImpl: async (url) => {
-            assert.equal(url, 'http://192.168.1.240:18080/v1/models');
+            assert.equal(url, `${SYS1_URL}/v1/models`);
             return jsonResponse({ data: [{ id: 'vllm-d3:q4_k_m' }] });
         }
     });
     assert.equal(sysOneOk.reachable, true);
     assert.equal(sysOneOk.hasModel, true);
 
-    const sysOneDown = await probeSystemOne('http://192.168.1.240:18080', 'vllm-d3:q4_k_m', {
+    const sysOneDown = await probeSystemOne(SYS1_URL, 'vllm-d3:q4_k_m', {
         fetchImpl: async () => { throw new Error('ECONNREFUSED'); }
     });
     assert.equal(sysOneDown.reachable, false);
@@ -141,7 +148,7 @@ test('generateVerifiedTags sends think:false + format:json to gemma4:e2b and app
         model: 'gemma4:e2b',
         verifier: {
             enabled: true,
-            endpoint: 'http://192.168.1.240:18080',
+            endpoint: SYS1_URL,
             model: 'vllm-d3:q4_k_m',
             minApproveProb: 0.60,
             minGroundedProb: 0.50
@@ -157,7 +164,7 @@ test('generateVerifiedTags sends think:false + format:json to gemma4:e2b and app
     assert.equal(calls[0].body.model, 'gemma4:e2b');
     assert.equal(calls[0].body.think, false);
     assert.equal(calls[0].body.format, 'json');
-    assert.equal(calls[1].url, 'http://192.168.1.240:18080/v1/systemone');
+    assert.equal(calls[1].url, `${SYS1_URL}/v1/systemone`);
     assert.equal(calls[1].body.model, 'vllm-d3:q4_k_m');
 });
 
@@ -194,7 +201,7 @@ test('generateVerifiedTags retries once with corrective feedback on denial and r
         fileName: 'db/pool.js',
         systemPrompt: 'Return JSON.',
         host: 'http://127.0.0.1:11434',
-        verifier: { enabled: true, endpoint: 'http://192.168.1.240:18080', model: 'vllm-d3:q4_k_m' },
+        verifier: { enabled: true, endpoint: SYS1_URL, model: 'vllm-d3:q4_k_m' },
         fetchImpl: approveOnRetryFetch
     });
     assert.equal(retryOk.status, 'approved');
@@ -218,7 +225,7 @@ test('generateVerifiedTags retries once with corrective feedback on denial and r
         fileName: 'config/ollama.js',
         systemPrompt: 'Return JSON.',
         host: 'http://127.0.0.1:11434',
-        verifier: { enabled: true, endpoint: 'http://192.168.1.240:18080', model: 'vllm-d3:q4_k_m' },
+        verifier: { enabled: true, endpoint: SYS1_URL, model: 'vllm-d3:q4_k_m' },
         fetchImpl: alwaysDenyFetch
     });
     assert.equal(denied.status, 'denied');
@@ -227,13 +234,41 @@ test('generateVerifiedTags retries once with corrective feedback on denial and r
     assert.equal(denied.verification.reason, 'classifier_denied');
 });
 
+test('generateVerifiedTags retries/escalates on attempt-0 malformed JSON and rejects non-string summary/tags coercion', async () => {
+    let genCount = 0;
+    const outcome = await generateVerifiedTags({
+        content: 'export function safeParse() { return true; }',
+        fileName: 'parse.js',
+        systemPrompt: 'Return JSON.',
+        host: 'http://127.0.0.1:11434',
+        verifier: { enabled: false },
+        fetchImpl: async () => {
+            genCount++;
+            if (genCount === 1) {
+                return jsonResponse({ response: '{"summary":{"text":"bad object"},"tags":[null,{},true,"only-one"]}' });
+            }
+            return jsonResponse({
+                response: 'Replaces {legacy}:\n{"summary":"Valid parser helper for JSON payloads.","tags":["json","parser",null,123]}'
+            });
+        }
+    });
+    assert.equal(genCount, 2);
+    assert.equal(outcome.status, 'unverified');
+    assert.equal(outcome.attempts, 2);
+    assert.equal(outcome.result.summary, 'Valid parser helper for JSON payloads.');
+    assert.deepEqual(outcome.result.tags, ['json', 'parser']);
+
+    const extracted = extractFirstJsonObject('Note {old} -> {"summary":"Clean","tags":["a"]} done {extra}');
+    assert.deepEqual(extracted, { summary: 'Clean', tags: ['a'] });
+});
+
 test('verifyTagCandidateWithSystemOne fails closed on HTTP 500, low probabilities, and malformed responses', async () => {
     const httpErr = await verifyTagCandidateWithSystemOne({
         content: 'const x = 1;',
         fileName: 'a.js',
         summary: 'Defines x.',
         tags: ['const'],
-        endpoint: 'http://192.168.1.240:18080',
+        endpoint: SYS1_URL,
         fetchImpl: async () => jsonResponse({ error: 'boom' }, 500)
     });
     assert.equal(httpErr.approved, false);
@@ -244,7 +279,7 @@ test('verifyTagCandidateWithSystemOne fails closed on HTTP 500, low probabilitie
         fileName: 'a.js',
         summary: 'Defines x.',
         tags: ['const'],
-        endpoint: 'http://192.168.1.240:18080',
+        endpoint: SYS1_URL,
         minApproveProb: 0.60,
         minGroundedProb: 0.50,
         fetchImpl: async () => jsonResponse({
@@ -262,7 +297,7 @@ test('verifyTagCandidateWithSystemOne fails closed on HTTP 500, low probabilitie
         fileName: 'a.js',
         summary: 'Defines x.',
         tags: ['const'],
-        endpoint: 'http://192.168.1.240:18080',
+        endpoint: SYS1_URL,
         minApproveProb: 0.70,
         minGroundedProb: 0.50,
         fetchImpl: async () => jsonResponse({
@@ -280,7 +315,7 @@ test('verifyTagCandidateWithSystemOne fails closed on HTTP 500, low probabilitie
         fileName: 'a.js',
         summary: 'Defines x.',
         tags: ['const'],
-        endpoint: 'http://192.168.1.240:18080',
+        endpoint: SYS1_URL,
         fetchImpl: async () => jsonResponse({ unexpected: true })
     });
     assert.equal(badJson.approved, false);
@@ -293,10 +328,11 @@ test('generateInlineSummary sends think:false + gemma4:e2b, handles missing resp
 
     const missingResp = await generateInlineSummary(sampleCode, 'cart.js', {
         force: true,
-        host: 'http://127.0.0.1:11434',
+        host: 'http://127.0.0.1:11434/',
         model: 'gemma4:e2b',
         verifySystemOne: false,
-        fetchImpl: async (_url, init) => {
+        fetchImpl: async (url, init) => {
+            assert.equal(url, 'http://127.0.0.1:11434/api/generate');
             capturedBody = JSON.parse(init.body);
             return jsonResponse({ thinking: 'consumed all tokens' });
         }
@@ -310,7 +346,7 @@ test('generateInlineSummary sends think:false + gemma4:e2b, handles missing resp
         host: 'http://127.0.0.1:11434',
         model: 'gemma4:e2b',
         verifySystemOne: true,
-        systemOneEndpoint: 'http://192.168.1.240:18080',
+        systemOneEndpoint: SYS1_URL,
         systemOneModel: 'vllm-d3:q4_k_m',
         fetchImpl: async (url) => {
             if (url.endsWith('/api/generate')) {
@@ -331,7 +367,7 @@ test('generateInlineSummary sends think:false + gemma4:e2b, handles missing resp
         host: 'http://127.0.0.1:11434',
         model: 'gemma4:e2b',
         verifySystemOne: true,
-        systemOneEndpoint: 'http://192.168.1.240:18080',
+        systemOneEndpoint: SYS1_URL,
         systemOneModel: 'vllm-d3:q4_k_m',
         fetchImpl: async (url) => {
             if (url.endsWith('/api/generate')) {
@@ -348,15 +384,21 @@ test('generateInlineSummary sends think:false + gemma4:e2b, handles missing resp
     assert.equal(approvedSummary, 'Calculates the total price of an array of items using reduce.');
 });
 
-test('buildHomelabTagQuery deduplicates latest-per-file, excludes umbrella homelab, prioritizes core repos, and parameterizes limit', () => {
+test('buildHomelabTagQuery deduplicates latest-per-file, excludes umbrella homelab, prioritizes core repos, and accepts single-tag summaries', () => {
     const allQuery = buildHomelabTagQuery({ limit: 50 });
     assert.match(allQuery.queryText, /DISTINCT ON \(b\.repository_id, b\.file_path\)/);
-    assert.match(allQuery.queryText, /b\.summary !~ ' \\\[\[a-z0-9_\.\+-\]\+\(,\\s\*\[a-z0-9_\.\+-\]\+\)\+\\\]\$'/);
+    assert.match(allQuery.queryText, /b\.size >= 40/);
     assert.match(allQuery.queryText, /LIMIT \$3/);
     assert.ok(EXCLUDED_ALL_REPOS.includes('homelab'));
     assert.deepEqual(allQuery.params[0], EXCLUDED_ALL_REPOS);
     assert.deepEqual(allQuery.params[1], CORE_PRIORITY_REPOS);
     assert.equal(allQuery.params[2], 50);
+
+    // Confirm single-tag output matches buildHomelabTagQuery's idempotency regex
+    const singleTagSummary = 'Single purpose helper [postgres]';
+    const pgRegex = / \[[a-z0-9_.+-]+(,\s*[a-z0-9_.+-]+)*\]$/;
+    assert.match(allQuery.queryText, /\\\[\[a-z0-9_\.\+-\]\+\(,\\s\*\[a-z0-9_\.\+-\]\+\)\*\\\]\$/);
+    assert.match(singleTagSummary, pgRegex);
 
     const repoQuery = buildHomelabTagQuery({ repoFilter: 'krusch-git' });
     assert.match(repoQuery.queryText, /r\.name = \$1/);
@@ -383,27 +425,27 @@ test('generateVerifiedTags collapses multiline summaries and sanitizes tag token
     assert.equal(outcome.result.summary, 'Loads runtime configuration from environment variables.');
     assert.deepEqual(outcome.result.tags, ['env-vars', 'config', 'node.js', 'bad-tag']);
     const formatted = `${outcome.result.summary} [${outcome.result.tags.join(', ')}]`;
-    assert.match(formatted, / \[[a-z0-9_.+-]+(,\s*[a-z0-9_.+-]+)+\]$/);
+    assert.match(formatted, / \[[a-z0-9_.+-]+(,\s*[a-z0-9_.+-]+)*\]$/);
     assert.doesNotMatch(formatted, /\n/);
 });
 
 test('resolveSecondChairConfig defaults and env overrides', () => {
-    assert.equal(DEFAULT_SECOND_CHAIR_HOST, 'http://192.168.1.225:18080');
+    assert.equal(DEFAULT_SECOND_CHAIR_HOST, 'http://127.0.0.1:18081');
     assert.equal(DEFAULT_SECOND_CHAIR_MODEL, 'qwen4-35b-a3b:arete-wave82');
 
-    const defaults = resolveSecondChairConfig({});
-    assert.equal(defaults.endpoint, 'http://192.168.1.225:18080');
+    const defaults = resolveSecondChairConfig({ SECOND_CHAIR_URL: '   ' }, { useResolvedFile: false });
+    assert.equal(defaults.endpoint, 'http://127.0.0.1:18081');
     assert.equal(defaults.model, 'qwen4-35b-a3b:arete-wave82');
     assert.equal(defaults.mode, 'auto');
     assert.equal(defaults.minGroundedProb, 0.50);
 
     const overridden = resolveSecondChairConfig({
-        SECOND_CHAIR_URL: 'http://10.10.10.2:18080/v1/chat/completions/',
+        SECOND_CHAIR_URL: 'http://chair2-override.test:18080/v1/chat/completions/',
         SECOND_CHAIR_MODEL: 'qwen4-custom',
         TAG_VERIFY_SECOND_CHAIR: 'off',
         TAG_SYSTEM_ONE_MIN_GROUNDED: '0.7'
-    });
-    assert.equal(overridden.endpoint, 'http://10.10.10.2:18080');
+    }, { useResolvedFile: false });
+    assert.equal(overridden.endpoint, 'http://chair2-override.test:18080');
     assert.equal(overridden.model, 'qwen4-custom');
     assert.equal(overridden.mode, 'off');
     assert.equal(overridden.minGroundedProb, 0.7);
@@ -411,28 +453,28 @@ test('resolveSecondChairConfig defaults and env overrides', () => {
 
 test('isLlamaServerIdle checks /slots and fails closed on errors', async () => {
     assert.equal(
-        await isLlamaServerIdle('http://192.168.1.225:18080', {
+        await isLlamaServerIdle(CHAIR2_URL, {
             fetchImpl: async (url) => {
-                assert.equal(url, 'http://192.168.1.225:18080/slots');
+                assert.equal(url, `${CHAIR2_URL}/slots`);
                 return jsonResponse([{ id: 0, is_processing: false }]);
             }
         }),
         true
     );
     assert.equal(
-        await isLlamaServerIdle('http://192.168.1.225:18080', {
+        await isLlamaServerIdle(CHAIR2_URL, {
             fetchImpl: async () => jsonResponse([{ id: 0, is_processing: true }])
         }),
         false
     );
     assert.equal(
-        await isLlamaServerIdle('http://192.168.1.225:18080', {
+        await isLlamaServerIdle(CHAIR2_URL, {
             fetchImpl: async () => jsonResponse({ error: 'down' }, 503)
         }),
         false
     );
     assert.equal(
-        await isLlamaServerIdle('http://192.168.1.225:18080', {
+        await isLlamaServerIdle(CHAIR2_URL, {
             fetchImpl: async () => { throw new Error('ECONNREFUSED'); }
         }),
         false
@@ -446,12 +488,12 @@ test('verifyTagCandidateWithSecondChair sends max_tokens:384 + json_object and f
         fileName: 'config.js',
         summary: 'Resolves runtime config.',
         tags: ['config'],
-        endpoint: 'http://192.168.1.225:18080',
+        endpoint: CHAIR2_URL,
         fetchImpl: async (url, init) => {
-            assert.equal(url, 'http://192.168.1.225:18080/v1/chat/completions');
+            assert.equal(url, `${CHAIR2_URL}/v1/chat/completions`);
             capturedBody = JSON.parse(init.body);
             return jsonResponse({
-                choices: [{ message: { content: '{"verdict":"approve","grounded":0.92}' } }]
+                choices: [{ message: { content: 'Result {ok}: {"verdict":"approve","grounded":0.92}' } }]
             });
         }
     });
@@ -466,7 +508,7 @@ test('verifyTagCandidateWithSecondChair sends max_tokens:384 + json_object and f
         fileName: 'a.js',
         summary: 'Stripe webhook middleware.',
         tags: ['stripe'],
-        endpoint: 'http://192.168.1.225:18080',
+        endpoint: CHAIR2_URL,
         fetchImpl: async () => jsonResponse({
             choices: [{ message: { content: '{"verdict":"deny","grounded":0.05}' } }]
         })
@@ -480,7 +522,7 @@ test('verifyTagCandidateWithSecondChair sends max_tokens:384 + json_object and f
         fileName: 'a.js',
         summary: 'Defines x.',
         tags: ['const'],
-        endpoint: 'http://192.168.1.225:18080',
+        endpoint: CHAIR2_URL,
         minGroundedProb: 0.6,
         fetchImpl: async () => jsonResponse({
             choices: [{ message: { content: '{"verdict":"approve","grounded":0.3}' } }]
@@ -494,7 +536,7 @@ test('verifyTagCandidateWithSecondChair sends max_tokens:384 + json_object and f
         fileName: 'a.js',
         summary: 'Defines x.',
         tags: ['const'],
-        endpoint: 'http://192.168.1.225:18080',
+        endpoint: CHAIR2_URL,
         fetchImpl: async () => jsonResponse({
             choices: [{ message: { content: 'not valid json' } }]
         })
@@ -507,14 +549,43 @@ test('verifyTagCandidateWithSecondChair sends max_tokens:384 + json_object and f
         fileName: 'a.js',
         summary: 'Defines x.',
         tags: ['const'],
-        endpoint: 'http://192.168.1.225:18080',
+        endpoint: CHAIR2_URL,
         fetchImpl: async () => jsonResponse({ error: 'boom' }, 500)
     });
     assert.equal(httpErr.approved, false);
     assert.equal(httpErr.reason, 'second_chair_error');
 });
 
-test('createChairVerifierPool routes idle Q4, prevents double-booking, yields when busy, and falls back to D3 with cooldown on error', async () => {
+test('createChairVerifierPool routes idle Q4, prevents double-booking, yields when busy, enforces disabled/Q4-only cooldowns, and wakes all waiters without deadlock', async () => {
+    // 1. Both chairs disabled -> fail closed immediately without calling fetch
+    const disabledPool = createChairVerifierPool({
+        systemOne: { enabled: false },
+        secondChair: { enabled: false },
+        fetchImpl: async () => { throw new Error('Should not fetch when disabled'); }
+    });
+    const disabledRes = await disabledPool.verify({ content: 'x', fileName: 'x.js', summary: 'x', tags: ['x'] });
+    assert.equal(disabledRes.approved, false);
+    assert.equal(disabledRes.reason, 'verifier_disabled');
+
+    // 2. Q4-only mode honors cooldown without hammering downed server
+    let q4OnlyCalls = 0;
+    const q4OnlyPool = createChairVerifierPool({
+        systemOne: { enabled: false },
+        secondChair: { enabled: true, endpoint: CHAIR2_URL, model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
+        cooldownMs: 60_000,
+        fetchImpl: async (url) => {
+            if (url.endsWith('/slots')) return jsonResponse([{ id: 0, is_processing: false }]);
+            q4OnlyCalls++;
+            return jsonResponse({ error: 'down' }, 500);
+        }
+    });
+    const q4Fail1 = await q4OnlyPool.verify({ content: 'x', fileName: 'x.js', summary: 'x', tags: ['x'] });
+    const q4Fail2 = await q4OnlyPool.verify({ content: 'x', fileName: 'x.js', summary: 'x', tags: ['x'] });
+    assert.equal(q4Fail1.reason, 'second_chair_error');
+    assert.equal(q4Fail2.reason, 'second_chair_error');
+    assert.equal(q4OnlyCalls, 1);
+
+    // 3. Dual-chair pool: idle Q4, busy yield, cooldown fallback
     let releaseQ4;
     const q4Gate = new Promise((r) => { releaseQ4 = r; });
     const q4Calls = [];
@@ -543,14 +614,13 @@ test('createChairVerifierPool routes idle Q4, prevents double-booking, yields wh
     };
 
     const poolVerifier = createChairVerifierPool({
-        systemOne: { enabled: true, endpoint: 'http://192.168.1.240:18080', model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
-        secondChair: { enabled: true, endpoint: 'http://192.168.1.225:18080', model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
+        systemOne: { enabled: true, endpoint: SYS1_URL, model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
+        secondChair: { enabled: true, endpoint: CHAIR2_URL, model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
         cooldownMs: 60_000,
         yieldBackoffMs: 0,
         fetchImpl
     });
 
-    // Concurrent call 1 grabs Q4; call 2 immediately routes to D3 without double-booking Q4
     const p1 = poolVerifier.verify({ content: 'const a = 1;', fileName: 'a.js', summary: 'Defines a.', tags: ['const'] });
     const p2 = poolVerifier.verify({ content: 'const b = 2;', fileName: 'b.js', summary: 'Defines b.', tags: ['const'] });
     releaseQ4();
@@ -560,13 +630,11 @@ test('createChairVerifierPool routes idle Q4, prevents double-booking, yields wh
     assert.equal(poolVerifier.stats().secondChair, 1);
     assert.equal(poolVerifier.stats().firstChair, 1);
 
-    // When /slots reports busy, Q4 yields to D3
     q4Busy = true;
     const r3 = await poolVerifier.verify({ content: 'const c = 3;', fileName: 'c.js', summary: 'Defines c.', tags: ['const'] });
     assert.equal(r3.verifierChair, 'first_chair');
     assert.equal(poolVerifier.stats().secondChairYielded, 1);
 
-    // When Q4 returns HTTP 500, fall back to D3 and enter cooldown so next call skips Q4
     q4Busy = false;
     q4Status = 500;
     const r4 = await poolVerifier.verify({ content: 'const d = 4;', fileName: 'd.js', summary: 'Defines d.', tags: ['const'] });
@@ -576,6 +644,51 @@ test('createChairVerifierPool routes idle Q4, prevents double-booking, yields wh
     const r5 = await poolVerifier.verify({ content: 'const e = 5;', fileName: 'e.js', summary: 'Defines e.', tags: ['const'] });
     assert.equal(r5.verifierChair, 'first_chair');
     assert.equal(q4Calls.length, q4CountAfterError);
+});
+
+test('createChairVerifierPool broadcasts wakeups to all waiters so mixed escalation + verify callers never deadlock', async () => {
+    let releaseD3;
+    let releaseQ4;
+    const d3Gate = new Promise((r) => { releaseD3 = r; });
+    const q4Gate = new Promise((r) => { releaseQ4 = r; });
+    let d3Count = 0;
+    let q4Busy = false;
+
+    const verifier = createChairVerifierPool({
+        systemOne: { enabled: true, endpoint: SYS1_URL, model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
+        secondChair: { enabled: true, endpoint: CHAIR2_URL, model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
+        yieldBackoffMs: 500,
+        fetchImpl: async (url) => {
+            if (url.endsWith('/slots')) return jsonResponse([{ id: 0, is_processing: q4Busy }]);
+            if (url.endsWith('/v1/systemone')) {
+                d3Count++;
+                if (d3Count === 1) await d3Gate;
+                return jsonResponse({ answers: { verdict: { choice: 'approve', probabilities: { approve: 0.99, deny: 0.01 } } } });
+            }
+            if (url.endsWith('/v1/chat/completions')) {
+                await q4Gate;
+                return jsonResponse({ choices: [{ message: { content: '{"verdict":"approve","grounded":0.95}' } }] });
+            }
+            throw new Error(`Unexpected URL: ${url}`);
+        }
+    });
+
+    const w1 = verifier.verify({ content: 'a', fileName: '1.js', summary: 'One.', tags: ['one'] }); // holds Q4
+    const w2 = verifier.verify({ content: 'b', fileName: '2.js', summary: 'Two.', tags: ['two'] }); // holds D3
+    const e1 = verifier.escalateWithSecondChair({ content: 'c', fileName: '3.js', systemPrompt: 's' });
+    const e2 = verifier.escalateWithSecondChair({ content: 'd', fileName: '4.js', systemPrompt: 's' });
+    const w4 = verifier.verify({ content: 'e', fileName: '5.js', summary: 'Five.', tags: ['five'] }); // must NOT deadlock!
+
+    q4Busy = true;
+    releaseD3();
+    releaseQ4();
+
+    const results = await Promise.all([w1, w2, e1, e2, w4]);
+    assert.equal(results[0].approved, true);
+    assert.equal(results[1].approved, true);
+    assert.equal(results[2], null);
+    assert.equal(results[3], null);
+    assert.equal(results[4].approved, true);
 });
 
 test('createChairVerifierPool queues excess workers until Q4 or D3 frees up without D3 HTTP pile-up', async () => {
@@ -611,8 +724,8 @@ test('createChairVerifierPool queues excess workers until Q4 or D3 frees up with
     };
 
     const poolVerifier = createChairVerifierPool({
-        systemOne: { enabled: true, endpoint: 'http://192.168.1.240:18080', model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
-        secondChair: { enabled: true, endpoint: 'http://192.168.1.225:18080', model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
+        systemOne: { enabled: true, endpoint: SYS1_URL, model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
+        secondChair: { enabled: true, endpoint: CHAIR2_URL, model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
         fetchImpl
     });
 
@@ -622,7 +735,6 @@ test('createChairVerifierPool queues excess workers until Q4 or D3 frees up with
     const p4 = poolVerifier.verify({ content: 'const d = 4;', fileName: 'f4.js', summary: 'Four.', tags: ['four'] });
 
     try {
-        // Let microtasks advance so f1 enters Q4 and f2 enters D3; f3 & f4 must wait (not pile into D3)
         await new Promise((r) => setTimeout(r, 20));
         assert.equal(assignments.length, 2);
         assert.deepEqual(
@@ -633,13 +745,11 @@ test('createChairVerifierPool queues excess workers until Q4 or D3 frees up with
             ]
         );
 
-        // Release Q4 #1 — f3 must immediately take Q4 while D3 is still busy with f2
         q4Gates.shift()();
         await new Promise((r) => setTimeout(r, 20));
         assert.deepEqual(assignments[2], { name: 'f3.js', chair: 'second_chair' });
         assert.equal(assignments.length, 3);
 
-        // Release Q4 #2 — f4 takes Q4 while D3 is still busy with f2
         q4Gates.shift()();
         await new Promise((r) => setTimeout(r, 20));
         assert.deepEqual(assignments[3], { name: 'f4.js', chair: 'second_chair' });
@@ -670,7 +780,7 @@ test('verifyTagCandidateWithSystemOne sends single verdict question and EXCLUDED
         fileName: 'ping.js',
         summary: 'Returns pong for health checks.',
         tags: ['health', 'ping'],
-        endpoint: 'http://192.168.1.240:18080',
+        endpoint: SYS1_URL,
         minApproveProb: 0.60,
         fetchImpl: async (_url, init) => {
             capturedBody = JSON.parse(init.body);
@@ -692,7 +802,7 @@ test('verifyTagCandidateWithSystemOne sends single verdict question and EXCLUDED
     }
 });
 
-test('generateVerifiedTags escalates denied candidates to Qwen4 and forces independent D3 verification (never self-graded)', async () => {
+test('generateVerifiedTags escalates denied candidates to Qwen4 with max_tokens:768 and forces independent D3 verification', async () => {
     const calls = [];
     const fetchImpl = async (url, init) => {
         const body = init?.body ? JSON.parse(init.body) : null;
@@ -706,13 +816,11 @@ test('generateVerifiedTags escalates denied candidates to Qwen4 and forces indep
             });
         }
         if (url.endsWith('/v1/chat/completions')) {
-            // 1st call: Q4 verifies E2B's bad candidate -> deny
             if (body.messages[0].content.includes('strict code-metadata verifier')) {
                 return jsonResponse({
                     choices: [{ message: { content: '{"verdict":"deny","grounded":0.1}' } }]
                 });
             }
-            // 2nd call: Q4 escalates and rewrites metadata
             return jsonResponse({
                 choices: [{ message: { content: '{"summary":"MCP server exposing git-engine search and graph tools via @modelcontextprotocol/sdk.","tags":["mcp","git","search","sdk"]}' } }]
             });
@@ -728,8 +836,8 @@ test('generateVerifiedTags escalates denied candidates to Qwen4 and forces indep
     };
 
     const verifier = createChairVerifierPool({
-        systemOne: { enabled: true, endpoint: 'http://192.168.1.240:18080', model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
-        secondChair: { enabled: true, endpoint: 'http://192.168.1.225:18080', model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
+        systemOne: { enabled: true, endpoint: SYS1_URL, model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
+        secondChair: { enabled: true, endpoint: CHAIR2_URL, model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
         fetchImpl
     });
 
@@ -749,7 +857,6 @@ test('generateVerifiedTags escalates denied candidates to Qwen4 and forces indep
     assert.equal(verifier.stats().secondChairRescues, 1);
     assert.equal(verifier.stats().firstChair, 1);
     assert.equal(verifier.stats().secondChair, 1);
-    // Confirm final verification call hit D3 /v1/systemone, NOT Q4 self-grading, and escalation used max_tokens: 768
     assert.ok(calls.at(-1).url.endsWith('/v1/systemone'));
     assert.equal(calls.filter(c => c.url.endsWith('/api/generate')).length, 1);
     const escalationCall = calls.find(c => c.url.endsWith('/v1/chat/completions') && !c.body.messages[0].content.includes('strict code-metadata verifier'));
@@ -785,8 +892,8 @@ test('generateVerifiedTags falls back cleanly to E2B retry when Q4 is busy durin
     };
 
     const verifier = createChairVerifierPool({
-        systemOne: { enabled: true, endpoint: 'http://192.168.1.240:18080', model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
-        secondChair: { enabled: true, endpoint: 'http://192.168.1.225:18080', model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
+        systemOne: { enabled: true, endpoint: SYS1_URL, model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
+        secondChair: { enabled: true, endpoint: CHAIR2_URL, model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
         fetchImpl
     });
 
@@ -805,6 +912,61 @@ test('generateVerifiedTags falls back cleanly to E2B retry when Q4 is busy durin
     assert.equal(ollamaCalls, 2);
     assert.equal(verifier.stats().secondChairEscalations, 0);
     assert.equal(verifier.stats().secondChairRescues, 0);
+});
+
+test('sync_to_pg preserves existing verified summaries on re-embed and scopes symbol deletes to (repository_id, file_path)', async () => {
+    const queries = [];
+    const verifiedSummary = 'Verified auth helper [auth, jwt]';
+    const fakePool = {
+        async connect() {
+            return {
+                async query(sql, params) {
+                    queries.push({ sql, params });
+                    return { rows: [] };
+                },
+                release() {}
+            };
+        }
+    };
+
+    const prevReembed = process.env.REEMBED_STALE_MODEL;
+    const prevSkip = process.env.SKIP_LLM_SUMMARY;
+    process.env.REEMBED_STALE_MODEL = 'true';
+    process.env.SKIP_LLM_SUMMARY = 'true';
+    try {
+        const buf = Buffer.from('export function verifyJwt(token) { return Boolean(token); }\n');
+        await insertBlob(1, buf, '/tmp/mock/src/auth.js', '/tmp/mock', undefined, 'demo', {
+            queryFn: async (sql, params) => {
+                queries.push({ sql, params });
+                if (/SELECT id, embedding/i.test(sql)) {
+                    return { rows: [{ id: 'sha', embedding: '[0.1]', embed_model: 'old-model', symbol_spine: 'verifyJwt', summary: verifiedSummary }] };
+                }
+                return { rows: [] };
+            },
+            poolImpl: fakePool,
+            embedCentroidFn: async () => new Array(1024).fill(0.01),
+            embedModel: 'snowflake-arctic-embed2'
+        });
+        const upsert = queries.find(q => /INSERT INTO blobs/i.test(q.sql));
+        assert.ok(upsert, 'Expected upsert query');
+        assert.match(upsert.sql, /summary = COALESCE\(blobs\.summary, EXCLUDED\.summary\)/);
+        assert.equal(upsert.params[7], verifiedSummary);
+
+        queries.length = 0;
+        await populateSymbolsAndEdges('same-sha', 1, buf, 'b/index.js', '.js', {
+            poolImpl: fakePool,
+            extractFn: () => ({ symbols: [], imports: [] })
+        });
+        const symDel = queries.find(q => /DELETE FROM code_symbols/i.test(q.sql));
+        assert.ok(symDel);
+        assert.doesNotMatch(symDel.sql, /blob_id\s*=/);
+        assert.deepEqual(symDel.params, [1, 'b/index.js']);
+    } finally {
+        if (prevReembed === undefined) delete process.env.REEMBED_STALE_MODEL;
+        else process.env.REEMBED_STALE_MODEL = prevReembed;
+        if (prevSkip === undefined) delete process.env.SKIP_LLM_SUMMARY;
+        else process.env.SKIP_LLM_SUMMARY = prevSkip;
+    }
 });
 
 after(async () => {
