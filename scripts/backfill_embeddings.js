@@ -74,23 +74,38 @@ export function buildBackfillQuery({
             targetPredicate = `(b.embedding IS NULL OR b.embed_model IS DISTINCT FROM $${params.length})`;
         }
         const queryText = `
-            WITH candidates AS (
+            WITH legacy_latest AS (
+                SELECT DISTINCT ON (b.repository_id, b.file_path)
+                       b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, b.embedding, r.name AS repo_name
+                FROM blobs b
+                JOIN repositories r ON r.id = b.repository_id
+                WHERE r.active_snapshot_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                  AND b.file_path IS NOT NULL${repoClause}
+                ORDER BY b.repository_id, b.file_path, COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST, b.id DESC
+            ),
+            candidates AS (
                 SELECT rf.blob_id AS id, rf.file_name, rf.file_path, b.size, b.summary, b.embed_model, r.name AS repo_name
                 FROM repo_files rf
                 JOIN blobs b ON b.id = rf.blob_id
                 JOIN repositories r ON r.id = rf.repository_id
                 WHERE r.active_snapshot_id IS NOT NULL
+                  AND rf.snapshot_id = r.active_snapshot_id
                   AND ${targetPredicate}${repoClause}
                 UNION ALL
-                (SELECT DISTINCT ON (b.repository_id, b.file_path)
-                       b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, r.name AS repo_name
+                SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, b.repo_name
+                FROM legacy_latest b
+                WHERE b.file_name IS NOT NULL
+                  AND ${targetPredicate}
+                UNION ALL
+                SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, r.name AS repo_name
                 FROM blobs b
                 JOIN repositories r ON r.id = b.repository_id
                 WHERE r.active_snapshot_id IS NULL
                   AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                  AND b.file_path IS NULL
                   AND b.file_name IS NOT NULL
                   AND ${targetPredicate}${repoClause}
-                ORDER BY b.repository_id, b.file_path, COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST, b.id DESC)
             )
             SELECT id, file_name, file_path, size, summary, embed_model, repo_name
             FROM candidates

@@ -626,33 +626,103 @@ export function createMockDbPool() {
             return { rows: existed ? [{ id: repoId }] : [], rowCount: existed ? 1 : 0 };
         }
 
-        // DELETE FROM code_symbols
+        // SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' ...
+        if (norm.startsWith('SELECT 1 FROM REPO_SNAPSHOTS')) {
+            const snap = repoSnapshots.get(Number(params[0]));
+            if (!snap || snap.status !== 'staging') return { rows: [], rowCount: 0 };
+            if (snap.lease_expires_at && new Date(snap.lease_expires_at).getTime() <= Date.now()) {
+                return { rows: [], rowCount: 0 };
+            }
+            return { rows: [{ '?column?': 1 }], rowCount: 1 };
+        }
+
+        // DELETE FROM code_symbols (dispatched by SQL predicate shape)
         if (norm.startsWith('DELETE FROM CODE_SYMBOLS')) {
-            const sha = String(params[0] ?? '');
-            const repoId = Number(params[1]);
-            const relPath = String(params[2] ?? '');
             let deleted = 0;
-            for (let i = codeSymbols.length - 1; i >= 0; i--) {
-                const s = codeSymbols[i];
-                if (Number(s.repository_id) === repoId && (s.blob_id === sha || (relPath && s.file_path === relPath))) {
-                    codeSymbols.splice(i, 1);
-                    deleted++;
+            if (norm.includes('FILE_PATH = ANY($2')) {
+                const repoId = Number(params[0]);
+                const paths = new Set(Array.isArray(params[1]) ? params[1].map(String) : []);
+                for (let i = codeSymbols.length - 1; i >= 0; i--) {
+                    const s = codeSymbols[i];
+                    if (Number(s.repository_id) === repoId && paths.has(String(s.file_path))) {
+                        codeSymbols.splice(i, 1);
+                        deleted++;
+                    }
+                }
+            } else if (norm.includes('FILE_PATH = $2')) {
+                const repoId = Number(params[0]);
+                const relPath = String(params[1] ?? '');
+                for (let i = codeSymbols.length - 1; i >= 0; i--) {
+                    const s = codeSymbols[i];
+                    if (Number(s.repository_id) === repoId && s.file_path === relPath) {
+                        codeSymbols.splice(i, 1);
+                        deleted++;
+                    }
+                }
+            } else if (norm.includes('BLOB_ID = $1') || params.length >= 3) {
+                const sha = String(params[0] ?? '');
+                const repoId = Number(params[1]);
+                const relPath = String(params[2] ?? '');
+                for (let i = codeSymbols.length - 1; i >= 0; i--) {
+                    const s = codeSymbols[i];
+                    if (Number(s.repository_id) === repoId && (s.blob_id === sha || (relPath && s.file_path === relPath))) {
+                        codeSymbols.splice(i, 1);
+                        deleted++;
+                    }
+                }
+            } else if (norm.includes('WHERE REPOSITORY_ID = $1')) {
+                const repoId = Number(params[0]);
+                for (let i = codeSymbols.length - 1; i >= 0; i--) {
+                    if (Number(codeSymbols[i].repository_id) === repoId) {
+                        codeSymbols.splice(i, 1);
+                        deleted++;
+                    }
                 }
             }
             return { rows: [], rowCount: deleted };
         }
 
-        // DELETE FROM code_symbol_edges
+        // DELETE FROM code_symbol_edges (dispatched by SQL predicate shape)
         if (norm.startsWith('DELETE FROM CODE_SYMBOL_EDGES')) {
-            const sha = String(params[0] ?? '');
-            const repoId = Number(params[1]);
-            const relPath = String(params[2] ?? '');
             let deleted = 0;
-            for (let i = codeSymbolEdges.length - 1; i >= 0; i--) {
-                const e = codeSymbolEdges[i];
-                if (Number(e.repository_id) === repoId && (e.source_blob_id === sha || (relPath && e.source_path === relPath))) {
-                    codeSymbolEdges.splice(i, 1);
-                    deleted++;
+            if (norm.includes('SOURCE_PATH = ANY($2')) {
+                const repoId = Number(params[0]);
+                const paths = new Set(Array.isArray(params[1]) ? params[1].map(String) : []);
+                for (let i = codeSymbolEdges.length - 1; i >= 0; i--) {
+                    const e = codeSymbolEdges[i];
+                    if (Number(e.repository_id) === repoId && paths.has(String(e.source_path))) {
+                        codeSymbolEdges.splice(i, 1);
+                        deleted++;
+                    }
+                }
+            } else if (norm.includes('SOURCE_PATH = $2')) {
+                const repoId = Number(params[0]);
+                const relPath = String(params[1] ?? '');
+                for (let i = codeSymbolEdges.length - 1; i >= 0; i--) {
+                    const e = codeSymbolEdges[i];
+                    if (Number(e.repository_id) === repoId && e.source_path === relPath) {
+                        codeSymbolEdges.splice(i, 1);
+                        deleted++;
+                    }
+                }
+            } else if (norm.includes('SOURCE_BLOB_ID = $1') || params.length >= 3) {
+                const sha = String(params[0] ?? '');
+                const repoId = Number(params[1]);
+                const relPath = String(params[2] ?? '');
+                for (let i = codeSymbolEdges.length - 1; i >= 0; i--) {
+                    const e = codeSymbolEdges[i];
+                    if (Number(e.repository_id) === repoId && (e.source_blob_id === sha || (relPath && e.source_path === relPath))) {
+                        codeSymbolEdges.splice(i, 1);
+                        deleted++;
+                    }
+                }
+            } else if (norm.includes('WHERE REPOSITORY_ID = $1')) {
+                const repoId = Number(params[0]);
+                for (let i = codeSymbolEdges.length - 1; i >= 0; i--) {
+                    if (Number(codeSymbolEdges[i].repository_id) === repoId) {
+                        codeSymbolEdges.splice(i, 1);
+                        deleted++;
+                    }
                 }
             }
             return { rows: [], rowCount: deleted };
@@ -844,8 +914,38 @@ export function createMockDbPool() {
             }
             const maxRows = Number(params[2]) || 60;
 
-            const latestBlobs = getLatestDeduplicatedBlobs(null).filter(
-                (b) => repoIds.includes(Number(b.repository_id)) && b.file_path
+            const activeScopedCandidates = [];
+            for (const rf of repoFiles.values()) {
+                const rid = Number(rf.repository_id);
+                if (!repoIds.includes(rid)) continue;
+                const repo = repositories.get(rid);
+                if (!repo || repo.active_snapshot_id == null || Number(rf.snapshot_id) !== Number(repo.active_snapshot_id)) continue;
+                const b = blobs.get(rf.blob_id);
+                if (!b) continue;
+                activeScopedCandidates.push({
+                    ...b,
+                    repository_id: rid,
+                    file_path: rf.file_path,
+                    file_name: rf.file_name,
+                    last_seen_at: rf.last_seen_at
+                });
+            }
+            const legacyRepoIds = new Set(
+                repoIds.filter((rid) => {
+                    const repo = repositories.get(rid);
+                    if (!repo || repo.active_snapshot_id != null) return false;
+                    for (const snap of repoSnapshots.values()) {
+                        if (Number(snap.repository_id) === rid) return false;
+                    }
+                    return true;
+                })
+            );
+            const legacyCandidates = getLatestDeduplicatedBlobs(null).filter(
+                (b) => legacyRepoIds.has(Number(b.repository_id)) && b.file_path
+            );
+            const latestBlobs = [...activeScopedCandidates, ...legacyCandidates];
+            const activeSourceKey = new Set(
+                latestBlobs.map((b) => `${Number(b.repository_id)}::${normalizePosixRelPath(b.file_path)}::${b.id}`)
             );
 
             const candidates = [];
@@ -855,6 +955,9 @@ export function createMockDbPool() {
                 const edgeRepoId = Number(edge.repository_id);
                 if (!repoIds.includes(edgeRepoId)) continue;
                 const cleanEdgeSrc = normalizePosixRelPath(edge.source_path);
+                if (edge.source_blob_id && !activeSourceKey.has(`${edgeRepoId}::${cleanEdgeSrc}::${edge.source_blob_id}`)) {
+                    continue;
+                }
 
                 // Outbound: seed imports neighbor
                 const outboundMatch = isPaired

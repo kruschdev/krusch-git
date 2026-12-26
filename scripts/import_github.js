@@ -44,8 +44,9 @@ export async function populateSymbolsAndEdges(blobHash, repoId, name, parsedSymb
                 let pIdx = 1;
                 for (const sym of batch) {
                     const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
+                    const safeSymName = String(sym.name || '').slice(0, 255);
                     values.push(`($${pIdx}, $${pIdx+1}, $${pIdx+2}, $${pIdx+3}, $${pIdx+4}, $${pIdx+5}, $${pIdx+6}, $${pIdx+7}, $${pIdx+8}, $${pIdx+9})`);
-                    params.push(blobHash, repoId, name, sym.name, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash);
+                    params.push(blobHash, repoId, name, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash);
                     pIdx += 10;
                 }
                 await client.query(`
@@ -129,47 +130,80 @@ async function collectReachableTrees(treeHash, targetDir, importedTrees, visited
     }
 }
 
-async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = null, stagedAst = null) {
+async function renewStagingLease(snapshotId) {
+    const res = await query(
+        `UPDATE repo_snapshots
+            SET lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '30 minutes'
+          WHERE id = $1
+            AND status = 'staging'
+            AND lease_expires_at > CURRENT_TIMESTAMP
+          RETURNING id`,
+        [snapshotId]
+    );
+    if (!res?.rows?.length) {
+        throw new Error(`Staging snapshot ${snapshotId} lease expired or lost`);
+    }
+}
+
+async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = null, stagedAst = null, extractAst = true) {
     assertValidSha(blobHash, 'blob SHA');
     if (isSensitiveRepoPath(relPath)) {
         console.log(`[Import] Skipping sensitive path: ${relPath}`);
         return;
     }
-    await pinStagingObject(snapshotId, 'blob', blobHash);
     const ext = path.extname(relPath).toLowerCase();
-    const existing = await query(`SELECT id FROM blobs WHERE id = $1`, [blobHash]);
+    let existing;
+    if (snapshotId) {
+        const pinClient = await pool.connect();
+        try {
+            await pinClient.query('BEGIN');
+            await pinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
+            const leaseRes = await pinClient.query(
+                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > CURRENT_TIMESTAMP FOR UPDATE`,
+                [snapshotId]
+            );
+            if (!leaseRes.rows.length) {
+                throw new Error(`Staging snapshot ${snapshotId} lease expired or lost`);
+            }
+            await pinClient.query(
+                `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
+                 VALUES ($1, 'blob', $2) ON CONFLICT DO NOTHING`,
+                [snapshotId, blobHash]
+            );
+            existing = await pinClient.query(`SELECT id FROM blobs WHERE id = $1`, [blobHash]);
+            await pinClient.query('COMMIT');
+        } catch (pinErr) {
+            try {
+                await pinClient.query('ROLLBACK');
+            } catch (rbErr) {
+                console.error(`[Import] Pin rollback failed for ${relPath}: ${rbErr.message}`);
+            }
+            throw pinErr;
+        } finally {
+            pinClient.release();
+        }
+    } else {
+        existing = await query(`SELECT id FROM blobs WHERE id = $1`, [blobHash]);
+    }
+
     if (existing.rows.length > 0) {
         await query(`UPDATE blobs SET last_seen_at = CURRENT_TIMESTAMP WHERE id = $1`, [blobHash]);
-        // Retry/populate path-specific symbols & edges if absent for THIS exact (repo, path, blob_id)
-        if (isEmbeddable(ext)) {
-            const symExists = await query(
-                `SELECT 1 FROM code_symbols WHERE repository_id = $1 AND file_path = $2 AND blob_id = $3 LIMIT 1`,
-                [repoId, relPath, blobHash]
-            );
-            const edgeExists = await query(
-                `SELECT 1 FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2 AND source_blob_id = $3 LIMIT 1`,
-                [repoId, relPath, blobHash]
-            );
-            if (symExists.rows.length === 0 || edgeExists.rows.length === 0) {
-                const { stdout } = await execFilePromise('git', ['cat-file', '-p', blobHash], {
-                    cwd: targetDir,
-                    encoding: 'buffer',
-                    maxBuffer: 1024 * 1024 * 50
-                });
-                const text = stdout.toString('utf-8');
-                const extracted = extractHybridSymbolsAndImports(text, relPath);
-                const syms = extracted.symbols || [];
-                const imps = extracted.imports || [];
-                const missingSyms = symExists.rows.length === 0 && syms.length > 0;
-                const missingEdges = edgeExists.rows.length === 0 && imps.length > 0;
-                if (missingSyms || missingEdges) {
-                    if (Array.isArray(stagedAst)) {
-                        stagedAst.push({ blobHash, repoId, relPath, syms, imps });
-                    } else {
-                        await populateSymbolsAndEdges(blobHash, repoId, relPath, syms, imps);
-                    }
-                }
-            }
+        // Only stage AST for HEAD (never mutate live AST from historical commits or skip under concurrency)
+        if (extractAst && isEmbeddable(ext) && Array.isArray(stagedAst)) {
+            const { stdout } = await execFilePromise('git', ['cat-file', '-p', blobHash], {
+                cwd: targetDir,
+                encoding: 'buffer',
+                maxBuffer: 1024 * 1024 * 50
+            });
+            const text = stdout.toString('utf-8');
+            const extracted = extractHybridSymbolsAndImports(text, relPath);
+            stagedAst.push({
+                blobHash,
+                repoId,
+                relPath,
+                syms: extracted.symbols || [],
+                imps: extracted.imports || []
+            });
         }
         return;
     }
@@ -194,12 +228,14 @@ async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = nu
             }
         }
 
-        try {
-            const extracted = extractHybridSymbolsAndImports(text, relPath);
-            parsedSymbols = extracted.symbols || [];
-            parsedImports = extracted.imports || [];
-        } catch (err) {
-            console.warn(`[AST] Symbol extraction skipped for ${relPath} (${blobHash.substring(0, 7)}): ${err.message}`);
+        if (extractAst) {
+            try {
+                const extracted = extractHybridSymbolsAndImports(text, relPath);
+                parsedSymbols = extracted.symbols || [];
+                parsedImports = extracted.imports || [];
+            } catch (err) {
+                console.warn(`[AST] Symbol extraction skipped for ${relPath} (${blobHash.substring(0, 7)}): ${err.message}`);
+            }
         }
     }
 
@@ -221,7 +257,8 @@ async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = nu
         );
     }
 
-    if (isEmbeddable(ext)) {
+    // Only stage AST for HEAD; historical commits never mutate live code_symbols/code_symbol_edges
+    if (extractAst && isEmbeddable(ext)) {
         if (Array.isArray(stagedAst)) {
             stagedAst.push({ blobHash, repoId, relPath, syms: parsedSymbols, imps: parsedImports });
         } else {
@@ -281,7 +318,19 @@ async function processTree(treeHash, repoId, targetDir, prefix = '', tracker = n
                 console.log(`[Import] Skipping sensitive path: ${fullRelPath}`);
                 continue;
             }
-            await processBlob(objectId, fullRelPath, repoId, targetDir, tracker?.snapshotId || null, tracker?.stagedAst || null);
+            if (tracker?.snapshotId && Date.now() - (tracker.lastLeaseRenewAt || 0) >= 60_000) {
+                await renewStagingLease(tracker.snapshotId);
+                tracker.lastLeaseRenewAt = Date.now();
+            }
+            await processBlob(
+                objectId,
+                fullRelPath,
+                repoId,
+                targetDir,
+                tracker?.snapshotId || null,
+                tracker?.stagedAst || null,
+                tracker ? tracker.extractAst === true : true
+            );
             if (tracker && tracker.files) {
                 tracker.files.push({
                     filePath: fullRelPath,
@@ -341,6 +390,7 @@ async function main() {
     );
     const snapshotId = snapRes.rows[0].id;
 
+    let published = false;
     try {
         // Fetch Commits
         // Format: Hash|ParentHash|AuthorName|CommitMessage
@@ -355,6 +405,7 @@ async function main() {
         const visitedTrees = new Set();
         const stagedAst = [];
         let headFiles = [];
+        let lastLeaseRenewAt = Date.now();
 
         for (let i = 0; i < commits.length; i++) {
             const line = commits[i];
@@ -367,10 +418,8 @@ async function main() {
             const author = parts[2] || 'Unknown';
             const message = parts.slice(3).join('|') || 'No message';
 
-            await query(
-                `UPDATE repo_snapshots SET lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '30 minutes' WHERE id = $1`,
-                [snapshotId]
-            );
+            await renewStagingLease(snapshotId);
+            lastLeaseRenewAt = Date.now();
             await pinStagingObject(snapshotId, 'commit', hash);
 
             const existingCommit = await query(`SELECT id, tree_id FROM commits WHERE id = $1`, [hash]);
@@ -391,12 +440,16 @@ async function main() {
 
             const isLastCommit = i === commits.length - 1;
             const commitFiles = isLastCommit ? [] : null;
-            await processTree(treeHash, repoId, targetDir, '', {
+            const tracker = {
                 trees: importedTrees,
                 files: commitFiles,
                 snapshotId,
-                stagedAst: isLastCommit ? stagedAst : null
-            });
+                stagedAst: isLastCommit ? stagedAst : null,
+                extractAst: isLastCommit,
+                lastLeaseRenewAt
+            };
+            await processTree(treeHash, repoId, targetDir, '', tracker);
+            lastLeaseRenewAt = tracker.lastLeaseRenewAt;
             if (isLastCommit) {
                 headFiles = commitFiles;
             }
@@ -417,7 +470,9 @@ async function main() {
                 trees: importedTrees,
                 files: headFiles,
                 snapshotId,
-                stagedAst
+                stagedAst,
+                extractAst: true,
+                lastLeaseRenewAt
             });
         }
 
@@ -429,6 +484,14 @@ async function main() {
         try {
             await client.query('BEGIN');
             await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
+
+            const leaseCheck = await client.query(
+                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > CURRENT_TIMESTAMP FOR UPDATE`,
+                [snapshotId]
+            );
+            if (!leaseCheck.rows.length) {
+                throw new Error(`Staging snapshot ${snapshotId} lease expired before publish`);
+            }
 
             const BATCH_SIZE = 100;
             const AST_BATCH = 50;
@@ -487,8 +550,9 @@ async function main() {
                         let pIdx = 1;
                         for (const sym of batch) {
                             const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
+                            const safeSymName = String(sym.name || '').slice(0, 255);
                             values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9})`);
-                            params.push(entry.blobHash, entry.repoId, entry.relPath, sym.name, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash);
+                            params.push(entry.blobHash, entry.repoId, entry.relPath, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash);
                             pIdx += 10;
                         }
                         await client.query(
@@ -520,6 +584,10 @@ async function main() {
 
             const prunedRes = await client.query(
                 `DELETE FROM repo_files WHERE repository_id = $1 AND snapshot_id IS DISTINCT FROM $2 RETURNING file_path`,
+                [repoId, snapshotId]
+            );
+            await client.query(
+                `DELETE FROM repo_trees WHERE repository_id = $1 AND snapshot_id IS DISTINCT FROM $2`,
                 [repoId, snapshotId]
             );
             const deletedPaths = (prunedRes.rows || []).map((r) => r.file_path);
@@ -555,6 +623,7 @@ async function main() {
             await client.query(`UPDATE repositories SET active_snapshot_id = $2 WHERE id = $1`, [repoId, snapshotId]);
             await client.query(`DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`, [snapshotId]);
             await client.query('COMMIT');
+            published = true;
         } catch (err) {
             try {
                 await client.query('ROLLBACK');
@@ -569,14 +638,16 @@ async function main() {
             console.log(`✅ Import complete! Branch '${branchName}' updated to point to ${latestCommitSha.substring(0, 7)}`);
         }
     } catch (err) {
-        try {
-            await query(
-                `UPDATE repo_snapshots SET status = 'aborted', error_message = $2 WHERE id = $1`,
-                [snapshotId, String(err?.message || err).slice(0, 1000)]
-            );
-            await query(`DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`, [snapshotId]);
-        } catch (abortErr) {
-            console.error(`[Import] Failed marking snapshot ${snapshotId} aborted: ${abortErr.message}`);
+        if (!published) {
+            try {
+                await query(
+                    `UPDATE repo_snapshots SET status = 'aborted', error_message = $2 WHERE id = $1 AND status = 'staging'`,
+                    [snapshotId, String(err?.message || err).slice(0, 1000)]
+                );
+                await query(`DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`, [snapshotId]);
+            } catch (abortErr) {
+                console.error(`[Import] Failed marking snapshot ${snapshotId} aborted: ${abortErr.message}`);
+            }
         }
         throw err;
     }

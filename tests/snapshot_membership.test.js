@@ -221,14 +221,33 @@ test('snapshot membership: shared-SHA isolation, unscoped read survival, FTS pat
     assert.ok(graphBAfter.symbols.some((s) => s.symbol_name === helperSym));
     assert.ok(graphBAfter.dependents.some((d) => d.source_path === 'src/entry.js'));
 
-    // Verify production query builders execute cleanly with useRepoFiles: true
+    // Verify production query builders return the exact surviving renamed active row (not empty / not original owner)
+    await query(`UPDATE blobs SET embedding = NULL, embed_model = NULL, summary = NULL WHERE id = $1`, [sharedBlobId]);
     const tagQ = buildHomelabTagQuery({ repoFilter: repoBName, useRepoFiles: true });
     const tagRes = await query(tagQ.queryText, tagQ.params);
-    assert.ok(Array.isArray(tagRes.rows));
+    assert.ok(
+        tagRes.rows.some((r) => r.id === sharedBlobId && r.repo_name === repoBName && r.file_path === `src/${renamedNameB}.js`),
+        'buildHomelabTagQuery(useRepoFiles: true) must select surviving renamed shared blob'
+    );
+    assert.ok(
+        !tagRes.rows.some((r) => r.repo_name === repoAName || r.file_path === `src/${origNameA}.js`),
+        'buildHomelabTagQuery must exclude deleted original owner path'
+    );
 
     const bfQ = buildBackfillQuery({ projectFilter: repoBName, useRepoFiles: true });
     const bfRes = await query(bfQ.queryText, bfQ.params);
-    assert.ok(Array.isArray(bfRes.rows));
+    assert.ok(
+        bfRes.rows.some((r) => r.id === sharedBlobId && r.repo_name === repoBName && r.file_path === `src/${renamedNameB}.js`),
+        'buildBackfillQuery(useRepoFiles: true) must select surviving renamed unembedded shared blob'
+    );
+    assert.ok(
+        !bfRes.rows.some((r) => r.repo_name === repoAName || r.file_path === `src/${origNameA}.js`),
+        'buildBackfillQuery must exclude deleted original owner path'
+    );
+
+    // No-op deleteRepositorySafely must include gcCommits: 0
+    const noopDel = await deleteRepositorySafely(2147483000);
+    assert.deepEqual(noopDel, { deleted: false, gcCommits: 0, gcTrees: 0, gcBlobs: 0 });
 });
 
 test('snapshot membership: delete, rename, directory removal, and migration 006 replay never resurrect pruned paths', { skip: SKIP_EPHEMERAL }, async (t) => {
@@ -267,16 +286,30 @@ test('snapshot membership: delete, rename, directory removal, and migration 006 
     const filesAfter = (await query(`SELECT file_path FROM repo_files WHERE repository_id = $1 ORDER BY file_path`, [snap1.repoId])).rows.map((r) => r.file_path);
     assert.deepEqual(filesAfter, ['pkg/keep.js', 'pkg/renamed.js']);
 
-    // Replay migration 006 Section 5 backfill SQL (avoids DDL ACCESS EXCLUSIVE locks during parallel test runs)
-    // and ensure pruned pkg/old.js and removed-dir/gone.js are NOT resurrected
+    // Replay migration 006 Sections 5 and 6 (avoids DDL ACCESS EXCLUSIVE locks during parallel test runs)
+    // Verify BOTH pruned paths are not resurrected AND a managed-empty repo stays active_snapshot_id IS NULL
+    const managedEmptyName = `l0_managed_empty_${suffix}`;
+    const managedEmptyId = (await query(
+        `INSERT INTO repositories (name, description) VALUES ($1, 'managed empty') RETURNING id`,
+        [managedEmptyName]
+    )).rows[0].id;
+    t.after(async () => {
+        await query(`DELETE FROM repositories WHERE id = $1`, [managedEmptyId]);
+    });
+    const dummyBlobId = (await query(`SELECT blob_id FROM repo_files WHERE repository_id = $1 LIMIT 1`, [snap1.repoId])).rows[0].blob_id;
+    await query(`INSERT INTO repo_snapshots (repository_id, status, error_message) VALUES ($1, 'aborted', 'failed')`, [managedEmptyId]);
+    await query(`INSERT INTO repo_files (repository_id, file_path, file_name, blob_id) VALUES ($1, 'residual.js', 'residual.js', $2)`, [managedEmptyId, dummyBlobId]);
+
     const migSql = await fs.readFile(MIGRATION_006_PATH, 'utf-8');
     const backfillStart = migSql.indexOf('-- 5. Idempotent backfill');
-    const seedStart = migSql.indexOf('-- 6. Seed an initial published snapshot');
-    assert.ok(backfillStart !== -1 && seedStart > backfillStart, 'Could not locate migration 006 Section 5 backfill');
-    await query(migSql.slice(backfillStart, seedStart));
+    assert.ok(backfillStart !== -1, 'Could not locate migration 006 Section 5 backfill');
+    await query(migSql.slice(backfillStart));
 
     const filesAfterReplay = (await query(`SELECT file_path FROM repo_files WHERE repository_id = $1 ORDER BY file_path`, [snap1.repoId])).rows.map((r) => r.file_path);
     assert.deepEqual(filesAfterReplay, ['pkg/keep.js', 'pkg/renamed.js'], 'Migration 006 replay must not resurrect pruned paths');
+
+    const managedEmptyAfter = (await query(`SELECT active_snapshot_id FROM repositories WHERE id = $1`, [managedEmptyId])).rows[0];
+    assert.equal(managedEmptyAfter.active_snapshot_id, null, 'Migration 006 Section 6 must not reactivate a managed-empty repository');
 
     const goneSearch = await searchBlobs(goneTok, 10, snap1.repoId, {
         search_type: 'keyword',
@@ -403,32 +436,45 @@ test('snapshot membership: mid-traversal abort preserves same-path SHA, symbols,
     assert.equal((await searchSymbols(newSymOne, 5, snap1.repoId, { semantic: false })).length, 0);
 
     // Failed FIRST snapshot must NOT expose partial unpublished objects via legacy fallback
+    const secondPartialSym = alphaTag('secondPart');
     await writeFixtureFile(firstDir, 'a.js', `export function ${firstPartialSym}() { return 1; }\n`);
-    await writeFixtureFile(firstDir, 'b.js', `export function secondPart() { return 2; }\n`);
+    await writeFixtureFile(firstDir, 'b.js', `export function ${secondPartialSym}() { return 2; }\n`);
     let firstSeen = 0;
+    let firstProcessedPath = null;
     await assert.rejects(
         () => snapshotDirectory(firstDir, {
             repoName: firstFailRepo,
             embedCentroidFn: fakeEmbedCentroid,
             embedBatchFn: fakeEmbedBatch,
             embedSymbols: false,
-            onFile: async () => {
+            onFile: async (relPath) => {
                 firstSeen++;
+                if (firstSeen === 1) firstProcessedPath = relPath;
                 if (firstSeen === 2) throw new Error('First snapshot failed');
             }
         }),
         /First snapshot failed/
     );
-    const firstRepoId = (await query(`SELECT id, active_snapshot_id FROM repositories WHERE name = $1`, [firstFailRepo])).rows[0];
-    assert.equal(firstRepoId.active_snapshot_id, null);
-    assert.equal((await searchBlobs(firstPartialSym, 5, firstRepoId.id, { search_type: 'keyword', include_bridges: false })).length, 0);
-    assert.equal((await searchSymbols(firstPartialSym, 5, firstRepoId.id, { semantic: false })).length, 0);
-    const partialGraph = await getSymbolGraph('a.js', firstRepoId.id);
+    assert.ok(firstProcessedPath, 'Must capture first processed file path');
+    const firstRepoRow = (await query(`SELECT id, active_snapshot_id FROM repositories WHERE name = $1`, [firstFailRepo])).rows[0];
+    assert.equal(firstRepoRow.active_snapshot_id, null);
+
+    // Require physical blob row to exist and seed physical AST row to prove read guards (not empty tables) hide it
+    const partialBlobRow = (await query(`SELECT id FROM blobs WHERE repository_id = $1 LIMIT 1`, [firstRepoRow.id])).rows[0];
+    assert.ok(partialBlobRow?.id, 'First processed blob must physically exist in blobs');
+    const hiddenSym = firstProcessedPath === 'a.js' ? firstPartialSym : secondPartialSym;
+    await query(
+        `INSERT INTO code_symbols (blob_id, repository_id, file_path, symbol_name, symbol_type, start_line, end_line, signature, content, symbol_hash)
+         VALUES ($1, $2, $3, $4, 'function', 1, 1, $5, $6, 'hiddenhash1234')`,
+        [partialBlobRow.id, firstRepoRow.id, firstProcessedPath, hiddenSym, `export function ${hiddenSym}()`, `export function ${hiddenSym}() {}`]
+    );
+
+    assert.equal(await getBlob(partialBlobRow.id, query, firstRepoRow.id), null, 'Scoped getBlob must hide failed first snapshot blob');
+    assert.equal(await getBlob(partialBlobRow.id), null, 'Unscoped getBlob must hide failed first snapshot blob');
+    assert.equal((await searchBlobs(hiddenSym, 5, firstRepoRow.id, { search_type: 'keyword', include_bridges: false })).length, 0);
+    assert.equal((await searchSymbols(hiddenSym, 5, firstRepoRow.id, { semantic: false })).length, 0);
+    const partialGraph = await getSymbolGraph(firstProcessedPath, firstRepoRow.id);
     assert.deepEqual(partialGraph.symbols, []);
-    const partialBlobRow = (await query(`SELECT id FROM blobs WHERE repository_id = $1 LIMIT 1`, [firstRepoId.id])).rows[0];
-    if (partialBlobRow) {
-        assert.equal(await getBlob(partialBlobRow.id, query, firstRepoId.id), null);
-    }
 });
 
 test('snapshot membership: concurrent divergent publishes & NULL-head branch update produce one coherent snapshot', { skip: SKIP_EPHEMERAL }, async (t) => {

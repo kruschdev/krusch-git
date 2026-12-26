@@ -495,7 +495,9 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                             FROM repo_files rf
                             JOIN blobs b ON b.id = rf.blob_id
                             JOIN repositories r ON r.id = rf.repository_id
-                            WHERE (rf.file_path = $1 OR rf.file_path = $2 OR rf.file_name = $1)
+                            WHERE r.active_snapshot_id IS NOT NULL
+                              AND rf.snapshot_id = r.active_snapshot_id
+                              AND (rf.file_path = $1 OR rf.file_path = $2 OR rf.file_name = $1)
                               ${resolvedRepoId ? 'AND rf.repository_id = $3' : ''}
                             ORDER BY CASE WHEN rf.file_path = $1 OR rf.file_path = $2 THEN 0 ELSE 1 END ASC,
                                      rf.last_seen_at DESC,

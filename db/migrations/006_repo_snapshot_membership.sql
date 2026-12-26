@@ -169,6 +169,7 @@ BEGIN
         SELECT repo.id
           FROM repositories repo
          WHERE repo.active_snapshot_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = repo.id)
            AND (
                EXISTS (SELECT 1 FROM repo_files rf WHERE rf.repository_id = repo.id)
                OR EXISTS (SELECT 1 FROM repo_trees rt WHERE rt.repository_id = repo.id)

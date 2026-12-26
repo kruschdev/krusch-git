@@ -57,6 +57,20 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
             await dbClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
         }
 
+        // 0. Atomically expire stale staging snapshots and delete their pin rows
+        await dbClient.query(`
+            WITH expired AS (
+                UPDATE repo_snapshots
+                   SET status = 'aborted',
+                       error_message = COALESCE(error_message, 'Staging lease expired during GC')
+                 WHERE status = 'staging'
+                   AND lease_expires_at <= CURRENT_TIMESTAMP
+                RETURNING id
+            )
+            DELETE FROM repo_snapshot_staging_objects
+             WHERE snapshot_id IN (SELECT id FROM expired)
+        `);
+
         // 1. Delete unreferenced commits bottom-up (checking branches, snapshots, parent ancestry, and active staging leases)
         let gcCommits = 0;
         while (true) {
@@ -78,7 +92,10 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
                        OR EXISTS (
                            SELECT 1 FROM repositories r
                             WHERE r.id = c.repository_id
-                              AND r.active_snapshot_id IS NOT NULL
+                              AND (
+                                  r.active_snapshot_id IS NOT NULL
+                                  OR EXISTS (SELECT 1 FROM repo_snapshots rs_own WHERE rs_own.repository_id = r.id)
+                              )
                        )
                    )
                 RETURNING c.id
@@ -109,7 +126,10 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
                        OR EXISTS (
                            SELECT 1 FROM repositories r
                             WHERE r.id = t.repository_id
-                              AND r.active_snapshot_id IS NOT NULL
+                              AND (
+                                  r.active_snapshot_id IS NOT NULL
+                                  OR EXISTS (SELECT 1 FROM repo_snapshots rs_own WHERE rs_own.repository_id = r.id)
+                              )
                        )
                    )
                 RETURNING t.id
@@ -141,7 +161,10 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
                        AND EXISTS (
                            SELECT 1 FROM repositories r
                             WHERE r.id = b.repository_id
-                              AND r.active_snapshot_id IS NOT NULL
+                              AND (
+                                  r.active_snapshot_id IS NOT NULL
+                                  OR EXISTS (SELECT 1 FROM repo_snapshots rs_own WHERE rs_own.repository_id = r.id)
+                              )
                        )
                    )
                )
@@ -195,7 +218,7 @@ export async function deleteRepositorySafely(repoId, { poolImpl = pool } = {}) {
         const deleted = (delRes.rowCount ?? (Array.isArray(delRes.rows) ? delRes.rows.length : 0)) > 0;
         if (!deleted) {
             await client.query('COMMIT');
-            return { deleted: false, gcTrees: 0, gcBlobs: 0 };
+            return { deleted: false, gcCommits: 0, gcTrees: 0, gcBlobs: 0 };
         }
 
         const { gcCommits, gcTrees, gcBlobs } = await gcUnreferencedObjects({ client });

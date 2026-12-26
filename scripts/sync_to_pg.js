@@ -344,8 +344,41 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
     const activeModel = canonicalizeEmbedModel(options.embedModel || getActiveEmbedModel());
     const resolvedRepoName = repoName || path.basename(path.resolve(String(rootDir || '')));
     
-    // Check if the blob already exists to avoid re-embedding unless missing or stale model re-embed requested
-    const existing = await queryFn(`SELECT id, embedding, embed_model, symbol_spine, summary FROM blobs WHERE id = $1`, [sha]);
+    // Helper: renew staging lease conditionally; throws if expired/aborted
+    const activePool = options.poolImpl || pool;
+    let existing;
+    if (options.snapshotId) {
+        const pinClient = await activePool.connect();
+        try {
+            await pinClient.query('BEGIN');
+            await pinClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
+            const leaseRes = await pinClient.query(
+                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > CURRENT_TIMESTAMP FOR UPDATE`,
+                [options.snapshotId]
+            );
+            if (!leaseRes.rows.length) {
+                throw new Error(`Staging snapshot ${options.snapshotId} lease expired or lost`);
+            }
+            await pinClient.query(
+                `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
+                 VALUES ($1, 'blob', $2) ON CONFLICT DO NOTHING`,
+                [options.snapshotId, sha]
+            );
+            existing = await pinClient.query(`SELECT id, embedding, embed_model, symbol_spine, summary FROM blobs WHERE id = $1`, [sha]);
+            await pinClient.query('COMMIT');
+        } catch (pinErr) {
+            try {
+                await pinClient.query('ROLLBACK');
+            } catch (rbErr) {
+                console.error(`[insertBlob] Pin rollback failed for ${relativePath}: ${rbErr.message}`);
+            }
+            throw pinErr;
+        } finally {
+            pinClient.release();
+        }
+    } else {
+        existing = await queryFn(`SELECT id, embedding, embed_model, symbol_spine, summary FROM blobs WHERE id = $1`, [sha]);
+    }
     let existingSummary = null;
     if (existing.rows.length > 0) {
         const existingRow = existing.rows[0];
@@ -361,27 +394,30 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
 
         if (!shouldReembed) {
             if (hasSubstantiveText) {
-                // Refresh symbols if missing, if symbol_spine is missing, if symbol_hash is missing,
-                // if EMBED_CODE_SYMBOLS=true and embedding/embed_model is missing, or if single-line brace bug exists
-                const shouldEmbedSymbols = options.embedSymbols === true || process.env.EMBED_CODE_SYMBOLS === 'true';
-                const symCheck = await queryFn(
-                    shouldEmbedSymbols
-                        ? `
-                    SELECT count(*)::int AS cnt,
-                           count(*) FILTER (WHERE symbol_hash IS NULL OR embedding IS NULL OR embed_model IS DISTINCT FROM $4 OR (symbol_type IN ('function', 'class', 'method') AND start_line = end_line))::int AS stale_cnt
-                    FROM code_symbols
-                    WHERE blob_id = $1 AND repository_id = $2 AND file_path = $3
-                `
-                        : `
-                    SELECT count(*)::int AS cnt,
-                           count(*) FILTER (WHERE symbol_hash IS NULL OR (symbol_type IN ('function', 'class', 'method') AND start_line = end_line))::int AS stale_cnt
-                    FROM code_symbols
-                    WHERE blob_id = $1 AND repository_id = $2 AND file_path = $3
-                `,
-                    shouldEmbedSymbols ? [sha, repoId, relativePath, activeModel] : [sha, repoId, relativePath]
-                );
-                const symStats = symCheck.rows[0] || { cnt: 0, stale_cnt: 0 };
-                if (existingRow.symbol_spine == null || symStats.cnt === 0 || symStats.stale_cnt > 0) {
+                // In stageOnly mode, always stage HEAD AST so concurrent publishes cannot invalidate skip decisions
+                let shouldPopulate = options.stageOnly === true;
+                if (!shouldPopulate) {
+                    const shouldEmbedSymbols = options.embedSymbols === true || process.env.EMBED_CODE_SYMBOLS === 'true';
+                    const symCheck = await queryFn(
+                        shouldEmbedSymbols
+                            ? `
+                        SELECT count(*)::int AS cnt,
+                               count(*) FILTER (WHERE symbol_hash IS NULL OR embedding IS NULL OR embed_model IS DISTINCT FROM $4 OR (symbol_type IN ('function', 'class', 'method') AND start_line = end_line))::int AS stale_cnt
+                        FROM code_symbols
+                        WHERE blob_id = $1 AND repository_id = $2 AND file_path = $3
+                    `
+                            : `
+                        SELECT count(*)::int AS cnt,
+                               count(*) FILTER (WHERE symbol_hash IS NULL OR (symbol_type IN ('function', 'class', 'method') AND start_line = end_line))::int AS stale_cnt
+                        FROM code_symbols
+                        WHERE blob_id = $1 AND repository_id = $2 AND file_path = $3
+                    `,
+                        shouldEmbedSymbols ? [sha, repoId, relativePath, activeModel] : [sha, repoId, relativePath]
+                    );
+                    const symStats = symCheck.rows[0] || { cnt: 0, stale_cnt: 0 };
+                    shouldPopulate = existingRow.symbol_spine == null || symStats.cnt === 0 || symStats.stale_cnt > 0;
+                }
+                if (shouldPopulate) {
                     await populateSymbolsAndEdges(sha, repoId, buffer, relativePath, ext, {
                         progress,
                         poolImpl: options.poolImpl,
@@ -396,13 +432,6 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
                         stagedAst: options.stagedAst
                     });
                 }
-            }
-            if (options.snapshotId) {
-                await queryFn(
-                    `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
-                     VALUES ($1, 'blob', $2) ON CONFLICT DO NOTHING`,
-                    [options.snapshotId, sha]
-                );
             }
             return sha;
         }
@@ -471,6 +500,21 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
     return sha;
 }
 
+
+async function renewStagingLease(queryFn, snapshotId) {
+    const res = await queryFn(
+        `UPDATE repo_snapshots
+            SET lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '30 minutes'
+          WHERE id = $1
+            AND status = 'staging'
+            AND lease_expires_at > CURRENT_TIMESTAMP
+          RETURNING id`,
+        [snapshotId]
+    );
+    if (!res?.rows?.length) {
+        throw new Error(`Staging snapshot ${snapshotId} lease expired or lost`);
+    }
+}
 
 function hashTree(entries) {
     // Deterministic byte-order sort and UTF-8 byte length
@@ -596,12 +640,10 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
             entries.push({ type: 'blob', name: item.name, object_id: blobSha });
             
             progress.processed++;
-            if (collector?.options?.snapshotId && progress.processed % 50 === 0) {
+            if (collector?.options?.snapshotId && (progress.processed % 50 === 0 || Date.now() - (collector.lastLeaseRenewAt || 0) >= 60_000)) {
                 const qFn = collector.options.queryFn || query;
-                await qFn(
-                    `UPDATE repo_snapshots SET lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '30 minutes' WHERE id = $1`,
-                    [collector.options.snapshotId]
-                );
+                await renewStagingLease(qFn, collector.options.snapshotId);
+                collector.lastLeaseRenewAt = Date.now();
             }
             if (progress.processed % 100 === 0) {
                 console.log(`[Progress] ${progress.processed} files processed, ${progress.embedded} embedded, ${progress.skipped} skipped`);
@@ -687,6 +729,7 @@ export async function snapshotDirectory(targetDir, options = {}) {
         files: [],
         trees: new Set(),
         stagedAst,
+        lastLeaseRenewAt: Date.now(),
         options: {
             queryFn,
             poolImpl,
@@ -703,14 +746,25 @@ export async function snapshotDirectory(targetDir, options = {}) {
         }
     };
 
+    let published = false;
     try {
         const rootTreeSha = await processDirectory(resolvedDir, repoId, resolvedDir, progress, repoName, collector);
         const isEmpty = collector.files.length === 0 || !rootTreeSha;
 
         const client = await poolImpl.connect();
+        let rootCommitSha = null;
+        let deletedCount = 0;
         try {
             await client.query('BEGIN');
             await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
+
+            const leaseCheck = await client.query(
+                `SELECT 1 FROM repo_snapshots WHERE id = $1 AND status = 'staging' AND lease_expires_at > CURRENT_TIMESTAMP FOR UPDATE`,
+                [snapshotId]
+            );
+            if (!leaseCheck.rows.length) {
+                throw new Error(`Staging snapshot ${snapshotId} lease expired before publish`);
+            }
 
             // Upsert visited repo_files
             const BATCH_SIZE = 100;
@@ -913,39 +967,9 @@ export async function snapshotDirectory(targetDir, options = {}) {
             );
 
             await client.query('COMMIT');
-
-            for (const entry of collector.stagedAst) {
-                progress.symbols += entry.symbols ? entry.symbols.length : 0;
-                progress.edges += entry.imports ? entry.imports.length : 0;
-                if (isHydraGitEnabled({ hydraClient: entry.hydraClient, requireSyncFlag: !entry.hydraClient })) {
-                    try {
-                        await syncFileAstToHydraDb({
-                            repoName: entry.repoName,
-                            relativePath: entry.relativePath,
-                            sha: entry.sha,
-                            summary: entry.summary,
-                            symbolSpine: entry.symbolSpine,
-                            symbols: entry.symbols,
-                            imports: entry.imports,
-                            hydraClient: entry.hydraClient
-                        });
-                    } catch (hydraErr) {
-                        console.warn(`[HydraDB] Non-fatal AST sync warning for ${entry.relativePath}: ${hydraErr.message}`);
-                    }
-                }
-            }
-
-            return {
-                repoId,
-                repoName,
-                snapshotId,
-                rootTreeSha,
-                commitSha,
-                fileCount: collector.files.length,
-                deletedCount: deletedPaths.length,
-                isEmpty,
-                progress
-            };
+            published = true;
+            rootCommitSha = commitSha;
+            deletedCount = deletedPaths.length;
         } catch (txErr) {
             try {
                 await client.query('ROLLBACK');
@@ -956,18 +980,54 @@ export async function snapshotDirectory(targetDir, options = {}) {
         } finally {
             client.release();
         }
+
+        // Run post-commit progress accounting and HydraDB sync AFTER releasing the DB client
+        for (const entry of collector.stagedAst) {
+            progress.symbols += entry.symbols ? entry.symbols.length : 0;
+            progress.edges += entry.imports ? entry.imports.length : 0;
+            if (isHydraGitEnabled({ hydraClient: entry.hydraClient, requireSyncFlag: !entry.hydraClient })) {
+                try {
+                    await syncFileAstToHydraDb({
+                        repoName: entry.repoName,
+                        relativePath: entry.relativePath,
+                        sha: entry.sha,
+                        summary: entry.summary,
+                        symbolSpine: entry.symbolSpine,
+                        symbols: entry.symbols,
+                        imports: entry.imports,
+                        hydraClient: entry.hydraClient
+                    });
+                } catch (hydraErr) {
+                    console.warn(`[HydraDB] Non-fatal AST sync warning for ${entry.relativePath}: ${hydraErr.message}`);
+                }
+            }
+        }
+
+        return {
+            repoId,
+            repoName,
+            snapshotId,
+            rootTreeSha,
+            commitSha: rootCommitSha,
+            fileCount: collector.files.length,
+            deletedCount,
+            isEmpty,
+            progress
+        };
     } catch (err) {
-        try {
-            await queryFn(
-                `UPDATE repo_snapshots SET status = 'aborted', error_message = $2 WHERE id = $1`,
-                [snapshotId, String(err?.message || err).slice(0, 1000)]
-            );
-            await queryFn(
-                `DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`,
-                [snapshotId]
-            );
-        } catch (abortErr) {
-            console.error(`[sync_to_pg] Failed marking snapshot ${snapshotId} aborted: ${abortErr.message}`);
+        if (!published) {
+            try {
+                await queryFn(
+                    `UPDATE repo_snapshots SET status = 'aborted', error_message = $2 WHERE id = $1 AND status = 'staging'`,
+                    [snapshotId, String(err?.message || err).slice(0, 1000)]
+                );
+                await queryFn(
+                    `DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`,
+                    [snapshotId]
+                );
+            } catch (abortErr) {
+                console.error(`[sync_to_pg] Failed marking snapshot ${snapshotId} aborted: ${abortErr.message}`);
+            }
         }
         throw err;
     }
