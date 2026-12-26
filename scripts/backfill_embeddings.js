@@ -171,29 +171,127 @@ export async function main(cliArgs = process.argv.slice(2)) {
     let skipped = 0;
     let failed = 0;
     const startTime = Date.now();
+    const MAX_READ_BYTES = 128 * 1024;
     const logInterval = setInterval(() => {
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         const rate = processed > 0 ? (processed / (Date.now() - startTime) * 1000).toFixed(1) : '0';
         console.log(`[${elapsed}s] Embedded: ${processed} | Skipped: ${skipped} | Failed: ${failed} | Rate: ${rate}/s`);
     }, 10_000);
+    logInterval.unref?.();
 
-    const projectsRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
-    const monorepoRoot = path.resolve(projectsRoot, '..');
-    const singlePassLimit = Math.max(1000, (MAX_EMBED_CHARS || 5600) - 200);
-    const SINGLE_PASS_BATCH = 32;
-    let pendingSinglePass = [];
+    try {
+        const projectsRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+        const monorepoRoot = path.resolve(projectsRoot, '..');
+        const singlePassLimit = Math.max(1000, (MAX_EMBED_CHARS || 5600) - 200);
+        const SINGLE_PASS_BATCH = 32;
+        let pendingSinglePass = [];
 
-    const flushSinglePassBatch = async () => {
-        if (pendingSinglePass.length === 0) return;
-        const batch = pendingSinglePass;
-        pendingSinglePass = [];
-        const inputs = batch.map((item) => item.inputWithHeader);
-        const vectors = await getEmbeddingsBatch(inputs, PRIORITY.LOW, { batchSize: SINGLE_PASS_BATCH });
-        for (let i = 0; i < batch.length; i++) {
-            const vec = vectors?.[i];
-            const row = batch[i].row;
-            if (vec && vec.length > 0) {
-                const embeddingStr = `[${vec.join(',')}]`;
+        const flushSinglePassBatch = async () => {
+            if (pendingSinglePass.length === 0) return;
+            const batch = pendingSinglePass;
+            pendingSinglePass = [];
+            const inputs = batch.map((item) => item.inputWithHeader);
+            const vectors = await getEmbeddingsBatch(inputs, PRIORITY.LOW, { batchSize: SINGLE_PASS_BATCH });
+            for (let i = 0; i < batch.length; i++) {
+                const vec = vectors?.[i];
+                const row = batch[i].row;
+                if (vec && vec.length > 0) {
+                    const embeddingStr = `[${vec.join(',')}]`;
+                    await pool.query(
+                        'UPDATE blobs SET embedding = $1::vector, embed_model = $2 WHERE id = $3',
+                        [embeddingStr, activeModel, row.id]
+                    );
+                    processed++;
+                } else {
+                    failed++;
+                    if (failed <= 5) console.warn(`Failed to embed: ${row.file_path} (${row.repo_name})`);
+                }
+            }
+        };
+
+        for (const row of missing.rows) {
+            const ext = path.extname(row.file_name || '').toLowerCase();
+            if (!isEmbeddable(ext)) {
+                skipped++;
+                continue;
+            }
+
+            let text = '';
+            try {
+                const safeRepoName = path.basename(String(row.repo_name || '').trim());
+                const cleanRel = String(row.file_path || '').replace(/^[/\\]+/, '');
+                if (!safeRepoName || safeRepoName === '.' || safeRepoName === '..' || !cleanRel || cleanRel.includes('\0') || safeRepoName.includes('\0')) {
+                    throw new Error('Invalid repository or file path');
+                }
+                const projectBase = path.resolve(projectsRoot, safeRepoName);
+                const monorepoBase = path.resolve(monorepoRoot, safeRepoName);
+
+                const readContained = async (baseDir, relPath) => {
+                    const candidatePath = path.resolve(baseDir, relPath);
+                    const rel = path.relative(baseDir, candidatePath);
+                    if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel) || rel === '') {
+                        throw new Error('Path traversal blocked');
+                    }
+                    const realBase = await fs.realpath(baseDir);
+                    const realTarget = await fs.realpath(candidatePath);
+                    const relReal = path.relative(realBase, realTarget);
+                    if (relReal === '..' || relReal.startsWith('..' + path.sep) || path.isAbsolute(relReal) || relReal === '') {
+                        throw new Error('Symlink path traversal blocked');
+                    }
+                    const stat = await fs.stat(realTarget);
+                    if (!stat.isFile()) {
+                        throw new Error('Target is not a regular file');
+                    }
+                    const bytesToRead = Math.min(stat.size, MAX_READ_BYTES);
+                    const handle = await fs.open(realTarget, 'r');
+                    try {
+                        const buf = Buffer.allocUnsafe(bytesToRead);
+                        if (bytesToRead === 0) return '';
+                        const { bytesRead } = await handle.read(buf, 0, bytesToRead, 0);
+                        return buf.subarray(0, bytesRead).toString('utf-8');
+                    } finally {
+                        await handle.close();
+                    }
+                };
+
+                try {
+                    text = await readContained(projectBase, cleanRel);
+                } catch (primaryErr) {
+                    if (process.env.DEBUG_BACKFILL === 'true') {
+                        console.warn(`[Backfill] Primary lookup miss for ${cleanRel}: ${primaryErr.message}`);
+                    }
+                    text = await readContained(monorepoBase, cleanRel);
+                }
+            } catch (readErr) {
+                if (process.env.DEBUG_BACKFILL === 'true') {
+                    console.warn(`[Backfill] Falling back to summary for ${row.file_path}: ${readErr.message}`);
+                }
+                // Fall back to summary if reading file from disk fails
+                text = row.summary || '';
+            }
+            
+            if (text.length < 10) {
+                skipped++;
+                continue;
+            }
+
+            // Use batched /api/embed for single-window files and chunked centroid for multi-window files (up to 30,000 chars)
+            const textToEmbed = text.substring(0, 30000);
+            const contextHeader = formatChunkHeader(row.repo_name, row.file_path);
+            const combinedSingle = contextHeader ? `${contextHeader}${textToEmbed}` : textToEmbed;
+
+            if (combinedSingle.length <= singlePassLimit) {
+                pendingSinglePass.push({ row, inputWithHeader: combinedSingle });
+                if (pendingSinglePass.length >= SINGLE_PASS_BATCH) {
+                    await flushSinglePassBatch();
+                }
+                continue;
+            }
+
+            const vector = await getChunkedCentroidEmbedding(textToEmbed, PRIORITY.LOW, { contextHeader });
+
+            if (vector && vector.length > 0) {
+                const embeddingStr = `[${vector.join(',')}]`;
                 await pool.query(
                     'UPDATE blobs SET embedding = $1::vector, embed_model = $2 WHERE id = $3',
                     [embeddingStr, activeModel, row.id]
@@ -204,106 +302,23 @@ export async function main(cliArgs = process.argv.slice(2)) {
                 if (failed <= 5) console.warn(`Failed to embed: ${row.file_path} (${row.repo_name})`);
             }
         }
-    };
-
-    for (const row of missing.rows) {
-        const ext = path.extname(row.file_name || '').toLowerCase();
-        if (!isEmbeddable(ext)) {
-            skipped++;
-            continue;
-        }
-
-        let text = '';
-        try {
-            const safeRepoName = path.basename(String(row.repo_name || '').trim());
-            const cleanRel = String(row.file_path || '').replace(/^[/\\]+/, '');
-            if (!safeRepoName || safeRepoName === '.' || safeRepoName === '..' || !cleanRel || cleanRel.includes('\0') || safeRepoName.includes('\0')) {
-                throw new Error('Invalid repository or file path');
-            }
-            const projectBase = path.resolve(projectsRoot, safeRepoName);
-            const monorepoBase = path.resolve(monorepoRoot, safeRepoName);
-
-            const readContained = async (baseDir, relPath) => {
-                const candidatePath = path.resolve(baseDir, relPath);
-                const rel = path.relative(baseDir, candidatePath);
-                if (rel.startsWith('..') || path.isAbsolute(rel) || rel === '') {
-                    throw new Error('Path traversal blocked');
-                }
-                const realBase = await fs.realpath(baseDir);
-                const realTarget = await fs.realpath(candidatePath);
-                const relReal = path.relative(realBase, realTarget);
-                if (relReal.startsWith('..') || path.isAbsolute(relReal) || relReal === '') {
-                    throw new Error('Symlink path traversal blocked');
-                }
-                const contentBuffer = await fs.readFile(realTarget);
-                return contentBuffer.toString('utf-8');
-            };
-
-            try {
-                text = await readContained(projectBase, cleanRel);
-            } catch (primaryErr) {
-                if (process.env.DEBUG_BACKFILL === 'true') {
-                    console.warn(`[Backfill] Primary lookup miss for ${cleanRel}: ${primaryErr.message}`);
-                }
-                text = await readContained(monorepoBase, cleanRel);
-            }
-        } catch (readErr) {
-            if (process.env.DEBUG_BACKFILL === 'true') {
-                console.warn(`[Backfill] Falling back to summary for ${row.file_path}: ${readErr.message}`);
-            }
-            // Fall back to summary if reading file from disk fails
-            text = row.summary || '';
-        }
-        
-        if (text.length < 10) {
-            skipped++;
-            continue;
-        }
-
-        // Use batched /api/embed for single-window files and chunked centroid for multi-window files (up to 30,000 chars)
-        const textToEmbed = text.substring(0, 30000);
-        const contextHeader = formatChunkHeader(row.repo_name, row.file_path);
-        const combinedSingle = contextHeader ? `${contextHeader}${textToEmbed}` : textToEmbed;
-
-        if (combinedSingle.length <= singlePassLimit) {
-            pendingSinglePass.push({ row, inputWithHeader: combinedSingle });
-            if (pendingSinglePass.length >= SINGLE_PASS_BATCH) {
-                await flushSinglePassBatch();
-            }
-            continue;
-        }
 
         await flushSinglePassBatch();
-        const vector = await getChunkedCentroidEmbedding(textToEmbed, PRIORITY.LOW, { contextHeader });
 
-        if (vector && vector.length > 0) {
-            const embeddingStr = `[${vector.join(',')}]`;
-            await pool.query(
-                'UPDATE blobs SET embedding = $1::vector, embed_model = $2 WHERE id = $3',
-                [embeddingStr, activeModel, row.id]
-            );
-            processed++;
-        } else {
-            failed++;
-            if (failed <= 5) console.warn(`Failed to embed: ${row.file_path} (${row.repo_name})`);
+        const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
+        console.log(`\nDone: ${processed} embedded, ${skipped} skipped, ${failed} failed (${totalTime}s)`);
+        
+        // Print fleet health
+        try {
+            const health = ollamaQueue.health();
+            console.log(`Fleet: ${health.map(h => `${h.endpoint.split('//')[1]} (✓${h.successes}/✗${h.failures})`).join(', ')}`);
+        } catch (err) {
+            console.warn(`Fleet health telemetry unavailable: ${err.message}`);
         }
+    } finally {
+        clearInterval(logInterval);
+        await pool.end();
     }
-
-    await flushSinglePassBatch();
-
-    clearInterval(logInterval);
-    const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`\nDone: ${processed} embedded, ${skipped} skipped, ${failed} failed (${totalTime}s)`);
-    
-    // Print fleet health
-    try {
-        const health = ollamaQueue.health();
-        console.log(`Fleet: ${health.map(h => `${h.endpoint.split('//')[1]} (✓${h.successes}/✗${h.failures})`).join(', ')}`);
-    } catch (err) {
-        console.warn(`Fleet health telemetry unavailable: ${err.message}`);
-    }
-
-    await pool.end();
 }
 
 const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));

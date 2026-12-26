@@ -1,7 +1,15 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import './index.css';
 
 const API_BASE = '';  // Use relative URLs — works with Vite proxy in dev and express.static in prod
+
+async function fetchJson(url, signal) {
+  const res = await fetch(url, signal ? { signal } : undefined);
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  return res.json();
+}
 
 export default function App() {
   const [repos, setRepos] = useState([]);
@@ -11,6 +19,7 @@ export default function App() {
   // Tree state
   const [tree, setTree] = useState([]);
   const [treePath, setTreePath] = useState([]); // [{ name, treeId }]
+  const [isLoadingTree, setIsLoadingTree] = useState(false);
   const [activeBlob, setActiveBlob] = useState(null); // { id, name, path, content, size, is_binary }
 
   // Search & Symbols state
@@ -27,15 +36,24 @@ export default function App() {
   const [highlightLine, setHighlightLine] = useState(null);
 
   // Settings & Status
-  const [embedModel, setEmbedModel] = useState('bge-large:latest');
+  const [embedModel, setEmbedModel] = useState('snowflake-arctic-embed2');
   const [error, setError] = useState(null);
+
+  const treeAbortRef = useRef(null);
+  const blobAbortRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      treeAbortRef.current?.abort();
+      blobAbortRef.current?.abort();
+    };
+  }, []);
 
   // Initial load: config + repositories
   useEffect(() => {
     const controller = new AbortController();
 
-    fetch(`${API_BASE}/api/config`, { signal: controller.signal })
-      .then(r => r.json())
+    fetchJson(`${API_BASE}/api/config`, controller.signal)
       .then(d => {
         if (controller.signal.aborted) return;
         if (d.ai?.embedModel) setEmbedModel(d.ai.embedModel);
@@ -45,8 +63,7 @@ export default function App() {
         console.warn('Config fetch error:', err);
       });
 
-    fetch(`${API_BASE}/api/repos`, { signal: controller.signal })
-      .then(r => r.json())
+    fetchJson(`${API_BASE}/api/repos`, controller.signal)
       .then(d => {
         if (controller.signal.aborted) return;
         const list = Array.isArray(d) ? d : [];
@@ -63,14 +80,29 @@ export default function App() {
     return () => controller.abort();
   }, []);
 
-  // Load root tree when activeRepo changes
+  // Load root tree and reset viewer state when activeRepo changes
   useEffect(() => {
-    if (!activeRepo) return undefined;
+    treeAbortRef.current?.abort();
+    blobAbortRef.current?.abort();
+    setActiveBlob(null);
+    setFileSymbols([]);
+    setGraphData(null);
+    setHighlightLine(null);
+
+    if (!activeRepo) {
+      setTree([]);
+      setTreePath([]);
+      setIsLoadingTree(false);
+      return undefined;
+    }
+
     const controller = new AbortController();
+    treeAbortRef.current = controller;
     setTree([]);
     setTreePath([]);
-    fetch(`${API_BASE}/api/repos/${activeRepo.id}/tree`, { signal: controller.signal })
-      .then(r => r.json())
+    setIsLoadingTree(true);
+
+    fetchJson(`${API_BASE}/api/repos/${encodeURIComponent(activeRepo.id)}/tree`, controller.signal)
       .then(d => {
         if (controller.signal.aborted) return;
         setTree(Array.isArray(d) ? d : []);
@@ -78,6 +110,11 @@ export default function App() {
       .catch(err => {
         if (err?.name === 'AbortError' || controller.signal.aborted) return;
         setError(`Failed to load tree: ${err.message}`);
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) {
+          setIsLoadingTree(false);
+        }
       });
 
     return () => controller.abort();
@@ -85,14 +122,28 @@ export default function App() {
 
   const navigateIntoSubtree = async (folderName, treeId) => {
     if (!activeRepo || !treeId) return;
+    treeAbortRef.current?.abort();
+    const controller = new AbortController();
+    treeAbortRef.current = controller;
+    setIsLoadingTree(true);
     try {
-      const res = await fetch(`${API_BASE}/api/repos/${activeRepo.id}/tree/${treeId}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const entries = await res.json();
+      const entries = await fetchJson(
+        `${API_BASE}/api/repos/${encodeURIComponent(activeRepo.id)}/tree/${encodeURIComponent(treeId)}`,
+        controller.signal
+      );
+      if (controller.signal.aborted) return;
       setTree(Array.isArray(entries) ? entries : []);
-      setTreePath(prev => [...prev, { name: folderName, treeId }]);
+      setTreePath(prev => {
+        if (prev.some(p => p.treeId === treeId)) return prev;
+        return [...prev, { name: folderName, treeId }];
+      });
     } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
       setError(`Failed to load directory '${folderName}': ${err.message}`);
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsLoadingTree(false);
+      }
     }
   };
 
@@ -101,26 +152,39 @@ export default function App() {
     const nextPath = targetDepth !== null
       ? treePath.slice(0, targetDepth)
       : treePath.slice(0, -1);
+    treeAbortRef.current?.abort();
+    const controller = new AbortController();
+    treeAbortRef.current = controller;
+    setIsLoadingTree(true);
     try {
+      const repoSeg = encodeURIComponent(activeRepo.id);
       const endpoint = nextPath.length === 0
-        ? `${API_BASE}/api/repos/${activeRepo.id}/tree`
-        : `${API_BASE}/api/repos/${activeRepo.id}/tree/${nextPath[nextPath.length - 1].treeId}`;
-      const res = await fetch(endpoint);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const entries = await res.json();
+        ? `${API_BASE}/api/repos/${repoSeg}/tree`
+        : `${API_BASE}/api/repos/${repoSeg}/tree/${encodeURIComponent(nextPath[nextPath.length - 1].treeId)}`;
+      const entries = await fetchJson(endpoint, controller.signal);
+      if (controller.signal.aborted) return;
       setTree(Array.isArray(entries) ? entries : []);
       setTreePath(nextPath);
     } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return;
       setError(`Failed to navigate directory: ${err.message}`);
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsLoadingTree(false);
+      }
     }
   };
 
   // Load blob content and related graph/symbols
   const loadBlob = async (blobId, fileName, filePath, targetRepoId = null) => {
+    blobAbortRef.current?.abort();
+    const controller = new AbortController();
+    blobAbortRef.current = controller;
+    const encodedBlobId = encodeURIComponent(blobId);
+
     try {
-      const res = await fetch(`${API_BASE}/api/blobs/${blobId}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
+      const data = await fetchJson(`${API_BASE}/api/blobs/${encodedBlobId}`, controller.signal);
+      if (controller.signal.aborted) return false;
       const resolvedPath = filePath || data.file_path || '';
       setActiveBlob({
         id: data.id,
@@ -132,22 +196,42 @@ export default function App() {
       });
 
       // Fetch symbols for this blob
-      fetch(`${API_BASE}/api/blobs/${blobId}/symbols`)
-        .then(r => r.json())
-        .then(syms => setFileSymbols(Array.isArray(syms) ? syms : []))
-        .catch(() => setFileSymbols([]));
+      fetchJson(`${API_BASE}/api/blobs/${encodedBlobId}/symbols`, controller.signal)
+        .then(syms => {
+          if (controller.signal.aborted) return;
+          setFileSymbols(Array.isArray(syms) ? syms : []);
+        })
+        .catch(err => {
+          if (err?.name === 'AbortError' || controller.signal.aborted) return;
+          setFileSymbols([]);
+        });
 
       // Fetch dependency graph for this file
       const effectiveRepoId = targetRepoId || activeRepo?.id;
       if (effectiveRepoId && resolvedPath) {
         const pathParam = encodeURIComponent(resolvedPath);
-        fetch(`${API_BASE}/api/graph?file=${pathParam}&repo=${effectiveRepoId}`)
-          .then(r => r.json())
-          .then(g => setGraphData(g))
-          .catch(() => setGraphData(null));
+        const repoParam = encodeURIComponent(effectiveRepoId);
+        fetchJson(`${API_BASE}/api/graph?file=${pathParam}&repo=${repoParam}`, controller.signal)
+          .then(g => {
+            if (controller.signal.aborted) return;
+            if (g && Array.isArray(g.imports) && Array.isArray(g.dependents)) {
+              setGraphData(g);
+            } else {
+              setGraphData(null);
+            }
+          })
+          .catch(err => {
+            if (err?.name === 'AbortError' || controller.signal.aborted) return;
+            setGraphData(null);
+          });
+      } else {
+        setGraphData(null);
       }
+      return true;
     } catch (err) {
+      if (err?.name === 'AbortError' || controller.signal.aborted) return false;
       setError(`Failed to load blob: ${err.message}`);
+      return false;
     }
   };
 
@@ -168,25 +252,23 @@ export default function App() {
         return;
       }
       setIsSearching(true);
-      const repoParam = activeRepo ? `&repo=${activeRepo.id}` : '';
+      const repoParam = activeRepo ? `&repo=${encodeURIComponent(activeRepo.id)}` : '';
       const encodedQ = encodeURIComponent(searchQuery.trim());
 
       try {
         if (sidebarMode === 'symbols') {
-          const typeParam = symbolTypeFilter ? `&type=${symbolTypeFilter}` : '';
-          const res = await fetch(
+          const typeParam = symbolTypeFilter ? `&type=${encodeURIComponent(symbolTypeFilter)}` : '';
+          const data = await fetchJson(
             `${API_BASE}/api/symbols?q=${encodedQ}${repoParam}${typeParam}&limit=25`,
-            { signal: controller.signal }
+            controller.signal
           );
-          const data = await res.json();
           if (controller.signal.aborted) return;
           setSymbolResults(Array.isArray(data) ? data : []);
         } else if (sidebarMode === 'search') {
-          const res = await fetch(
+          const data = await fetchJson(
             `${API_BASE}/api/search?q=${encodedQ}${repoParam}&limit=20`,
-            { signal: controller.signal }
+            controller.signal
           );
-          const data = await res.json();
           if (controller.signal.aborted) return;
           setSearchResults(Array.isArray(data) ? data : []);
         }
@@ -208,17 +290,21 @@ export default function App() {
 
   const handleSymbolClick = async (sym) => {
     if (sym.blob_id) {
-      await loadBlob(sym.blob_id, sym.file_path?.split('/').pop(), sym.file_path, sym.repository_id);
-      setHighlightLine(sym.start_line);
-      setActiveTab('code');
+      const ok = await loadBlob(sym.blob_id, sym.file_path?.split('/').pop(), sym.file_path, sym.repository_id);
+      if (ok) {
+        setHighlightLine(sym.start_line);
+        setActiveTab('code');
+      }
     }
   };
 
   const handleSearchResultClick = async (item) => {
     if (item.id) {
-      await loadBlob(item.id, item.file_name, item.file_path, item.repository_id);
-      setHighlightLine(null);
-      setActiveTab('code');
+      const ok = await loadBlob(item.id, item.file_name, item.file_path, item.repository_id);
+      if (ok) {
+        setHighlightLine(null);
+        setActiveTab('code');
+      }
     }
   };
 
@@ -347,7 +433,9 @@ export default function App() {
                       <span className="file-name">.. (up one level)</span>
                     </li>
                   )}
-                  {tree.length === 0 ? (
+                  {isLoadingTree ? (
+                    <li className="empty-item">Loading directory...</li>
+                  ) : tree.length === 0 ? (
                     <li className="empty-item">No entries found</li>
                   ) : (
                     tree.map((item, idx) => {
@@ -418,7 +506,7 @@ export default function App() {
                       <li key={item.id} className="search-item" onClick={() => handleSearchResultClick(item)}>
                         <div className="search-item-header">
                           <span className="result-name">{item.file_name || item.id.substring(0, 10)}</span>
-                          {item.similarity && (
+                          {Number(item.similarity) > 0 && (
                             <span className="result-score">
                               {(Number(item.similarity) * 100).toFixed(1)}% match
                             </span>
@@ -451,7 +539,7 @@ export default function App() {
               className={`main-tab ${activeTab === 'graph' ? 'active' : ''}`}
               onClick={() => setActiveTab('graph')}
             >
-              🕸️ Dependency Graph {graphData ? `(${graphData.dependents.length + graphData.imports.length})` : ''}
+              🕸️ Dependency Graph {graphData ? `(${(graphData.dependents?.length || 0) + (graphData.imports?.length || 0)})` : ''}
             </button>
             <button 
               className={`main-tab ${activeTab === 'symbols' ? 'active' : ''}`}
@@ -516,10 +604,10 @@ export default function App() {
                     <div className="graph-card">
                       <div className="graph-card-header">
                         <span>➡️ Outbound Imports</span>
-                        <span className="card-badge">{graphData.imports.length}</span>
+                        <span className="card-badge">{graphData.imports?.length || 0}</span>
                       </div>
                       <div className="graph-card-body">
-                        {graphData.imports.length === 0 ? (
+                        {!graphData.imports || graphData.imports.length === 0 ? (
                           <div className="empty-graph-note">No external imports found.</div>
                         ) : (
                           <ul className="graph-list">
@@ -540,10 +628,10 @@ export default function App() {
                     <div className="graph-card">
                       <div className="graph-card-header">
                         <span>⬅️ Inbound Callers</span>
-                        <span className="card-badge">{graphData.dependents.length}</span>
+                        <span className="card-badge">{graphData.dependents?.length || 0}</span>
                       </div>
                       <div className="graph-card-body">
-                        {graphData.dependents.length === 0 ? (
+                        {!graphData.dependents || graphData.dependents.length === 0 ? (
                           <div className="empty-graph-note">No files depend on this file yet.</div>
                         ) : (
                           <ul className="graph-list">
