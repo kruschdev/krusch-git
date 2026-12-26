@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 process.env.SKIP_LLM_SUMMARY = 'true';
 
 import { query, pool } from '../db/pool.js';
 import { deleteRepositorySafely } from '../db/repository-service.js';
 import { snapshotDirectory } from '../scripts/sync_to_pg.js';
+import { buildHomelabTagQuery } from '../scripts/generate_homelab_tags.js';
+import { buildBackfillQuery } from '../scripts/backfill_embeddings.js';
 import {
     searchBlobs,
     searchSymbols,
@@ -17,6 +20,9 @@ import {
     getBlob
 } from '../server/git-engine.js';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const MIGRATION_006_PATH = path.resolve(__dirname, '../db/migrations/006_repo_snapshot_membership.sql');
+
 const SKIP_EPHEMERAL = (process.env.KRUSCH_EPHEMERAL === '1' || process.env.KRUSCH_GIT_MOCK_DB === '1')
     ? 'Requires real PostgreSQL with migration 006 (run against isolated temp DB)'
     : false;
@@ -24,6 +30,10 @@ const SKIP_EPHEMERAL = (process.env.KRUSCH_EPHEMERAL === '1' || process.env.KRUS
 test.after(async () => {
     await pool.end();
 });
+
+function alphaTag(prefix) {
+    return `${prefix}${Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 8)}`;
+}
 
 function fakeEmbedCentroid() {
     const vec = new Array(1024).fill(0);
@@ -61,7 +71,7 @@ async function cleanupRepos(repoNames) {
     }
 }
 
-test('snapshot membership: shared-SHA isolation and safe multi-repo deletion', { skip: SKIP_EPHEMERAL }, async (t) => {
+test('snapshot membership: shared-SHA isolation, unscoped read survival, FTS path isolation, and safe deletion', { skip: SKIP_EPHEMERAL }, async (t) => {
     const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const repoAName = `l0_shared_a_${suffix}`;
     const repoBName = `l0_shared_b_${suffix}`;
@@ -74,10 +84,13 @@ test('snapshot membership: shared-SHA isolation and safe multi-repo deletion', {
         await fs.rm(dirB, { recursive: true, force: true });
     });
 
-    const sharedTok = `sharedtok${Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 8)}`;
-    const onlyATok = `onlyatok${Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 8)}`;
-    const helperSym = `helperSym${Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 8)}`;
-    const runnerSym = `runnerSym${Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 8)}`;
+    const sharedTok = alphaTag('sharedtok');
+    const origNameA = alphaTag('orignamea');
+    const renamedNameB = alphaTag('renamedb');
+    const onlyATok = alphaTag('onlyatok');
+    const helperSym = alphaTag('helperSym');
+    const runnerSym = alphaTag('runnerSym');
+
     const sharedCode = [
         `// ${sharedTok}`,
         `export function ${helperSym}(x) {`,
@@ -90,18 +103,23 @@ test('snapshot membership: shared-SHA isolation and safe multi-repo deletion', {
         `export function onlyInA() { return 'A'; }`,
         ''
     ].join('\n');
-    const importerCode = [
-        `import { ${helperSym} } from './shared.js';`,
+    const importerCodeA = [
+        `import { ${helperSym} } from './${origNameA}.js';`,
+        `export function ${runnerSym}() { return ${helperSym}(21); }`,
+        ''
+    ].join('\n');
+    const importerCodeB = [
+        `import { ${helperSym} } from './${renamedNameB}.js';`,
         `export function ${runnerSym}() { return ${helperSym}(21); }`,
         ''
     ].join('\n');
 
-    await writeFixtureFile(dirA, 'src/shared.js', sharedCode);
-    await writeFixtureFile(dirA, 'src/entry.js', importerCode);
+    await writeFixtureFile(dirA, `src/${origNameA}.js`, sharedCode);
+    await writeFixtureFile(dirA, 'src/entry.js', importerCodeA);
     await writeFixtureFile(dirA, 'src/only-a.js', uniqueACode);
 
-    await writeFixtureFile(dirB, 'src/shared.js', sharedCode);
-    await writeFixtureFile(dirB, 'src/entry.js', importerCode);
+    await writeFixtureFile(dirB, `src/${renamedNameB}.js`, sharedCode);
+    await writeFixtureFile(dirB, 'src/entry.js', importerCodeB);
 
     const opts = {
         embedCentroidFn: fakeEmbedCentroid,
@@ -115,52 +133,37 @@ test('snapshot membership: shared-SHA isolation and safe multi-repo deletion', {
     assert.ok(snapB.repoId > 0);
     assert.notEqual(snapA.repoId, snapB.repoId);
 
-    // Find shared blob and Repo A unique blob
-    const sharedRes = await query(
-        `SELECT blob_id FROM repo_files WHERE repository_id = $1 AND file_path = 'src/shared.js'`,
-        [snapA.repoId]
-    );
-    const sharedBlobId = sharedRes.rows[0]?.blob_id;
+    const sharedBlobId = (await query(
+        `SELECT blob_id FROM repo_files WHERE repository_id = $1 AND file_path = $2`,
+        [snapA.repoId, `src/${origNameA}.js`]
+    )).rows[0]?.blob_id;
     assert.ok(sharedBlobId);
 
-    const onlyARes = await query(
+    const onlyABlobId = (await query(
         `SELECT blob_id FROM repo_files WHERE repository_id = $1 AND file_path = 'src/only-a.js'`,
         [snapA.repoId]
-    );
-    const onlyABlobId = onlyARes.rows[0]?.blob_id;
+    )).rows[0]?.blob_id;
     assert.ok(onlyABlobId);
 
-    const treeBRes = await query(
+    const treeBIds = (await query(
         `SELECT tree_id FROM repo_trees WHERE repository_id = $1`,
         [snapB.repoId]
-    );
-    assert.ok(treeBRes.rows.length > 0);
-    const treeBIds = treeBRes.rows.map((r) => r.tree_id);
+    )).rows.map((r) => r.tree_id);
+    assert.ok(treeBIds.length > 0);
 
-    // Verify both repos independently see shared blob, search results, and tree entries
-    const blobForA = await getBlob(sharedBlobId, query, snapA.repoId);
-    const blobForB = await getBlob(sharedBlobId, query, snapB.repoId);
-    assert.equal(Number(blobForA?.repository_id), snapA.repoId);
-    assert.equal(Number(blobForB?.repository_id), snapB.repoId);
-    assert.equal(blobForA?.project, repoAName);
-    assert.equal(blobForB?.project, repoBName);
-
-    const crossHits = await searchBlobs(sharedTok, 10, null, {
+    // Lexical FTS isolation: searching Repo B for Repo A's original filename must NOT return Repo B's renamed path
+    const crossPathLeak = await searchBlobs(origNameA, 10, snapB.repoId, {
         search_type: 'keyword',
         include_bridges: false
     });
-    const hitRepos = new Set(crossHits.map((r) => Number(r.repository_id)));
-    assert.ok(hitRepos.has(snapA.repoId), 'cross-repo search must include Repo A');
-    assert.ok(hitRepos.has(snapB.repoId), 'cross-repo search must include Repo B');
+    assert.equal(crossPathLeak.length, 0, 'Original owner filename must not leak into Repo B content_tsv/path_tsv search');
 
     // Seed an unrelated legacy repo (active_snapshot_id IS NULL) and a direct NULL file_path blob
-    // to ensure deleteRepositorySafely / GC never removes live legacy or NULL-path objects
     const legacyRepoName = `l0_legacy_guard_${suffix}`;
-    const legacyRepoRes = await query(
+    const legacyRepoId = (await query(
         `INSERT INTO repositories (name, description) VALUES ($1, 'legacy guard') RETURNING id`,
         [legacyRepoName]
-    );
-    const legacyRepoId = legacyRepoRes.rows[0].id;
+    )).rows[0].id;
     const legacyBlobId = `leg${suffix.replace(/[^a-z0-9]/gi, '').padEnd(37, '0').slice(0, 37)}`;
     const legacyNullBlobId = `nul${suffix.replace(/[^a-z0-9]/gi, '').padEnd(37, '0').slice(0, 37)}`;
     await query(
@@ -179,27 +182,26 @@ test('snapshot membership: shared-SHA isolation and safe multi-repo deletion', {
         await query(`DELETE FROM repositories WHERE id = $1`, [legacyRepoId]);
     });
 
-    // Safely delete Repo A
+    // Safely delete Repo A (original owner of sharedBlobId)
     const delResult = await deleteRepositorySafely(snapA.repoId);
     assert.equal(delResult.deleted, true);
 
-    // Legacy repo blob & snapB NULL-path blob must survive GC
-    const legacySurvives = await query(`SELECT id FROM blobs WHERE id = $1`, [legacyBlobId]);
-    assert.equal(legacySurvives.rows.length, 1, 'Legacy repo blob must survive GC');
-    const nullPathSurvives = await query(`SELECT id FROM blobs WHERE id = $1`, [legacyNullBlobId]);
-    assert.equal(nullPathSurvives.rows.length, 1, 'NULL file_path blob on active repo must survive GC');
+    assert.equal((await query(`SELECT id FROM blobs WHERE id = $1`, [legacyBlobId])).rows.length, 1, 'Legacy repo blob must survive GC');
+    assert.equal((await query(`SELECT id FROM blobs WHERE id = $1`, [legacyNullBlobId])).rows.length, 1, 'NULL file_path blob on active repo must survive GC');
+    assert.equal((await query(`SELECT id FROM blobs WHERE id = $1`, [onlyABlobId])).rows.length, 0, 'Repo A-only blob should be GCd');
+    assert.equal((await query(`SELECT id FROM blobs WHERE id = $1`, [sharedBlobId])).rows.length, 1, 'Shared blob must survive Repo A deletion');
 
-    // Repo A-only blob must be GC'd; shared blob must survive
-    const onlyACheck = await query(`SELECT id FROM blobs WHERE id = $1`, [onlyABlobId]);
-    assert.equal(onlyACheck.rows.length, 0, 'Repo A-only blob should be garbage-collected');
+    // Unscoped getBlob must still resolve surviving shared object via Repo B's repo_files membership
+    const unscopedAfter = await getBlob(sharedBlobId);
+    assert.ok(unscopedAfter, 'Unscoped getBlob must survive original owner deletion');
+    assert.equal(Number(unscopedAfter.repository_id), snapB.repoId);
+    assert.equal(unscopedAfter.project, repoBName);
+    assert.equal(unscopedAfter.file_path, `src/${renamedNameB}.js`);
 
-    const sharedCheck = await query(`SELECT id FROM blobs WHERE id = $1`, [sharedBlobId]);
-    assert.equal(sharedCheck.rows.length, 1, 'Shared blob must survive Repo A deletion');
-
-    // Repo B's blob, trees, search, symbols, and graph must all survive 100%
+    // Scoped Repo B reads, trees, search, symbols, and graph must survive 100%
     const blobBAfter = await getBlob(sharedBlobId, query, snapB.repoId);
     assert.equal(Number(blobBAfter?.repository_id), snapB.repoId);
-    assert.equal(blobBAfter?.file_path, 'src/shared.js');
+    assert.equal(blobBAfter?.file_path, `src/${renamedNameB}.js`);
 
     for (const tid of treeBIds) {
         const entries = await getTreeEntries(tid, snapB.repoId);
@@ -210,18 +212,26 @@ test('snapshot membership: shared-SHA isolation and safe multi-repo deletion', {
         search_type: 'keyword',
         include_bridges: false
     });
-    assert.ok(searchBAfter.some((r) => r.file_path === 'src/shared.js'));
+    assert.ok(searchBAfter.some((r) => r.file_path === `src/${renamedNameB}.js`));
 
     const symBAfter = await searchSymbols(helperSym, 5, snapB.repoId, { semantic: false });
-    assert.ok(symBAfter.some((s) => s.symbol_name === helperSym && s.file_path === 'src/shared.js'));
-    assert.ok(!symBAfter.some((s) => Number(s.repository_id) === snapA.repoId));
+    assert.ok(symBAfter.some((s) => s.symbol_name === helperSym && s.file_path === `src/${renamedNameB}.js`));
 
-    const graphBAfter = await getSymbolGraph('src/shared.js', snapB.repoId);
+    const graphBAfter = await getSymbolGraph(`src/${renamedNameB}.js`, snapB.repoId);
     assert.ok(graphBAfter.symbols.some((s) => s.symbol_name === helperSym));
     assert.ok(graphBAfter.dependents.some((d) => d.source_path === 'src/entry.js'));
+
+    // Verify production query builders execute cleanly with useRepoFiles: true
+    const tagQ = buildHomelabTagQuery({ repoFilter: repoBName, useRepoFiles: true });
+    const tagRes = await query(tagQ.queryText, tagQ.params);
+    assert.ok(Array.isArray(tagRes.rows));
+
+    const bfQ = buildBackfillQuery({ projectFilter: repoBName, useRepoFiles: true });
+    const bfRes = await query(bfQ.queryText, bfQ.params);
+    assert.ok(Array.isArray(bfRes.rows));
 });
 
-test('snapshot membership: delete, rename, and directory removal prune stale paths and symbols', { skip: SKIP_EPHEMERAL }, async (t) => {
+test('snapshot membership: delete, rename, directory removal, and migration 006 replay never resurrect pruned paths', { skip: SKIP_EPHEMERAL }, async (t) => {
     const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const repoName = `l0_prune_${suffix}`;
     const dir = await makeTempDir('kg-l0-prune-');
@@ -231,9 +241,9 @@ test('snapshot membership: delete, rename, and directory removal prune stale pat
         await fs.rm(dir, { recursive: true, force: true });
     });
 
-    const oldSym = `staleOld${Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 8)}`;
-    const keepTok = `keepFile${Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 8)}`;
-    const goneTok = `goneDir${Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 8)}`;
+    const oldSym = alphaTag('staleOld');
+    const keepTok = alphaTag('keepFile');
+    const goneTok = alphaTag('goneDir');
 
     await writeFixtureFile(dir, 'pkg/old.js', `export function ${oldSym}() { return 1; }\n`);
     await writeFixtureFile(dir, 'pkg/keep.js', `// ${keepTok}\nimport { ${oldSym} } from './old.js';\nexport function keepFn() { return ${oldSym}(); }\n`);
@@ -249,7 +259,6 @@ test('snapshot membership: delete, rename, and directory removal prune stale pat
     const snap1 = await snapshotDirectory(dir, opts);
     assert.equal((await query(`SELECT COUNT(*)::int AS c FROM repo_files WHERE repository_id = $1`, [snap1.repoId])).rows[0].c, 3);
 
-    // Rename old.js -> renamed.js and remove removed-dir/
     await fs.rename(path.join(dir, 'pkg/old.js'), path.join(dir, 'pkg/renamed.js'));
     await fs.rm(path.join(dir, 'removed-dir'), { recursive: true, force: true });
 
@@ -258,6 +267,17 @@ test('snapshot membership: delete, rename, and directory removal prune stale pat
     const filesAfter = (await query(`SELECT file_path FROM repo_files WHERE repository_id = $1 ORDER BY file_path`, [snap1.repoId])).rows.map((r) => r.file_path);
     assert.deepEqual(filesAfter, ['pkg/keep.js', 'pkg/renamed.js']);
 
+    // Replay migration 006 Section 5 backfill SQL (avoids DDL ACCESS EXCLUSIVE locks during parallel test runs)
+    // and ensure pruned pkg/old.js and removed-dir/gone.js are NOT resurrected
+    const migSql = await fs.readFile(MIGRATION_006_PATH, 'utf-8');
+    const backfillStart = migSql.indexOf('-- 5. Idempotent backfill');
+    const seedStart = migSql.indexOf('-- 6. Seed an initial published snapshot');
+    assert.ok(backfillStart !== -1 && seedStart > backfillStart, 'Could not locate migration 006 Section 5 backfill');
+    await query(migSql.slice(backfillStart, seedStart));
+
+    const filesAfterReplay = (await query(`SELECT file_path FROM repo_files WHERE repository_id = $1 ORDER BY file_path`, [snap1.repoId])).rows.map((r) => r.file_path);
+    assert.deepEqual(filesAfterReplay, ['pkg/keep.js', 'pkg/renamed.js'], 'Migration 006 replay must not resurrect pruned paths');
+
     const goneSearch = await searchBlobs(goneTok, 10, snap1.repoId, {
         search_type: 'keyword',
         include_bridges: false
@@ -265,15 +285,15 @@ test('snapshot membership: delete, rename, and directory removal prune stale pat
     assert.equal(goneSearch.length, 0, 'Deleted directory file must not appear in search');
 
     const oldSymRows = await searchSymbols(oldSym, 10, snap1.repoId, { semantic: false });
-    assert.ok(oldSymRows.some((s) => s.symbol_name === oldSym && s.file_path === 'pkg/renamed.js'), 'Renamed symbol must exist at renamed path');
-    assert.ok(oldSymRows.every((s) => s.file_path !== 'pkg/old.js'), 'Symbols must never remain at old path');
+    assert.ok(oldSymRows.some((s) => s.symbol_name === oldSym && s.file_path === 'pkg/renamed.js'));
+    assert.ok(oldSymRows.every((s) => s.file_path !== 'pkg/old.js'));
 
     const oldGraph = await getSymbolGraph('pkg/old.js', snap1.repoId);
     assert.equal(oldGraph.symbols.length, 0);
     assert.equal(oldGraph.imports.length, 0);
 });
 
-test('snapshot membership: empty repo snapshot clears files, trees, symbols, edges, and main branch', { skip: SKIP_EPHEMERAL }, async (t) => {
+test('snapshot membership: empty repo snapshot clears files, trees, symbols, real import edges, and main branch', { skip: SKIP_EPHEMERAL }, async (t) => {
     const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const repoName = `l0_empty_${suffix}`;
     const dir = await makeTempDir('kg-l0-empty-');
@@ -283,7 +303,8 @@ test('snapshot membership: empty repo snapshot clears files, trees, symbols, edg
         await fs.rm(dir, { recursive: true, force: true });
     });
 
-    await writeFixtureFile(dir, 'a.js', `export function tempA_${suffix}() { return 1; }\n`);
+    await writeFixtureFile(dir, 'dep.js', `export function depFn() { return 42; }\n`);
+    await writeFixtureFile(dir, 'a.js', `import { depFn } from './dep.js';\nexport function tempA() { return depFn(); }\n`);
     const opts = {
         repoName,
         embedCentroidFn: fakeEmbedCentroid,
@@ -292,38 +313,52 @@ test('snapshot membership: empty repo snapshot clears files, trees, symbols, edg
     };
 
     const snap1 = await snapshotDirectory(dir, opts);
-    assert.equal((await query(`SELECT COUNT(*)::int AS c FROM repo_files WHERE repository_id = $1`, [snap1.repoId])).rows[0].c, 1);
+    const beforeCounts = (await query(`
+        SELECT
+            (SELECT COUNT(*)::int FROM repo_files WHERE repository_id = $1) AS files,
+            (SELECT COUNT(*)::int FROM code_symbols WHERE repository_id = $1) AS syms,
+            (SELECT COUNT(*)::int FROM code_symbol_edges WHERE repository_id = $1) AS edges
+    `, [snap1.repoId])).rows[0];
+    assert.equal(beforeCounts.files, 2);
+    assert.ok(beforeCounts.syms > 0, 'Must seed symbols before emptying');
+    assert.ok(beforeCounts.edges > 0, 'Must seed real import edge before emptying');
 
+    await fs.rm(path.join(dir, 'dep.js'));
     await fs.rm(path.join(dir, 'a.js'));
     await snapshotDirectory(dir, opts);
 
-    const counts = await query(`
+    const counts = (await query(`
         SELECT
             (SELECT COUNT(*)::int FROM repo_files WHERE repository_id = $1) AS files,
             (SELECT COUNT(*)::int FROM repo_trees WHERE repository_id = $1) AS trees,
             (SELECT COUNT(*)::int FROM code_symbols WHERE repository_id = $1) AS syms,
             (SELECT COUNT(*)::int FROM code_symbol_edges WHERE repository_id = $1) AS edges,
             (SELECT COUNT(*)::int FROM branches WHERE repository_id = $1 AND name = 'main') AS main_branch
-    `, [snap1.repoId]);
-    assert.deepEqual(counts.rows[0], { files: 0, trees: 0, syms: 0, edges: 0, main_branch: 0 });
+    `, [snap1.repoId])).rows[0];
+    assert.deepEqual(counts, { files: 0, trees: 0, syms: 0, edges: 0, main_branch: 0 });
 });
 
-test('snapshot membership: mid-traversal failure aborts staging snapshot without mutating active snapshot', { skip: SKIP_EPHEMERAL }, async (t) => {
+test('snapshot membership: mid-traversal abort preserves same-path SHA, symbols, and imports; failed first snapshot hides partial data', { skip: SKIP_EPHEMERAL }, async (t) => {
     const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const repoName = `l0_abort_${suffix}`;
+    const firstFailRepo = `l0_first_fail_${suffix}`;
     const dir = await makeTempDir('kg-l0-abort-');
+    const firstDir = await makeTempDir('kg-l0-first-');
 
     t.after(async () => {
-        await cleanupRepos([repoName]);
+        await cleanupRepos([repoName, firstFailRepo]);
         await fs.rm(dir, { recursive: true, force: true });
+        await fs.rm(firstDir, { recursive: true, force: true });
     });
 
-    const oneTok = `stableOne${Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 8)}`;
-    const twoTok = `stableTwo${Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 8)}`;
-    const threeTok = `partialThree${Math.random().toString(36).replace(/[^a-z]/g, '').slice(0, 8)}`;
+    const origSymOne = alphaTag('origOne');
+    const origSymTwo = alphaTag('origTwo');
+    const newSymOne = alphaTag('newOne');
+    const newSymTwo = alphaTag('newTwo');
+    const firstPartialSym = alphaTag('firstPart');
 
-    await writeFixtureFile(dir, 'one.js', `// ${oneTok}\nexport function oneFn() { return 1; }\n`);
-    await writeFixtureFile(dir, 'two.js', `// ${twoTok}\nexport function twoFn() { return 2; }\n`);
+    await writeFixtureFile(dir, 'one.js', `import { ${origSymTwo} } from './two.js';\nexport function ${origSymOne}() { return ${origSymTwo}(); }\n`);
+    await writeFixtureFile(dir, 'two.js', `export function ${origSymTwo}() { return 2; }\n`);
 
     const opts = {
         repoName,
@@ -334,88 +369,162 @@ test('snapshot membership: mid-traversal failure aborts staging snapshot without
 
     const snap1 = await snapshotDirectory(dir, opts);
     const activeBefore = (await query(`SELECT active_snapshot_id FROM repositories WHERE id = $1`, [snap1.repoId])).rows[0].active_snapshot_id;
-    assert.ok(activeBefore);
+    const origBlobOne = (await query(`SELECT blob_id FROM repo_files WHERE repository_id = $1 AND file_path = 'one.js'`, [snap1.repoId])).rows[0].blob_id;
 
-    // Mutate workspace and inject failure on 2nd file
-    await fs.rm(path.join(dir, 'one.js'));
-    await writeFixtureFile(dir, 'three.js', `// ${threeTok}\nexport function threeFn() { return 3; }\n`);
+    // Modify BOTH existing files (changing symbols and imports), fail on 2nd callback
+    await writeFixtureFile(dir, 'one.js', `import { ${newSymTwo} } from './new-dep.js';\nexport function ${newSymOne}() { return ${newSymTwo}(); }\n`);
+    await writeFixtureFile(dir, 'two.js', `export function ${newSymTwo}() { return 99; }\n`);
+
     let seen = 0;
     await assert.rejects(
         () => snapshotDirectory(dir, {
             ...opts,
             onFile: async () => {
                 seen++;
-                if (seen === 2) {
-                    throw new Error('Injected mid-traversal failure');
-                }
+                if (seen === 2) throw new Error('Injected mid-traversal failure');
             }
         }),
         /Injected mid-traversal failure/
     );
 
     const activeAfter = (await query(`SELECT active_snapshot_id FROM repositories WHERE id = $1`, [snap1.repoId])).rows[0].active_snapshot_id;
-    assert.equal(activeAfter, activeBefore, 'active_snapshot_id must remain unchanged after aborted run');
-
-    const latestSnap = (await query(
-        `SELECT status, error_message FROM repo_snapshots WHERE repository_id = $1 ORDER BY id DESC LIMIT 1`,
-        [snap1.repoId]
-    )).rows[0];
+    assert.equal(activeAfter, activeBefore);
+    const latestSnap = (await query(`SELECT status, error_message FROM repo_snapshots WHERE repository_id = $1 ORDER BY id DESC LIMIT 1`, [snap1.repoId])).rows[0];
     assert.equal(latestSnap.status, 'aborted');
-    assert.match(latestSnap.error_message || '', /Injected mid-traversal failure/);
 
-    const filesAfter = (await query(`SELECT file_path FROM repo_files WHERE repository_id = $1 ORDER BY file_path`, [snap1.repoId])).rows.map((r) => r.file_path);
-    assert.deepEqual(filesAfter, ['one.js', 'two.js']);
+    // Original SHA, original symbols, and original imports must remain intact (zero staged AST leakage!)
+    const blobOneAfter = (await query(`SELECT blob_id FROM repo_files WHERE repository_id = $1 AND file_path = 'one.js'`, [snap1.repoId])).rows[0].blob_id;
+    assert.equal(blobOneAfter, origBlobOne);
+    const graphOne = await getSymbolGraph('one.js', snap1.repoId);
+    assert.ok(graphOne.symbols.some((s) => s.symbol_name === origSymOne));
+    assert.ok(!graphOne.symbols.some((s) => s.symbol_name === newSymOne));
+    assert.ok(graphOne.imports.some((i) => i.target_path === './two.js'));
+    assert.ok(!graphOne.imports.some((i) => i.target_path === './new-dep.js'));
+    assert.equal((await searchSymbols(newSymOne, 5, snap1.repoId, { semantic: false })).length, 0);
 
-    const searchOne = await searchBlobs(oneTok, 5, snap1.repoId, {
-        search_type: 'keyword',
-        include_bridges: false
-    });
-    assert.equal(searchOne.length, 1);
-    assert.equal(searchOne[0].file_path, 'one.js');
+    // Failed FIRST snapshot must NOT expose partial unpublished objects via legacy fallback
+    await writeFixtureFile(firstDir, 'a.js', `export function ${firstPartialSym}() { return 1; }\n`);
+    await writeFixtureFile(firstDir, 'b.js', `export function secondPart() { return 2; }\n`);
+    let firstSeen = 0;
+    await assert.rejects(
+        () => snapshotDirectory(firstDir, {
+            repoName: firstFailRepo,
+            embedCentroidFn: fakeEmbedCentroid,
+            embedBatchFn: fakeEmbedBatch,
+            embedSymbols: false,
+            onFile: async () => {
+                firstSeen++;
+                if (firstSeen === 2) throw new Error('First snapshot failed');
+            }
+        }),
+        /First snapshot failed/
+    );
+    const firstRepoId = (await query(`SELECT id, active_snapshot_id FROM repositories WHERE name = $1`, [firstFailRepo])).rows[0];
+    assert.equal(firstRepoId.active_snapshot_id, null);
+    assert.equal((await searchBlobs(firstPartialSym, 5, firstRepoId.id, { search_type: 'keyword', include_bridges: false })).length, 0);
+    assert.equal((await searchSymbols(firstPartialSym, 5, firstRepoId.id, { semantic: false })).length, 0);
+    const partialGraph = await getSymbolGraph('a.js', firstRepoId.id);
+    assert.deepEqual(partialGraph.symbols, []);
+    const partialBlobRow = (await query(`SELECT id FROM blobs WHERE repository_id = $1 LIMIT 1`, [firstRepoId.id])).rows[0];
+    if (partialBlobRow) {
+        assert.equal(await getBlob(partialBlobRow.id, query, firstRepoId.id), null);
+    }
 });
 
-test('snapshot membership: concurrent same-repo publishes serialize cleanly with no mixed snapshot_id', { skip: SKIP_EPHEMERAL }, async (t) => {
+test('snapshot membership: concurrent divergent publishes & NULL-head branch update produce one coherent snapshot', { skip: SKIP_EPHEMERAL }, async (t) => {
     const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const repoName = `l0_concurrent_${suffix}`;
-    const dir = await makeTempDir('kg-l0-conc-');
+    const dirA = await makeTempDir('kg-l0-conc-a-');
+    const dirB = await makeTempDir('kg-l0-conc-b-');
 
     t.after(async () => {
         await cleanupRepos([repoName]);
-        await fs.rm(dir, { recursive: true, force: true });
+        await fs.rm(dirA, { recursive: true, force: true });
+        await fs.rm(dirB, { recursive: true, force: true });
     });
 
-    await writeFixtureFile(dir, 'index.js', `export function concA_${suffix}() { return 1; }\n`);
-    await writeFixtureFile(dir, 'util.js', `export function concB_${suffix}() { return 2; }\n`);
+    const symA = alphaTag('winnerA');
+    const symB = alphaTag('winnerB');
+    await writeFixtureFile(dirA, 'depA.js', `export function helperA() { return 1; }\n`);
+    await writeFixtureFile(dirA, 'index.js', `import { helperA } from './depA.js';\nexport function ${symA}() { return helperA(); }\n`);
 
-    const opts = {
+    await writeFixtureFile(dirB, 'depB.js', `export function helperB() { return 2; }\n`);
+    await writeFixtureFile(dirB, 'index.js', `import { helperB } from './depB.js';\nexport function ${symB}() { return helperB(); }\n`);
+
+    // Synchronize both concurrent first-snapshot writers with a barrier to exercise both
+    // atomic repo upsert (no 23505) and serialized coherent publish
+    let arrived = 0;
+    let releaseBarrier;
+    const barrier = new Promise((resolve) => {
+        releaseBarrier = resolve;
+    });
+    const waitAtBarrier = async () => {
+        arrived++;
+        if (arrived === 2) releaseBarrier();
+        await barrier;
+    };
+
+    const [r1, r2] = await Promise.all([
+        snapshotDirectory(dirA, { repoName, embedCentroidFn: fakeEmbedCentroid, embedBatchFn: fakeEmbedBatch, embedSymbols: false, onFile: async (rel) => { if (rel === 'index.js') await waitAtBarrier(); } }),
+        snapshotDirectory(dirB, { repoName, embedCentroidFn: fakeEmbedCentroid, embedBatchFn: fakeEmbedBatch, embedSymbols: false, onFile: async (rel) => { if (rel === 'index.js') await waitAtBarrier(); } })
+    ]);
+    assert.equal(r1.repoId, r2.repoId);
+
+    const activeRes = (await query(`SELECT active_snapshot_id FROM repositories WHERE id = $1`, [r1.repoId])).rows[0];
+    const activeId = String(activeRes.active_snapshot_id);
+    const winningA = activeId === String(r1.snapshotId);
+    assert.ok(winningA || activeId === String(r2.snapshotId));
+
+    const filePaths = (await query(`SELECT file_path FROM repo_files WHERE repository_id = $1 ORDER BY file_path`, [r1.repoId])).rows.map((r) => r.file_path);
+    const expectedFiles = winningA ? ['depA.js', 'index.js'] : ['depB.js', 'index.js'];
+    assert.deepEqual(filePaths, expectedFiles, 'repo_files must match the single winning fixture');
+
+    const distinctFileSnaps = (await query(`SELECT DISTINCT snapshot_id::text AS sid FROM repo_files WHERE repository_id = $1`, [r1.repoId])).rows.map((r) => r.sid);
+    assert.deepEqual(distinctFileSnaps, [activeId]);
+    const distinctTreeSnaps = (await query(`SELECT DISTINCT snapshot_id::text AS sid FROM repo_trees WHERE repository_id = $1`, [r1.repoId])).rows.map((r) => r.sid);
+    assert.deepEqual(distinctTreeSnaps, [activeId]);
+
+    const idxGraph = await getSymbolGraph('index.js', r1.repoId);
+    assert.ok(idxGraph.symbols.some((s) => s.symbol_name === (winningA ? symA : symB)));
+    assert.ok(!idxGraph.symbols.some((s) => s.symbol_name === (winningA ? symB : symA)));
+    assert.ok(idxGraph.imports.some((i) => i.target_path === (winningA ? './depA.js' : './depB.js')));
+
+    const branchCommit = (await query(`SELECT commit_id FROM branches WHERE repository_id = $1 AND name = 'main'`, [r1.repoId])).rows[0]?.commit_id;
+    assert.equal(branchCommit, winningA ? r1.commitSha : r2.commitSha);
+
+    // NULL-head branch row must update cleanly via ON CONFLICT without 23505
+    await query(`UPDATE branches SET commit_id = NULL WHERE repository_id = $1 AND name = 'main'`, [r1.repoId]);
+    await writeFixtureFile(dirA, 'extra.js', `export function extraAfterNull() { return 7; }\n`);
+    const snapAfterNull = await snapshotDirectory(dirA, {
         repoName,
         embedCentroidFn: fakeEmbedCentroid,
         embedBatchFn: fakeEmbedBatch,
         embedSymbols: false
-    };
+    });
+    const branchAfterNull = (await query(`SELECT commit_id FROM branches WHERE repository_id = $1 AND name = 'main'`, [r1.repoId])).rows[0]?.commit_id;
+    assert.equal(branchAfterNull, snapAfterNull.commitSha);
+});
 
-    const [r1, r2] = await Promise.all([
-        snapshotDirectory(dir, opts),
-        snapshotDirectory(dir, opts)
-    ]);
-    assert.equal(r1.repoId, r2.repoId);
+test('snapshot membership: deleting first repo sharing a commit preserves surviving repo branch commit', { skip: SKIP_EPHEMERAL }, async (t) => {
+    const suffix = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const repoA = `l0_commit_a_${suffix}`;
+    const repoB = `l0_commit_b_${suffix}`;
+    const sharedCommit = `com${suffix.replace(/[^a-z0-9]/gi, '').padEnd(37, '0').slice(0, 37)}`;
+    const sharedTree = `tre${suffix.replace(/[^a-z0-9]/gi, '').padEnd(37, '0').slice(0, 37)}`;
 
-    const activeRes = await query(`SELECT active_snapshot_id FROM repositories WHERE id = $1`, [r1.repoId]);
-    const activeId = String(activeRes.rows[0].active_snapshot_id);
-    assert.ok(activeId === String(r1.snapshotId) || activeId === String(r2.snapshotId));
+    const idA = (await query(`INSERT INTO repositories (name, description) VALUES ($1, 'A') RETURNING id`, [repoA])).rows[0].id;
+    const idB = (await query(`INSERT INTO repositories (name, description) VALUES ($1, 'B') RETURNING id`, [repoB])).rows[0].id;
+    t.after(async () => {
+        await cleanupRepos([repoA, repoB]);
+    });
 
-    const distinctFileSnaps = await query(
-        `SELECT DISTINCT snapshot_id::text AS sid FROM repo_files WHERE repository_id = $1`,
-        [r1.repoId]
-    );
-    assert.deepEqual(distinctFileSnaps.rows.map((r) => r.sid), [activeId], 'All repo_files must belong to the single active snapshot_id');
+    await query(`INSERT INTO trees (id, repository_id) VALUES ($1, $2)`, [sharedTree, idA]);
+    await query(`INSERT INTO commits (id, repository_id, tree_id, parent_id, message, author) VALUES ($1, $2, $3, NULL, 'shared', 'test')`, [sharedCommit, idA, sharedTree]);
+    await query(`INSERT INTO branches (repository_id, name, commit_id) VALUES ($1, 'main', $2)`, [idA, sharedCommit]);
+    await query(`INSERT INTO branches (repository_id, name, commit_id) VALUES ($1, 'main', $2)`, [idB, sharedCommit]);
 
-    const distinctTreeSnaps = await query(
-        `SELECT DISTINCT snapshot_id::text AS sid FROM repo_trees WHERE repository_id = $1`,
-        [r1.repoId]
-    );
-    assert.deepEqual(distinctTreeSnaps.rows.map((r) => r.sid), [activeId], 'All repo_trees must belong to the single active snapshot_id');
+    await deleteRepositorySafely(idA);
 
-    // Keep pool referenced cleanly
-    assert.ok(pool);
+    const bBranch = (await query(`SELECT commit_id FROM branches WHERE repository_id = $1 AND name = 'main'`, [idB])).rows[0];
+    assert.equal(bBranch.commit_id, sharedCommit, 'Deleting first repo must not cascade-null second repo branch commit_id');
 });

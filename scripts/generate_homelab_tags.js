@@ -87,7 +87,23 @@ export function buildHomelabTagQuery({ repoFilter = null, limit = null, useRepoF
             FROM repo_files rf
             JOIN blobs b ON b.id = rf.blob_id
             JOIN repositories r ON r.id = rf.repository_id
-            WHERE rf.file_name ~ '\\.(js|ts|jsx|tsx|py|sql|sh)$'${repoClause}
+            WHERE r.active_snapshot_id IS NOT NULL
+              AND rf.file_name ~ '\\.(js|ts|jsx|tsx|py|sql|sh)$'${repoClause}
+            UNION ALL
+            (SELECT DISTINCT ON (b.repository_id, b.file_path)
+                   b.id,
+                   b.file_name,
+                   b.file_path,
+                   b.size,
+                   b.summary,
+                   r.name AS repo_name
+            FROM blobs b
+            JOIN repositories r ON r.id = b.repository_id
+            WHERE r.active_snapshot_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+              AND b.file_path IS NOT NULL
+              AND b.file_name ~ '\\.(js|ts|jsx|tsx|py|sql|sh)$'${repoClause}
+            ORDER BY b.repository_id, b.file_path, COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST, b.id DESC)
         `
         : `
             SELECT DISTINCT ON (b.repository_id, b.file_path)
@@ -422,8 +438,17 @@ async function main() {
         : (systemOneCfg.enabled && secondChairCfg.enabled ? 6 : 2);
     console.log(`Concurrency: ${activeConcurrency}`);
 
+    // Detect migration 006 schema so renamed/shared blobs use repo_files membership
+    let useRepoFiles = false;
+    try {
+        const regRes = await pool.query(`SELECT to_regclass('public.repo_files') AS tbl`);
+        useRepoFiles = Boolean(regRes.rows?.[0]?.tbl);
+    } catch {
+        useRepoFiles = false;
+    }
+
     // Query latest unique code files that need optimized tags
-    const { queryText, params } = buildHomelabTagQuery({ repoFilter, limit });
+    const { queryText, params } = buildHomelabTagQuery({ repoFilter, limit, useRepoFiles });
     if (repoFilter) {
         console.log(`Target Repository: ${repoFilter}`);
     } else {

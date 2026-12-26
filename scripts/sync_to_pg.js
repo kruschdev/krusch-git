@@ -197,6 +197,29 @@ export async function populateSymbolsAndEdges(sha, repoId, buffer, relativePath,
         }
     }
 
+    // When stageOnly is enabled (e.g. snapshotDirectory), defer all DB mutations until atomic publish tx
+    if (options.stageOnly === true && Array.isArray(options.stagedAst)) {
+        const { symbols, imports } = preExtracted || extractFn(text, relativePath);
+        const symbolSpine = buildSymbolSpine(symbols);
+        const usePointerTokens = process.env.SYMBOL_STORAGE_MODE !== 'full';
+        options.stagedAst.push({
+            sha,
+            repoId,
+            relativePath,
+            symbolSpine,
+            symbols: symbols || [],
+            imports: imports || [],
+            precomputedVectors,
+            shouldEmbedSymbols,
+            activeModel,
+            usePointerTokens,
+            repoName: options.repoName || repoId,
+            summary: options.summary || '',
+            hydraClient: options.hydraClient || null
+        });
+        return;
+    }
+
     const client = await activePool.connect();
     try {
         await client.query('BEGIN');
@@ -368,9 +391,18 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
                         embedModel: activeModel,
                         repoName: resolvedRepoName,
                         summary: existingSummary || '',
-                        hydraClient: options.hydraClient
+                        hydraClient: options.hydraClient,
+                        stageOnly: options.stageOnly,
+                        stagedAst: options.stagedAst
                     });
                 }
+            }
+            if (options.snapshotId) {
+                await queryFn(
+                    `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
+                     VALUES ($1, 'blob', $2) ON CONFLICT DO NOTHING`,
+                    [options.snapshotId, sha]
+                );
             }
             return sha;
         }
@@ -395,6 +427,15 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
                 embeddingStr = `[${vector.join(',')}]`;
             }
         }
+    }
+
+    // Pin staged blob before inserting so concurrent GC cannot collect it prior to publish
+    if (options.snapshotId) {
+        await queryFn(
+            `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
+             VALUES ($1, 'blob', $2) ON CONFLICT DO NOTHING`,
+            [options.snapshotId, sha]
+        );
     }
 
     // Pointer-based storage: summary + file_path + embed_model, no full content
@@ -422,7 +463,9 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
         embedModel: activeModel,
         repoName: resolvedRepoName,
         summary,
-        hydraClient: options.hydraClient
+        hydraClient: options.hydraClient,
+        stageOnly: options.stageOnly,
+        stagedAst: options.stagedAst
     });
 
     return sha;
@@ -553,6 +596,13 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
             entries.push({ type: 'blob', name: item.name, object_id: blobSha });
             
             progress.processed++;
+            if (collector?.options?.snapshotId && progress.processed % 50 === 0) {
+                const qFn = collector.options.queryFn || query;
+                await qFn(
+                    `UPDATE repo_snapshots SET lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '30 minutes' WHERE id = $1`,
+                    [collector.options.snapshotId]
+                );
+            }
             if (progress.processed % 100 === 0) {
                 console.log(`[Progress] ${progress.processed} files processed, ${progress.embedded} embedded, ${progress.skipped} skipped`);
             }
@@ -567,6 +617,14 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
     }
     const queryFn = collector?.options?.queryFn || query;
     
+    if (collector?.options?.snapshotId) {
+        await queryFn(
+            `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
+             VALUES ($1, 'tree', $2) ON CONFLICT DO NOTHING`,
+            [collector.options.snapshotId, treeSha]
+        );
+    }
+
     // Insert Tree if not exists
     await queryFn(`INSERT INTO trees (id, repository_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [treeSha, repoId]);
     
@@ -605,29 +663,30 @@ export async function snapshotDirectory(targetDir, options = {}) {
     const poolImpl = options.poolImpl || pool;
     const progress = options.progress || createSyncProgress();
 
-    // Get or Create Repo
-    let repoId;
-    const repoRes = await queryFn(`SELECT id FROM repositories WHERE name = $1`, [repoName]);
-    if (repoRes.rows.length > 0) {
-        repoId = repoRes.rows[0].id;
-    } else {
-        const inserted = await queryFn(
-            `INSERT INTO repositories (name, description) VALUES ($1, $2) RETURNING id`,
-            [repoName, `Automated snapshot of ${repoName}`]
-        );
-        repoId = inserted.rows[0].id;
-    }
+    // Atomic Get or Create Repo (prevents concurrent first-snapshot UNIQUE race)
+    const repoRes = await queryFn(
+        `INSERT INTO repositories (name, description)
+         VALUES ($1, $2)
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+         RETURNING id`,
+        [repoName, `Automated snapshot of ${repoName}`]
+    );
+    const repoId = repoRes.rows[0].id;
 
     // Create staging snapshot row (no active_snapshot_id / repo_files changes yet)
     const snapRes = await queryFn(
-        `INSERT INTO repo_snapshots (repository_id, status) VALUES ($1, 'staging') RETURNING id`,
+        `INSERT INTO repo_snapshots (repository_id, status, lease_expires_at)
+         VALUES ($1, 'staging', CURRENT_TIMESTAMP + INTERVAL '30 minutes')
+         RETURNING id`,
         [repoId]
     );
     const snapshotId = snapRes.rows[0].id;
 
+    const stagedAst = [];
     const collector = {
         files: [],
         trees: new Set(),
+        stagedAst,
         options: {
             queryFn,
             poolImpl,
@@ -637,7 +696,10 @@ export async function snapshotDirectory(targetDir, options = {}) {
             embedSymbols: options.embedSymbols,
             embedModel: options.embedModel,
             hydraClient: options.hydraClient,
-            onFile: options.onFile
+            onFile: options.onFile,
+            snapshotId,
+            stageOnly: true,
+            stagedAst
         }
     };
 
@@ -723,6 +785,81 @@ export async function snapshotDirectory(targetDir, options = {}) {
                 );
             }
 
+            // Apply staged symbols & edges atomically inside publish tx
+            const AST_BATCH = 50;
+            for (const entry of collector.stagedAst) {
+                await client.query(`DELETE FROM code_symbols WHERE repository_id = $1 AND file_path = $2`, [entry.repoId, entry.relativePath]);
+                await client.query(`DELETE FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2`, [entry.repoId, entry.relativePath]);
+                await client.query(`UPDATE blobs SET symbol_spine = $2 WHERE id = $1`, [entry.sha, entry.symbolSpine || null]);
+
+                if (entry.symbols && entry.symbols.length > 0) {
+                    let batchIdx = 0;
+                    for (let i = 0; i < entry.symbols.length; i += AST_BATCH) {
+                        const batch = entry.symbols.slice(i, i + AST_BATCH);
+                        const values = [];
+                        const params = [];
+                        let pIdx = 1;
+                        if (entry.shouldEmbedSymbols) {
+                            const symbolVectors = entry.precomputedVectors[batchIdx++] || [];
+                            for (let sIdx = 0; sIdx < batch.length; sIdx++) {
+                                const sym = batch[sIdx];
+                                const storedContent = entry.usePointerTokens
+                                    ? `[POINTER_TOKENS]\n${extractCompactSymbolTokens(sym.content, sym.signature)}`
+                                    : sym.content;
+                                const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
+                                const vec = symbolVectors?.[sIdx];
+                                const vecStr = Array.isArray(vec) && vec.length > 0 ? `[${vec.join(',')}]` : null;
+                                const symEmbedModel = vecStr ? entry.activeModel : null;
+                                const safeSymName = String(sym.name || '').slice(0, 255);
+                                values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9}, $${pIdx + 10}::vector, $${pIdx + 11})`);
+                                params.push(entry.sha, entry.repoId, entry.relativePath, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, storedContent, symHash, vecStr, symEmbedModel);
+                                pIdx += 12;
+                            }
+                            await client.query(
+                                `INSERT INTO code_symbols (blob_id, repository_id, file_path, symbol_name, symbol_type, start_line, end_line, signature, content, symbol_hash, embedding, embed_model)
+                                 VALUES ${values.join(', ')}`,
+                                params
+                            );
+                        } else {
+                            for (const sym of batch) {
+                                const storedContent = entry.usePointerTokens
+                                    ? `[POINTER_TOKENS]\n${extractCompactSymbolTokens(sym.content, sym.signature)}`
+                                    : sym.content;
+                                const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
+                                const safeSymName = String(sym.name || '').slice(0, 255);
+                                values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9})`);
+                                params.push(entry.sha, entry.repoId, entry.relativePath, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, storedContent, symHash);
+                                pIdx += 10;
+                            }
+                            await client.query(
+                                `INSERT INTO code_symbols (blob_id, repository_id, file_path, symbol_name, symbol_type, start_line, end_line, signature, content, symbol_hash)
+                                 VALUES ${values.join(', ')}`,
+                                params
+                            );
+                        }
+                    }
+                }
+
+                if (entry.imports && entry.imports.length > 0) {
+                    for (let i = 0; i < entry.imports.length; i += AST_BATCH) {
+                        const batch = entry.imports.slice(i, i + AST_BATCH);
+                        const values = [];
+                        const params = [];
+                        let pIdx = 1;
+                        for (const imp of batch) {
+                            values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5})`);
+                            params.push(entry.repoId, entry.sha, entry.relativePath, imp.targetPath, imp.relation, imp.symbols);
+                            pIdx += 6;
+                        }
+                        await client.query(
+                            `INSERT INTO code_symbol_edges (repository_id, source_blob_id, source_path, target_path, relation, symbols)
+                             VALUES ${values.join(', ')}`,
+                            params
+                        );
+                    }
+                }
+            }
+
             let commitSha = null;
             if (!isEmpty) {
                 const branchRes = await client.query(
@@ -748,17 +885,12 @@ export async function snapshotDirectory(targetDir, options = {}) {
                          ON CONFLICT (id) DO NOTHING`,
                         [commitSha, repoId, rootTreeSha, parentId, commitMessage, 'Semantic-Agent']
                     );
-                    if (parentId) {
-                        await client.query(
-                            `UPDATE branches SET commit_id = $1 WHERE repository_id = $2 AND name = 'main'`,
-                            [commitSha, repoId]
-                        );
-                    } else {
-                        await client.query(
-                            `INSERT INTO branches (repository_id, name, commit_id) VALUES ($1, 'main', $2)`,
-                            [repoId, commitSha]
-                        );
-                    }
+                    await client.query(
+                        `INSERT INTO branches (repository_id, name, commit_id)
+                         VALUES ($1, 'main', $2)
+                         ON CONFLICT (repository_id, name) DO UPDATE SET commit_id = EXCLUDED.commit_id`,
+                        [repoId, commitSha]
+                    );
                 }
             }
 
@@ -775,8 +907,34 @@ export async function snapshotDirectory(targetDir, options = {}) {
                 `UPDATE repositories SET active_snapshot_id = $2 WHERE id = $1`,
                 [repoId, snapshotId]
             );
+            await client.query(
+                `DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`,
+                [snapshotId]
+            );
 
             await client.query('COMMIT');
+
+            for (const entry of collector.stagedAst) {
+                progress.symbols += entry.symbols ? entry.symbols.length : 0;
+                progress.edges += entry.imports ? entry.imports.length : 0;
+                if (isHydraGitEnabled({ hydraClient: entry.hydraClient, requireSyncFlag: !entry.hydraClient })) {
+                    try {
+                        await syncFileAstToHydraDb({
+                            repoName: entry.repoName,
+                            relativePath: entry.relativePath,
+                            sha: entry.sha,
+                            summary: entry.summary,
+                            symbolSpine: entry.symbolSpine,
+                            symbols: entry.symbols,
+                            imports: entry.imports,
+                            hydraClient: entry.hydraClient
+                        });
+                    } catch (hydraErr) {
+                        console.warn(`[HydraDB] Non-fatal AST sync warning for ${entry.relativePath}: ${hydraErr.message}`);
+                    }
+                }
+            }
+
             return {
                 repoId,
                 repoName,
@@ -803,6 +961,10 @@ export async function snapshotDirectory(targetDir, options = {}) {
             await queryFn(
                 `UPDATE repo_snapshots SET status = 'aborted', error_message = $2 WHERE id = $1`,
                 [snapshotId, String(err?.message || err).slice(0, 1000)]
+            );
+            await queryFn(
+                `DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`,
+                [snapshotId]
             );
         } catch (abortErr) {
             console.error(`[sync_to_pg] Failed marking snapshot ${snapshotId} aborted: ${abortErr.message}`);

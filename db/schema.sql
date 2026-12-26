@@ -9,7 +9,7 @@ CREATE TABLE IF NOT EXISTS repositories (
 
 CREATE TABLE IF NOT EXISTS commits (
     id VARCHAR(40) PRIMARY KEY, -- SHA1 hash
-    repository_id INTEGER REFERENCES repositories(id) ON DELETE CASCADE,
+    repository_id INTEGER REFERENCES repositories(id) ON DELETE SET NULL,
     tree_id VARCHAR(40) NOT NULL,
     parent_id VARCHAR(40) REFERENCES commits(id) ON DELETE SET NULL,
     message TEXT NOT NULL,
@@ -57,6 +57,8 @@ CREATE TABLE IF NOT EXISTS blobs (
 
 -- Optimization Indexes
 CREATE INDEX IF NOT EXISTS idx_commits_repo ON commits(repository_id);
+CREATE INDEX IF NOT EXISTS idx_commits_parent_id ON commits(parent_id);
+CREATE INDEX IF NOT EXISTS idx_commits_tree_id ON commits(tree_id);
 CREATE INDEX IF NOT EXISTS idx_tree_entries_tree ON tree_entries(tree_id);
 
 -- Semantic Embedding & Full-Text Extensions
@@ -129,6 +131,14 @@ CREATE INDEX IF NOT EXISTS idx_edges_repo_target ON code_symbol_edges(repository
 CREATE INDEX IF NOT EXISTS idx_edges_repo_source ON code_symbol_edges(repository_id, source_path);
 CREATE INDEX IF NOT EXISTS idx_edges_target_trgm ON code_symbol_edges USING gin (target_path gin_trgm_ops);
 
+ALTER TABLE blobs ADD COLUMN IF NOT EXISTS content_tsv tsvector
+    GENERATED ALWAYS AS (
+        setweight(to_tsvector('english', translate(regexp_replace(coalesce(symbol_spine, ''), '([a-z0-9])([A-Z])', '\1 \2', 'g'), '_/.-', '    ')), 'A') ||
+        setweight(to_tsvector('simple', coalesce(symbol_spine, '')), 'B') ||
+        setweight(to_tsvector('english', coalesce(summary, '')), 'C')
+    ) STORED;
+CREATE INDEX IF NOT EXISTS idx_blobs_content_tsv ON blobs USING gin(content_tsv);
+
 -- Snapshot Membership & Immutable Object Ownership (Migration 006)
 CREATE TABLE IF NOT EXISTS repo_snapshots (
     id BIGSERIAL PRIMARY KEY,
@@ -138,10 +148,22 @@ CREATE TABLE IF NOT EXISTS repo_snapshots (
     commit_id VARCHAR(40),
     error_message TEXT,
     started_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    lease_expires_at TIMESTAMPTZ NOT NULL DEFAULT (CURRENT_TIMESTAMP + INTERVAL '30 minutes'),
     published_at TIMESTAMPTZ
 );
+ALTER TABLE repo_snapshots
+    ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ NOT NULL DEFAULT (CURRENT_TIMESTAMP + INTERVAL '30 minutes');
 CREATE INDEX IF NOT EXISTS idx_repo_snapshots_repo_status
     ON repo_snapshots (repository_id, status, id DESC);
+
+CREATE TABLE IF NOT EXISTS repo_snapshot_staging_objects (
+    snapshot_id BIGINT NOT NULL REFERENCES repo_snapshots(id) ON DELETE CASCADE,
+    object_type VARCHAR(10) NOT NULL CHECK (object_type IN ('blob', 'tree', 'commit')),
+    object_id VARCHAR(40) NOT NULL,
+    PRIMARY KEY (snapshot_id, object_type, object_id)
+);
+CREATE INDEX IF NOT EXISTS idx_staging_objects_lookup
+    ON repo_snapshot_staging_objects (object_type, object_id);
 
 ALTER TABLE repositories
     ADD COLUMN IF NOT EXISTS active_snapshot_id BIGINT REFERENCES repo_snapshots(id) ON DELETE SET NULL;
@@ -155,11 +177,17 @@ CREATE TABLE IF NOT EXISTS repo_files (
     last_seen_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (repository_id, file_path)
 );
+ALTER TABLE repo_files ADD COLUMN IF NOT EXISTS path_tsv tsvector
+    GENERATED ALWAYS AS (
+        setweight(to_tsvector('simple', coalesce(file_name, '') || ' ' || coalesce(file_path, '')), 'A') ||
+        setweight(to_tsvector('english', translate(regexp_replace(coalesce(file_name, '') || ' ' || coalesce(file_path, ''), '([a-z0-9])([A-Z])', '\1 \2', 'g'), '_/.-', '    ')), 'A')
+    ) STORED;
 CREATE INDEX IF NOT EXISTS idx_repo_files_blob_id ON repo_files (blob_id);
 CREATE INDEX IF NOT EXISTS idx_repo_files_repo_name ON repo_files (repository_id, file_name);
 CREATE INDEX IF NOT EXISTS idx_repo_files_repo_snapshot ON repo_files (repository_id, snapshot_id);
 CREATE INDEX IF NOT EXISTS idx_repo_files_path_trgm ON repo_files USING gin (file_path gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS idx_repo_files_name_trgm ON repo_files USING gin (file_name gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_repo_files_path_tsv ON repo_files USING gin(path_tsv);
 
 CREATE TABLE IF NOT EXISTS repo_trees (
     repository_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,

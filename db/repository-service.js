@@ -57,7 +57,38 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
             await dbClient.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
         }
 
-        // Delete unreferenced trees bottom-up (iteratively in case parent trees held child refs)
+        // 1. Delete unreferenced commits bottom-up (checking branches, snapshots, parent ancestry, and active staging leases)
+        let gcCommits = 0;
+        while (true) {
+            const commitDel = await dbClient.query(`
+                DELETE FROM commits c
+                 WHERE NOT EXISTS (SELECT 1 FROM branches br WHERE br.commit_id = c.id)
+                   AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.commit_id = c.id)
+                   AND NOT EXISTS (SELECT 1 FROM commits child WHERE child.parent_id = c.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM repo_snapshot_staging_objects so
+                        JOIN repo_snapshots rs ON rs.id = so.snapshot_id
+                        WHERE rs.status = 'staging'
+                          AND rs.lease_expires_at > CURRENT_TIMESTAMP
+                          AND so.object_type = 'commit'
+                          AND so.object_id = c.id
+                   )
+                   AND (
+                       c.repository_id IS NULL
+                       OR EXISTS (
+                           SELECT 1 FROM repositories r
+                            WHERE r.id = c.repository_id
+                              AND r.active_snapshot_id IS NOT NULL
+                       )
+                   )
+                RETURNING c.id
+            `);
+            const count = commitDel.rowCount ?? (Array.isArray(commitDel.rows) ? commitDel.rows.length : 0);
+            gcCommits += count;
+            if (count === 0) break;
+        }
+
+        // 2. Delete unreferenced trees bottom-up (iteratively in case parent trees held child refs)
         let gcTrees = 0;
         while (true) {
             const treeDel = await dbClient.query(`
@@ -66,9 +97,12 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
                    AND NOT EXISTS (SELECT 1 FROM commits c WHERE c.tree_id = t.id)
                    AND NOT EXISTS (SELECT 1 FROM tree_entries te WHERE te.type = 'tree' AND te.object_id = t.id)
                    AND NOT EXISTS (
-                       SELECT 1 FROM repo_snapshots rs
+                       SELECT 1 FROM repo_snapshot_staging_objects so
+                        JOIN repo_snapshots rs ON rs.id = so.snapshot_id
                         WHERE rs.status = 'staging'
-                          AND rs.started_at > CURRENT_TIMESTAMP - INTERVAL '1 hour'
+                          AND rs.lease_expires_at > CURRENT_TIMESTAMP
+                          AND so.object_type = 'tree'
+                          AND so.object_id = t.id
                    )
                    AND (
                        t.repository_id IS NULL
@@ -85,6 +119,7 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
             if (count === 0) break;
         }
 
+        // 3. Delete unreferenced blobs (respecting repo_files, tree_entries, symbols/edges, and active staging leases)
         const blobDel = await dbClient.query(`
             DELETE FROM blobs b
              WHERE NOT EXISTS (SELECT 1 FROM repo_files rf WHERE rf.blob_id = b.id)
@@ -92,9 +127,12 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
                AND NOT EXISTS (SELECT 1 FROM code_symbols cs WHERE cs.blob_id = b.id)
                AND NOT EXISTS (SELECT 1 FROM code_symbol_edges cse WHERE cse.source_blob_id = b.id)
                AND NOT EXISTS (
-                   SELECT 1 FROM repo_snapshots rs
+                   SELECT 1 FROM repo_snapshot_staging_objects so
+                    JOIN repo_snapshots rs ON rs.id = so.snapshot_id
                     WHERE rs.status = 'staging'
-                      AND rs.started_at > CURRENT_TIMESTAMP - INTERVAL '1 hour'
+                      AND rs.lease_expires_at > CURRENT_TIMESTAMP
+                      AND so.object_type = 'blob'
+                      AND so.object_id = b.id
                )
                AND (
                    b.repository_id IS NULL
@@ -114,7 +152,7 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
         if (ownsClient) {
             await dbClient.query('COMMIT');
         }
-        return { gcTrees, gcBlobs };
+        return { gcCommits, gcTrees, gcBlobs };
     } catch (err) {
         if (ownsClient) {
             try {
@@ -160,9 +198,9 @@ export async function deleteRepositorySafely(repoId, { poolImpl = pool } = {}) {
             return { deleted: false, gcTrees: 0, gcBlobs: 0 };
         }
 
-        const { gcTrees, gcBlobs } = await gcUnreferencedObjects({ client });
+        const { gcCommits, gcTrees, gcBlobs } = await gcUnreferencedObjects({ client });
         await client.query('COMMIT');
-        return { deleted: true, gcTrees, gcBlobs };
+        return { deleted: true, gcCommits, gcTrees, gcBlobs };
     } catch (err) {
         try {
             await client.query('ROLLBACK');

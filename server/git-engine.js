@@ -33,16 +33,24 @@ function isMissingSchemaError(err) {
     return Boolean(err && (err.code === '42P01' || err.code === '42703'));
 }
 
-async function hasActiveSnapshot(scopedRepoId, queryFn = query) {
-    if (scopedRepoId === null || scopedRepoId === undefined) return false;
+async function getRepoSnapshotState(scopedRepoId, queryFn = query) {
+    if (scopedRepoId === null || scopedRepoId === undefined) return 'legacy';
     try {
         const res = await queryFn(
-            `SELECT active_snapshot_id FROM repositories WHERE id = $1 LIMIT 1`,
+            `SELECT r.active_snapshot_id,
+                    EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id) AS has_snapshots
+               FROM repositories r
+              WHERE r.id = $1
+              LIMIT 1`,
             [scopedRepoId]
         );
-        return Boolean(res?.rows?.[0]?.active_snapshot_id != null);
+        const row = res?.rows?.[0];
+        if (!row) return 'legacy';
+        if (row.active_snapshot_id != null) return 'active';
+        if (row.has_snapshots === true) return 'managed_empty';
+        return 'legacy';
     } catch (err) {
-        if (isMissingSchemaError(err)) return false;
+        if (isMissingSchemaError(err)) return 'legacy';
         throw err;
     }
 }
@@ -118,7 +126,11 @@ export async function getTreeEntries(treeId, repositoryId = null) {
                           SELECT 1 FROM repo_trees rt
                           WHERE rt.repository_id = $2 AND rt.tree_id = te.tree_id
                       )
-                      OR (r.active_snapshot_id IS NULL AND t.repository_id = $2)
+                      OR (
+                          r.active_snapshot_id IS NULL
+                          AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                          AND t.repository_id = $2
+                      )
                   )
             `, [treeId, repositoryId]);
             return res.rows;
@@ -154,7 +166,11 @@ export async function getBlob(blobId, queryFn = query, repositoryId = null) {
                     WHERE b.id = $1
                       AND (
                           rf.blob_id IS NOT NULL
-                          OR (r.active_snapshot_id IS NULL AND b.repository_id = $2)
+                          OR (
+                              r.active_snapshot_id IS NULL
+                              AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                              AND b.repository_id = $2
+                          )
                       )
                     LIMIT 1
                 `, [blobId, repositoryId]);
@@ -177,16 +193,51 @@ export async function getBlob(blobId, queryFn = query, repositoryId = null) {
                 return legacyRes.rows[0];
             }
         }
-        const res = await queryFn(`
-            SELECT b.*, r.name AS project 
-            FROM blobs b
-            JOIN repositories r ON b.repository_id = r.id
-            WHERE b.id = $1
-        `, [blobId]);
-        if (!res || !Array.isArray(res.rows) || !res.rows.length) {
-            return null;
+        try {
+            const rfRes = await queryFn(`
+                SELECT b.*,
+                       rf.repository_id,
+                       rf.file_path,
+                       rf.file_name,
+                       rf.last_seen_at,
+                       r.name AS project
+                FROM repo_files rf
+                JOIN blobs b ON b.id = rf.blob_id
+                JOIN repositories r ON r.id = rf.repository_id
+                WHERE rf.blob_id = $1
+                  AND r.active_snapshot_id IS NOT NULL
+                ORDER BY rf.last_seen_at DESC, rf.repository_id ASC, rf.file_path ASC
+                LIMIT 1
+            `, [blobId]);
+            if (rfRes && Array.isArray(rfRes.rows) && rfRes.rows.length > 0) {
+                return rfRes.rows[0];
+            }
+            const legacyScopedRes = await queryFn(`
+                SELECT b.*, r.name AS project
+                FROM blobs b
+                JOIN repositories r ON b.repository_id = r.id
+                WHERE b.id = $1
+                  AND r.active_snapshot_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                LIMIT 1
+            `, [blobId]);
+            if (!legacyScopedRes || !Array.isArray(legacyScopedRes.rows) || !legacyScopedRes.rows.length) {
+                return null;
+            }
+            return legacyScopedRes.rows[0];
+        } catch (schemaErr) {
+            if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+            const res = await queryFn(`
+                SELECT b.*, r.name AS project 
+                FROM blobs b
+                JOIN repositories r ON b.repository_id = r.id
+                WHERE b.id = $1
+            `, [blobId]);
+            if (!res || !Array.isArray(res.rows) || !res.rows.length) {
+                return null;
+            }
+            return res.rows[0];
         }
-        return res.rows[0];
     } catch (err) {
         console.error('[krusch-git] getBlob query failed:', err?.message || 'unknown error');
         throw new Error('Database query failed');
@@ -456,7 +507,11 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
 
     const repoFilterParam2 = scopedRepoId !== null ? 'AND b.repository_id = $2' : 'AND ($2::integer IS NULL)';
     const repoFilterParam4 = scopedRepoId !== null ? 'AND b.repository_id = $4' : 'AND ($4::integer IS NULL)';
-    const useScopedRepoFiles = scopedRepoId !== null ? await hasActiveSnapshot(scopedRepoId) : false;
+    const snapshotState = scopedRepoId !== null ? await getRepoSnapshotState(scopedRepoId) : 'legacy';
+    if (snapshotState === 'managed_empty') {
+        return [];
+    }
+    const useScopedRepoFiles = snapshotState === 'active';
 
     // 1. HYBRID SEARCH (RRF — HNSW + single-tsquery GIN + repo_files snapshot membership)
     if (searchType === 'hybrid' && vector && textQuery) {
@@ -614,18 +669,18 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                     rf.last_seen_at,
                     b.created_at,
                     (
-                        COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('simple', $4)), 0.0) * 1.5 +
-                        COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('english', $4)), 0.0) * 1.25 +
+                        COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), plainto_tsquery('simple', $4)), 0.0) * 1.5 +
+                        COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), plainto_tsquery('english', $4)), 0.0) * 1.25 +
                         CASE
-                            WHEN $5 <> '' THEN COALESCE(ts_rank_cd(b.tsv, websearch_to_tsquery('english', $5)), 0.0)
+                            WHEN $5 <> '' THEN COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), websearch_to_tsquery('english', $5)), 0.0)
                             ELSE 0.0
                         END
                     ) AS bm25_score,
                     ROW_NUMBER() OVER (ORDER BY (
-                        COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('simple', $4)), 0.0) * 1.5 +
-                        COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('english', $4)), 0.0) * 1.25 +
+                        COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), plainto_tsquery('simple', $4)), 0.0) * 1.5 +
+                        COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), plainto_tsquery('english', $4)), 0.0) * 1.25 +
                         CASE
-                            WHEN $5 <> '' THEN COALESCE(ts_rank_cd(b.tsv, websearch_to_tsquery('english', $5)), 0.0)
+                            WHEN $5 <> '' THEN COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), websearch_to_tsquery('english', $5)), 0.0)
                             ELSE 0.0
                         END
                     ) DESC) AS bm25_rank
@@ -633,7 +688,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 JOIN blobs b ON b.id = rf.blob_id, tsq
                 WHERE rf.repository_id = $2
                   AND tsq.q <> ''::tsquery
-                  AND b.tsv @@ tsq.q
+                  AND (b.content_tsv || rf.path_tsv) @@ tsq.q
                 ORDER BY bm25_score DESC
                 LIMIT GREATEST(60, $3 * 10)
             ),
@@ -691,6 +746,19 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 WHERE b.embedding IS NOT NULL
                   AND (b.embed_model IS NULL OR b.embed_model = $6)
                   AND ($2::integer IS NULL)
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM repo_files rf
+                          JOIN repositories r ON r.id = rf.repository_id
+                          WHERE rf.blob_id = b.id AND r.active_snapshot_id IS NOT NULL
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM repositories r
+                          WHERE r.id = b.repository_id
+                            AND r.active_snapshot_id IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                      )
+                  )
                 ORDER BY b.embedding <=> $1::vector ASC
                 LIMIT GREATEST(150, $3 * 20)
             ),
@@ -721,6 +789,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 JOIN blobs b ON b.id = dh.id
                 JOIN repositories r ON r.id = b.repository_id
                 WHERE r.active_snapshot_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
                   AND (b.file_path IS NULL OR NOT EXISTS (
                       SELECT 1 FROM blobs b2
                       WHERE b2.repository_id = b.repository_id
@@ -742,9 +811,37 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 ORDER BY d.dense_sim DESC
                 LIMIT GREATEST(60, $3 * 10)
             ),
-            lexical_raw AS MATERIALIZED (
+            lexical_expanded AS (
                 SELECT
                     b.id,
+                    rf.repository_id,
+                    rf.file_path,
+                    rf.file_name,
+                    rf.last_seen_at,
+                    b.created_at,
+                    (
+                        COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), plainto_tsquery('simple', $4)), 0.0) * 1.5 +
+                        COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), plainto_tsquery('english', $4)), 0.0) * 1.25 +
+                        CASE
+                            WHEN $5 <> '' THEN COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), websearch_to_tsquery('english', $5)), 0.0)
+                            ELSE 0.0
+                        END
+                    ) AS bm25_score
+                FROM repo_files rf
+                JOIN blobs b ON b.id = rf.blob_id
+                JOIN repositories r ON r.id = rf.repository_id, tsq
+                WHERE r.active_snapshot_id IS NOT NULL
+                  AND ($2::integer IS NULL)
+                  AND tsq.q <> ''::tsquery
+                  AND (b.content_tsv || rf.path_tsv) @@ tsq.q
+                UNION ALL
+                SELECT
+                    b.id,
+                    b.repository_id,
+                    b.file_path,
+                    COALESCE(b.file_name, b.id) AS file_name,
+                    b.last_seen_at,
+                    b.created_at,
                     (
                         COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('simple', $4)), 0.0) * 1.5 +
                         COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('english', $4)), 0.0) * 1.25 +
@@ -753,40 +850,13 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                             ELSE 0.0
                         END
                     ) AS bm25_score
-                FROM blobs b, tsq
-                WHERE tsq.q <> ''::tsquery
-                  AND b.tsv @@ tsq.q
-                  AND ($2::integer IS NULL)
-                ORDER BY bm25_score DESC
-                LIMIT GREATEST(150, $3 * 20)
-            ),
-            lexical_expanded AS (
-                SELECT
-                    lr.id,
-                    rf.repository_id,
-                    rf.file_path,
-                    rf.file_name,
-                    rf.last_seen_at,
-                    b.created_at,
-                    lr.bm25_score
-                FROM lexical_raw lr
-                JOIN repo_files rf ON rf.blob_id = lr.id
-                JOIN blobs b ON b.id = lr.id
-                JOIN repositories r ON r.id = rf.repository_id
-                WHERE r.active_snapshot_id IS NOT NULL
-                UNION ALL
-                SELECT
-                    lr.id,
-                    b.repository_id,
-                    b.file_path,
-                    COALESCE(b.file_name, b.id) AS file_name,
-                    b.last_seen_at,
-                    b.created_at,
-                    lr.bm25_score
-                FROM lexical_raw lr
-                JOIN blobs b ON b.id = lr.id
-                JOIN repositories r ON r.id = b.repository_id
+                FROM blobs b
+                JOIN repositories r ON r.id = b.repository_id, tsq
                 WHERE r.active_snapshot_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                  AND ($2::integer IS NULL)
+                  AND tsq.q <> ''::tsquery
+                  AND b.tsv @@ tsq.q
                   AND (b.file_path IS NULL OR NOT EXISTS (
                       SELECT 1 FROM blobs b2
                       WHERE b2.repository_id = b.repository_id
@@ -1012,6 +1082,19 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 WHERE b.embedding IS NOT NULL
                   AND (b.embed_model IS NULL OR b.embed_model = $4)
                   AND ($2::integer IS NULL)
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM repo_files rf
+                          JOIN repositories r ON r.id = rf.repository_id
+                          WHERE rf.blob_id = b.id AND r.active_snapshot_id IS NOT NULL
+                      )
+                      OR EXISTS (
+                          SELECT 1 FROM repositories r
+                          WHERE r.id = b.repository_id
+                            AND r.active_snapshot_id IS NULL
+                            AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                      )
+                  )
                 ORDER BY b.embedding <=> $1::vector ASC
                 LIMIT GREATEST(150, $3 * 20)
             ),
@@ -1048,6 +1131,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 JOIN blobs b ON b.id = ah.id
                 JOIN repositories r ON r.id = b.repository_id
                 WHERE r.active_snapshot_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
                   AND (b.file_path IS NULL OR NOT EXISTS (
                       SELECT 1 FROM blobs b2
                       WHERE b2.repository_id = b.repository_id
@@ -1247,10 +1331,10 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                     rf.file_path,
                     (
                         GREATEST(
-                            COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('simple', $1)), 0.0) * 1.5 +
-                            COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('english', $1)), 0.0) * 1.25 +
+                            COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), plainto_tsquery('simple', $1)), 0.0) * 1.5 +
+                            COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), plainto_tsquery('english', $1)), 0.0) * 1.25 +
                             CASE
-                                WHEN $3 <> '' THEN COALESCE(ts_rank_cd(b.tsv, websearch_to_tsquery('english', $3)), 0.0)
+                                WHEN $3 <> '' THEN COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), websearch_to_tsquery('english', $3)), 0.0)
                                 ELSE 0.0
                             END,
                             0.1
@@ -1260,7 +1344,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 JOIN blobs b ON b.id = rf.blob_id, tsq
                 WHERE rf.repository_id = $4
                   AND (
-                      (tsq.q <> ''::tsquery AND b.tsv @@ tsq.q)
+                      (tsq.q <> ''::tsquery AND (b.content_tsv || rf.path_tsv) @@ tsq.q)
                       OR rf.file_name ILIKE '%' || $2 || '%'
                       OR rf.file_path ILIKE '%' || $2 || '%'
                   )
@@ -1305,10 +1389,10 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                     rf.file_path,
                     (
                         GREATEST(
-                            COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('simple', $1)), 0.0) * 1.5 +
-                            COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('english', $1)), 0.0) * 1.25 +
+                            COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), plainto_tsquery('simple', $1)), 0.0) * 1.5 +
+                            COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), plainto_tsquery('english', $1)), 0.0) * 1.25 +
                             CASE
-                                WHEN $3 <> '' THEN COALESCE(ts_rank_cd(b.tsv, websearch_to_tsquery('english', $3)), 0.0)
+                                WHEN $3 <> '' THEN COALESCE(ts_rank_cd((b.content_tsv || rf.path_tsv), websearch_to_tsquery('english', $3)), 0.0)
                                 ELSE 0.0
                             END,
                             0.1
@@ -1320,7 +1404,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 WHERE r.active_snapshot_id IS NOT NULL
                   AND ($4::integer IS NULL)
                   AND (
-                      (tsq.q <> ''::tsquery AND b.tsv @@ tsq.q)
+                      (tsq.q <> ''::tsquery AND (b.content_tsv || rf.path_tsv) @@ tsq.q)
                       OR rf.file_name ILIKE '%' || $2 || '%'
                       OR rf.file_path ILIKE '%' || $2 || '%'
                   )
@@ -1349,6 +1433,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 FROM blobs b
                 JOIN repositories r ON r.id = b.repository_id, tsq
                 WHERE r.active_snapshot_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
                   AND ($4::integer IS NULL)
                   AND (
                       (tsq.q <> ''::tsquery AND b.tsv @@ tsq.q)
@@ -1557,11 +1642,15 @@ export async function searchSymbols(queryText, limit = 10, repositoryId = null, 
             OR s.tsv @@ plainto_tsquery('simple', $1)
         )
           AND (
-              r.active_snapshot_id IS NULL
+              (
+                  r.active_snapshot_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+              )
               OR EXISTS (
                   SELECT 1 FROM repo_files rf
                   WHERE rf.repository_id = s.repository_id
                     AND rf.file_path = s.file_path
+                    AND rf.blob_id = s.blob_id
               )
           )
     `;
@@ -1629,11 +1718,15 @@ export async function searchSymbols(queryText, limit = 10, repositoryId = null, 
                     WHERE sym.embedding IS NOT NULL
                       AND (sym.embed_model IS NULL OR sym.embed_model = $2)
                       AND (
-                          r.active_snapshot_id IS NULL
+                          (
+                              r.active_snapshot_id IS NULL
+                              AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                          )
                           OR EXISTS (
                               SELECT 1 FROM repo_files rf
                               WHERE rf.repository_id = sym.repository_id
                                 AND rf.file_path = sym.file_path
+                                AND rf.blob_id = sym.blob_id
                           )
                       )
                 `;
@@ -1774,12 +1867,16 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
     const queryFn = options.queryFn || query;
 
     try {
-        const useRepoFiles = await hasActiveSnapshot(repositoryId, queryFn);
+        const snapshotState = await getRepoSnapshotState(repositoryId, queryFn);
+        if (snapshotState === 'managed_empty') {
+            return { filePath: cleanFilePath, repositoryId, symbols: [], imports: [], dependents: [] };
+        }
+        const useRepoFiles = snapshotState === 'active';
         const edgeMembershipClause = useRepoFiles
-            ? `AND EXISTS (SELECT 1 FROM repo_files rf WHERE rf.repository_id = $1 AND rf.file_path = code_symbol_edges.source_path)`
+            ? `AND EXISTS (SELECT 1 FROM repo_files rf WHERE rf.repository_id = $1 AND rf.file_path = code_symbol_edges.source_path AND rf.blob_id = code_symbol_edges.source_blob_id)`
             : '';
         const symMembershipClause = useRepoFiles
-            ? `AND EXISTS (SELECT 1 FROM repo_files rf WHERE rf.repository_id = $1 AND rf.file_path = code_symbols.file_path)`
+            ? `AND EXISTS (SELECT 1 FROM repo_files rf WHERE rf.repository_id = $1 AND rf.file_path = code_symbols.file_path AND rf.blob_id = code_symbols.blob_id)`
             : '';
 
         // Outbound imports (deduplicated by target_path + relation)

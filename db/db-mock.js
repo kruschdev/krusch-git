@@ -247,6 +247,7 @@ export function createMockDbPool() {
         }]
     ]);
     const repoSnapshots = new Map();
+    const repoStagingObjects = new Map(); // key: `${snapshotId}::${objectType}::${objectId}`
     const repoFiles = new Map(); // key: `${repoId}::${filePath}`
     const repoTrees = new Map(); // key: `${repoId}::${treeId}`
 
@@ -383,25 +384,50 @@ export function createMockDbPool() {
                 commit_id: null,
                 error_message: null,
                 started_at: new Date(),
+                lease_expires_at: new Date(Date.now() + 30 * 60 * 1000),
                 published_at: null
             };
             repoSnapshots.set(id, row);
             return { rows: [row], rowCount: 1 };
         }
 
-        // UPDATE repo_snapshots
+        // UPDATE repo_snapshots (params[0] is always snapshotId)
         if (norm.startsWith('UPDATE REPO_SNAPSHOTS')) {
-            const id = Number(params[params.length - 1]);
+            const id = Number(params[0]);
             const snap = repoSnapshots.get(id);
             if (!snap) return { rows: [], rowCount: 0 };
             if (norm.includes("STATUS = 'ABORTED'")) {
                 snap.status = 'aborted';
-                snap.error_message = params[0] ?? null;
+                snap.error_message = params[1] ?? null;
             } else if (norm.includes("STATUS = 'PUBLISHED'")) {
                 snap.status = 'published';
+                snap.root_tree_id = params[1] ?? null;
+                snap.commit_id = params[2] ?? null;
                 snap.published_at = new Date();
+            } else if (norm.includes('LEASE_EXPIRES_AT')) {
+                snap.lease_expires_at = new Date(Date.now() + 30 * 60 * 1000);
             }
             return { rows: [snap], rowCount: 1 };
+        }
+
+        // INSERT / DELETE repo_snapshot_staging_objects
+        if (norm.startsWith('INSERT INTO REPO_SNAPSHOT_STAGING_OBJECTS')) {
+            const snapId = Number(params[0]);
+            const objType = String(params[1] || 'blob');
+            const objId = String(params[2] || '');
+            repoStagingObjects.set(`${snapId}::${objType}::${objId}`, { snapshot_id: snapId, object_type: objType, object_id: objId });
+            return { rows: [], rowCount: 1 };
+        }
+        if (norm.startsWith('DELETE FROM REPO_SNAPSHOT_STAGING_OBJECTS')) {
+            const snapId = Number(params[0]);
+            let count = 0;
+            for (const [k, v] of repoStagingObjects.entries()) {
+                if (Number(v.snapshot_id) === snapId) {
+                    repoStagingObjects.delete(k);
+                    count++;
+                }
+            }
+            return { rows: [], rowCount: count };
         }
 
         // UPDATE repositories SET active_snapshot_id = ...
@@ -411,10 +437,59 @@ export function createMockDbPool() {
                 if (repo) repo.active_snapshot_id = null;
                 return { rows: repo ? [repo] : [], rowCount: repo ? 1 : 0 };
             }
-            const snapId = Number(params[0]);
-            const repo = repositories.get(Number(params[1]));
+            const repo = repositories.get(Number(params[0]));
+            const snapId = Number(params[1]);
             if (repo) repo.active_snapshot_id = snapId;
             return { rows: repo ? [repo] : [], rowCount: repo ? 1 : 0 };
+        }
+
+        // INSERT INTO repo_files (batched 5-param tuples)
+        if (norm.startsWith('INSERT INTO REPO_FILES')) {
+            const rows = [];
+            for (let i = 0; i + 4 < params.length; i += 5) {
+                const rf = {
+                    repository_id: Number(params[i]),
+                    file_path: String(params[i + 1]),
+                    file_name: String(params[i + 2]),
+                    blob_id: String(params[i + 3]),
+                    snapshot_id: params[i + 4] != null ? Number(params[i + 4]) : null,
+                    last_seen_at: new Date()
+                };
+                repoFiles.set(`${rf.repository_id}::${rf.file_path}`, rf);
+                rows.push(rf);
+            }
+            return { rows, rowCount: rows.length };
+        }
+
+        // INSERT INTO repo_trees (batched 3-param tuples)
+        if (norm.startsWith('INSERT INTO REPO_TREES')) {
+            const rows = [];
+            for (let i = 0; i + 2 < params.length; i += 3) {
+                const rt = {
+                    repository_id: Number(params[i]),
+                    tree_id: String(params[i + 1]),
+                    snapshot_id: params[i + 2] != null ? Number(params[i + 2]) : null,
+                    last_seen_at: new Date()
+                };
+                repoTrees.set(`${rt.repository_id}::${rt.tree_id}`, rt);
+                rows.push(rt);
+            }
+            return { rows, rowCount: rows.length };
+        }
+
+        // getRepoSnapshotState query: SELECT r.active_snapshot_id, EXISTS (... repo_snapshots ...) AS has_snapshots
+        if (norm.includes('ACTIVE_SNAPSHOT_ID') && norm.includes('HAS_SNAPSHOTS')) {
+            const repoId = Number(params[0]);
+            const repo = repositories.get(repoId);
+            if (!repo) return { rows: [], rowCount: 0 };
+            let hasSnapshots = false;
+            for (const snap of repoSnapshots.values()) {
+                if (Number(snap.repository_id) === repoId) {
+                    hasSnapshots = true;
+                    break;
+                }
+            }
+            return { rows: [{ active_snapshot_id: repo.active_snapshot_id ?? null, has_snapshots: hasSnapshots }], rowCount: 1 };
         }
 
         // DELETE FROM repo_files / repo_trees
@@ -443,6 +518,29 @@ export function createMockDbPool() {
             return { rows: [], rowCount: count };
         }
 
+        // Unscoped getBlob lookup through active repo_files membership (WHERE rf.blob_id = $1)
+        if (!norm.startsWith('WITH ') && norm.includes('FROM REPO_FILES RF') && norm.includes('WHERE RF.BLOB_ID = $1')) {
+            const blobId = String(params[0] || '');
+            const matches = [];
+            for (const rf of repoFiles.values()) {
+                if (rf.blob_id !== blobId) continue;
+                const repo = repositories.get(Number(rf.repository_id));
+                if (!repo || repo.active_snapshot_id == null) continue;
+                const b = blobs.get(rf.blob_id);
+                if (!b) continue;
+                matches.push({
+                    ...b,
+                    repository_id: rf.repository_id,
+                    file_path: rf.file_path,
+                    file_name: rf.file_name,
+                    last_seen_at: rf.last_seen_at,
+                    project: repo.name
+                });
+            }
+            matches.sort((a, b) => new Date(b.last_seen_at || 0).getTime() - new Date(a.last_seen_at || 0).getTime());
+            return { rows: matches.slice(0, 1), rowCount: Math.min(1, matches.length) };
+        }
+
         // SELECT ... FROM repo_files rf JOIN blobs b JOIN repositories r (mcp.js read_blob by file_path only — exclude CTE search/bridge queries)
         if (!norm.startsWith('WITH ') && norm.includes('FROM REPO_FILES RF') && norm.includes('JOIN BLOBS B')) {
             const cleanPath = String(params[0] || '');
@@ -469,12 +567,16 @@ export function createMockDbPool() {
             return { rows: matches.slice(0, 1), rowCount: Math.min(1, matches.length) };
         }
 
-        // INSERT INTO repositories
+        // INSERT INTO repositories (supports ON CONFLICT (name) DO UPDATE)
         if (norm.startsWith('INSERT INTO REPOSITORIES')) {
             const name = String(params[0] ?? '').trim();
             const description = String(params[1] ?? '');
+            const upsertOnConflict = norm.includes('ON CONFLICT') && norm.includes('DO UPDATE');
             for (const existing of repositories.values()) {
                 if (existing.name === name) {
+                    if (upsertOnConflict) {
+                        return { rows: [existing], rowCount: 1 };
+                    }
                     const dupErr = new Error(`duplicate key value violates unique constraint "repositories_name_key"`);
                     dupErr.code = '23505';
                     throw dupErr;
@@ -486,7 +588,7 @@ export function createMockDbPool() {
             return { rows: [row], rowCount: 1 };
         }
 
-        // DELETE FROM repositories WHERE id = $1
+        // DELETE FROM repositories WHERE id = $1 (preserves shared immutable blobs referenced by other repos)
         if (norm.startsWith('DELETE FROM REPOSITORIES')) {
             const repoId = Number(params[0]);
             const existed = repositories.delete(repoId);
@@ -497,10 +599,23 @@ export function createMockDbPool() {
                 if (Number(rt.repository_id) === repoId) repoTrees.delete(k);
             }
             for (const [k, s] of repoSnapshots.entries()) {
-                if (Number(s.repository_id) === repoId) repoSnapshots.delete(k);
+                if (Number(s.repository_id) === repoId) {
+                    for (const [sk, so] of repoStagingObjects.entries()) {
+                        if (Number(so.snapshot_id) === Number(s.id)) repoStagingObjects.delete(sk);
+                    }
+                    repoSnapshots.delete(k);
+                }
             }
+            const referencedBlobIds = new Set();
+            for (const rf of repoFiles.values()) referencedBlobIds.add(rf.blob_id);
             for (const [bId, b] of blobs.entries()) {
-                if (Number(b.repository_id) === repoId) blobs.delete(bId);
+                if (Number(b.repository_id) === repoId) {
+                    if (referencedBlobIds.has(bId)) {
+                        b.repository_id = null;
+                    } else {
+                        blobs.delete(bId);
+                    }
+                }
             }
             for (let i = codeSymbols.length - 1; i >= 0; i--) {
                 if (Number(codeSymbols[i].repository_id) === repoId) codeSymbols.splice(i, 1);
@@ -716,10 +831,17 @@ export function createMockDbPool() {
             return { rows: [{ cnt: matching.length, stale_cnt: staleCnt }], rowCount: 1 };
         }
 
-        // 2-Hop Graph Bridge query (WITH bridge_neighbors / scoped_blobs ... bridge_neighbors AS (...))
+        // 2-Hop Graph Bridge query (supports paired unnest($1::int[], $2::text[]) arrays)
         if (norm.includes('WITH BRIDGE_NEIGHBORS') || norm.includes('BRIDGE_NEIGHBORS AS (')) {
             const repoIds = Array.isArray(params[0]) ? params[0].map(Number) : [];
             const seedPaths = Array.isArray(params[1]) ? params[1].map(normalizePosixRelPath) : [];
+            const isPaired = norm.includes('UNNEST($1::INT[], $2::TEXT[])') && repoIds.length === seedPaths.length;
+            const pairedSeedKeys = new Set();
+            if (isPaired) {
+                for (let i = 0; i < repoIds.length; i++) {
+                    pairedSeedKeys.add(`${repoIds[i]}::${seedPaths[i]}`);
+                }
+            }
             const maxRows = Number(params[2]) || 60;
 
             const latestBlobs = getLatestDeduplicatedBlobs(null).filter(
@@ -735,7 +857,10 @@ export function createMockDbPool() {
                 const cleanEdgeSrc = normalizePosixRelPath(edge.source_path);
 
                 // Outbound: seed imports neighbor
-                if (seedPaths.includes(cleanEdgeSrc)) {
+                const outboundMatch = isPaired
+                    ? pairedSeedKeys.has(`${edgeRepoId}::${cleanEdgeSrc}`)
+                    : seedPaths.includes(cleanEdgeSrc);
+                if (outboundMatch) {
                     for (const b of latestBlobs) {
                         if (Number(b.repository_id) !== edgeRepoId) continue;
                         const cleanCandPath = normalizePosixRelPath(b.file_path);
@@ -766,7 +891,9 @@ export function createMockDbPool() {
                 }
 
                 // Inbound: neighbor imports seed
-                for (const seedPath of seedPaths) {
+                for (let sIdx = 0; sIdx < seedPaths.length; sIdx++) {
+                    const seedPath = seedPaths[sIdx];
+                    if (isPaired && repoIds[sIdx] !== edgeRepoId) continue;
                     if (cleanEdgeSrc === seedPath) continue;
                     if (edgeResolvesToPath(cleanEdgeSrc, edge.target_path, seedPath)) {
                         const b = latestBlobs.find(

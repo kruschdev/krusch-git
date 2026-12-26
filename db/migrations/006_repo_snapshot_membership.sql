@@ -40,9 +40,30 @@ BEGIN
     ALTER TABLE trees
       ADD CONSTRAINT trees_repository_id_fkey
       FOREIGN KEY (repository_id) REFERENCES repositories(id) ON DELETE SET NULL;
+
+    fk_name := NULL;
+    SELECT tc.constraint_name INTO fk_name
+      FROM information_schema.table_constraints tc
+      JOIN information_schema.key_column_usage kcu
+        ON tc.constraint_name = kcu.constraint_name
+       AND tc.table_schema = kcu.table_schema
+     WHERE tc.table_schema = current_schema()
+       AND tc.table_name = 'commits'
+       AND kcu.column_name = 'repository_id'
+       AND tc.constraint_type = 'FOREIGN KEY'
+     LIMIT 1;
+    IF fk_name IS NOT NULL THEN
+        EXECUTE format('ALTER TABLE commits DROP CONSTRAINT %I', fk_name);
+    END IF;
+    ALTER TABLE commits
+      ADD CONSTRAINT commits_repository_id_fkey
+      FOREIGN KEY (repository_id) REFERENCES repositories(id) ON DELETE SET NULL;
 END $$;
 
--- 2. Snapshot lifecycle table
+CREATE INDEX IF NOT EXISTS idx_commits_parent_id ON commits (parent_id);
+CREATE INDEX IF NOT EXISTS idx_commits_tree_id ON commits (tree_id);
+
+-- 2. Snapshot lifecycle table & staging lease object pins
 CREATE TABLE IF NOT EXISTS repo_snapshots (
     id BIGSERIAL PRIMARY KEY,
     repository_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
@@ -51,10 +72,22 @@ CREATE TABLE IF NOT EXISTS repo_snapshots (
     commit_id VARCHAR(40),
     error_message TEXT,
     started_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    lease_expires_at TIMESTAMPTZ NOT NULL DEFAULT (CURRENT_TIMESTAMP + INTERVAL '30 minutes'),
     published_at TIMESTAMPTZ
 );
+ALTER TABLE repo_snapshots
+    ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ NOT NULL DEFAULT (CURRENT_TIMESTAMP + INTERVAL '30 minutes');
 CREATE INDEX IF NOT EXISTS idx_repo_snapshots_repo_status
     ON repo_snapshots (repository_id, status, id DESC);
+
+CREATE TABLE IF NOT EXISTS repo_snapshot_staging_objects (
+    snapshot_id BIGINT NOT NULL REFERENCES repo_snapshots(id) ON DELETE CASCADE,
+    object_type VARCHAR(10) NOT NULL CHECK (object_type IN ('blob', 'tree', 'commit')),
+    object_id VARCHAR(40) NOT NULL,
+    PRIMARY KEY (snapshot_id, object_type, object_id)
+);
+CREATE INDEX IF NOT EXISTS idx_staging_objects_lookup
+    ON repo_snapshot_staging_objects (object_type, object_id);
 
 ALTER TABLE repositories
     ADD COLUMN IF NOT EXISTS active_snapshot_id BIGINT REFERENCES repo_snapshots(id) ON DELETE SET NULL;
@@ -75,6 +108,23 @@ CREATE INDEX IF NOT EXISTS idx_repo_files_repo_snapshot ON repo_files (repositor
 CREATE INDEX IF NOT EXISTS idx_repo_files_path_trgm ON repo_files USING gin (file_path gin_trgm_ops);
 CREATE INDEX IF NOT EXISTS idx_repo_files_name_trgm ON repo_files USING gin (file_name gin_trgm_ops);
 
+-- Content-derived FTS on immutable blobs (no original-owner file_name/file_path leakage)
+-- and membership-derived FTS on repo_files (current repository path/name only).
+ALTER TABLE blobs ADD COLUMN IF NOT EXISTS content_tsv tsvector
+    GENERATED ALWAYS AS (
+        setweight(to_tsvector('english', translate(regexp_replace(coalesce(symbol_spine, ''), '([a-z0-9])([A-Z])', '\1 \2', 'g'), '_/.-', '    ')), 'A') ||
+        setweight(to_tsvector('simple', coalesce(symbol_spine, '')), 'B') ||
+        setweight(to_tsvector('english', coalesce(summary, '')), 'C')
+    ) STORED;
+CREATE INDEX IF NOT EXISTS idx_blobs_content_tsv ON blobs USING gin(content_tsv);
+
+ALTER TABLE repo_files ADD COLUMN IF NOT EXISTS path_tsv tsvector
+    GENERATED ALWAYS AS (
+        setweight(to_tsvector('simple', coalesce(file_name, '') || ' ' || coalesce(file_path, '')), 'A') ||
+        setweight(to_tsvector('english', translate(regexp_replace(coalesce(file_name, '') || ' ' || coalesce(file_path, ''), '([a-z0-9])([A-Z])', '\1 \2', 'g'), '_/.-', '    ')), 'A')
+    ) STORED;
+CREATE INDEX IF NOT EXISTS idx_repo_files_path_tsv ON repo_files USING gin(path_tsv);
+
 -- 4. Per-repository tree membership
 CREATE TABLE IF NOT EXISTS repo_trees (
     repository_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
@@ -85,7 +135,7 @@ CREATE TABLE IF NOT EXISTS repo_trees (
 );
 CREATE INDEX IF NOT EXISTS idx_repo_trees_tree_id ON repo_trees (tree_id);
 
--- 5. Idempotent backfill from existing blobs/trees (preserves all embeddings & summaries)
+-- 5. Idempotent backfill from existing blobs/trees for repos that have never entered snapshot management
 INSERT INTO repo_files (repository_id, file_path, file_name, blob_id, last_seen_at)
 SELECT DISTINCT ON (b.repository_id, b.file_path)
        b.repository_id,
@@ -96,6 +146,7 @@ SELECT DISTINCT ON (b.repository_id, b.file_path)
   FROM blobs b
  WHERE b.repository_id IS NOT NULL
    AND b.file_path IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = b.repository_id)
  ORDER BY b.repository_id, b.file_path,
           COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST,
           b.id DESC
@@ -105,6 +156,7 @@ INSERT INTO repo_trees (repository_id, tree_id, last_seen_at)
 SELECT DISTINCT t.repository_id, t.id, COALESCE(t.created_at, CURRENT_TIMESTAMP)
   FROM trees t
  WHERE t.repository_id IS NOT NULL
+   AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = t.repository_id)
 ON CONFLICT (repository_id, tree_id) DO NOTHING;
 
 -- 6. Seed an initial published snapshot row for backfilled repos lacking active_snapshot_id

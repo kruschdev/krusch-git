@@ -74,12 +74,27 @@ export function buildBackfillQuery({
             targetPredicate = `(b.embedding IS NULL OR b.embed_model IS DISTINCT FROM $${params.length})`;
         }
         const queryText = `
-            SELECT rf.blob_id AS id, rf.file_name, rf.file_path, b.size, b.summary, b.embed_model, r.name AS repo_name
-            FROM repo_files rf
-            JOIN blobs b ON b.id = rf.blob_id
-            JOIN repositories r ON r.id = rf.repository_id
-            WHERE ${targetPredicate}${repoClause}
-            ORDER BY b.size ASC`;
+            WITH candidates AS (
+                SELECT rf.blob_id AS id, rf.file_name, rf.file_path, b.size, b.summary, b.embed_model, r.name AS repo_name
+                FROM repo_files rf
+                JOIN blobs b ON b.id = rf.blob_id
+                JOIN repositories r ON r.id = rf.repository_id
+                WHERE r.active_snapshot_id IS NOT NULL
+                  AND ${targetPredicate}${repoClause}
+                UNION ALL
+                (SELECT DISTINCT ON (b.repository_id, b.file_path)
+                       b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, r.name AS repo_name
+                FROM blobs b
+                JOIN repositories r ON r.id = b.repository_id
+                WHERE r.active_snapshot_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                  AND b.file_name IS NOT NULL
+                  AND ${targetPredicate}${repoClause}
+                ORDER BY b.repository_id, b.file_path, COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST, b.id DESC)
+            )
+            SELECT id, file_name, file_path, size, summary, embed_model, repo_name
+            FROM candidates
+            ORDER BY size ASC`;
         return { queryText, params };
     }
 
@@ -168,11 +183,20 @@ export async function main(cliArgs = process.argv.slice(2)) {
     if (reembedStaleModel) console.log('Mode: --reembed-stale-model (latest blobs missing or != active model)');
     else if (latestOnly) console.log('Mode: --latest-only (latest blobs missing embeddings)');
 
+    let useRepoFiles = false;
+    try {
+        const regRes = await pool.query(`SELECT to_regclass('public.repo_files') AS tbl`);
+        useRepoFiles = Boolean(regRes.rows?.[0]?.tbl);
+    } catch {
+        useRepoFiles = false;
+    }
+
     const { queryText, params } = buildBackfillQuery({
         allRepos,
         projectFilter,
         reembedStaleModel,
         latestOnly,
+        useRepoFiles,
         activeModel
     });
 

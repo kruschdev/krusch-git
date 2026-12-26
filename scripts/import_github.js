@@ -87,25 +87,68 @@ export async function populateSymbolsAndEdges(blobHash, repoId, name, parsedSymb
     }
 }
 
-async function processBlob(blobHash, relPath, repoId, targetDir) {
+async function pinStagingObject(snapshotId, objectType, objectId) {
+    if (!snapshotId) return;
+    await query(
+        `INSERT INTO repo_snapshot_staging_objects (snapshot_id, object_type, object_id)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING`,
+        [snapshotId, objectType, objectId]
+    );
+}
+
+async function collectReachableTrees(treeHash, targetDir, importedTrees, visitedTrees) {
+    assertValidSha(treeHash, 'tree SHA');
+    if (visitedTrees.has(treeHash)) return;
+    visitedTrees.add(treeHash);
+    importedTrees.add(treeHash);
+
+    const { stdout } = await execFilePromise('git', ['ls-tree', '-z', treeHash], {
+        cwd: targetDir,
+        encoding: 'buffer',
+        maxBuffer: 1024 * 1024 * 16
+    });
+    const fatalUtf8 = new TextDecoder('utf-8', { fatal: true });
+    let start = 0;
+    while (start < stdout.length) {
+        const nulIdx = stdout.indexOf(0, start);
+        const end = nulIdx === -1 ? stdout.length : nulIdx;
+        if (end > start) {
+            let line;
+            try {
+                line = fatalUtf8.decode(stdout.subarray(start, end));
+            } catch {
+                throw new Error(`Invalid non-UTF-8 filename in git tree ${treeHash}`);
+            }
+            const match = line.match(/^\d+ (\w+) ([a-f0-9]{40})\t([\s\S]*)$/i);
+            if (match && match[1] === 'tree') {
+                await collectReachableTrees(match[2], targetDir, importedTrees, visitedTrees);
+            }
+        }
+        if (nulIdx === -1) break;
+        start = nulIdx + 1;
+    }
+}
+
+async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = null, stagedAst = null) {
     assertValidSha(blobHash, 'blob SHA');
     if (isSensitiveRepoPath(relPath)) {
         console.log(`[Import] Skipping sensitive path: ${relPath}`);
         return;
     }
+    await pinStagingObject(snapshotId, 'blob', blobHash);
     const ext = path.extname(relPath).toLowerCase();
     const existing = await query(`SELECT id FROM blobs WHERE id = $1`, [blobHash]);
     if (existing.rows.length > 0) {
         await query(`UPDATE blobs SET last_seen_at = CURRENT_TIMESTAMP WHERE id = $1`, [blobHash]);
-        // Retry/populate path-specific symbols & edges if either symbols or edges are absent for this (repo, path)
+        // Retry/populate path-specific symbols & edges if absent for THIS exact (repo, path, blob_id)
         if (isEmbeddable(ext)) {
             const symExists = await query(
-                `SELECT 1 FROM code_symbols WHERE repository_id = $1 AND file_path = $2 LIMIT 1`,
-                [repoId, relPath]
+                `SELECT 1 FROM code_symbols WHERE repository_id = $1 AND file_path = $2 AND blob_id = $3 LIMIT 1`,
+                [repoId, relPath, blobHash]
             );
             const edgeExists = await query(
-                `SELECT 1 FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2 LIMIT 1`,
-                [repoId, relPath]
+                `SELECT 1 FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2 AND source_blob_id = $3 LIMIT 1`,
+                [repoId, relPath, blobHash]
             );
             if (symExists.rows.length === 0 || edgeExists.rows.length === 0) {
                 const { stdout } = await execFilePromise('git', ['cat-file', '-p', blobHash], {
@@ -120,7 +163,11 @@ async function processBlob(blobHash, relPath, repoId, targetDir) {
                 const missingSyms = symExists.rows.length === 0 && syms.length > 0;
                 const missingEdges = edgeExists.rows.length === 0 && imps.length > 0;
                 if (missingSyms || missingEdges) {
-                    await populateSymbolsAndEdges(blobHash, repoId, relPath, syms, imps);
+                    if (Array.isArray(stagedAst)) {
+                        stagedAst.push({ blobHash, repoId, relPath, syms, imps });
+                    } else {
+                        await populateSymbolsAndEdges(blobHash, repoId, relPath, syms, imps);
+                    }
                 }
             }
         }
@@ -175,7 +222,11 @@ async function processBlob(blobHash, relPath, repoId, targetDir) {
     }
 
     if (isEmbeddable(ext)) {
-        await populateSymbolsAndEdges(blobHash, repoId, relPath, parsedSymbols, parsedImports);
+        if (Array.isArray(stagedAst)) {
+            stagedAst.push({ blobHash, repoId, relPath, syms: parsedSymbols, imps: parsedImports });
+        } else {
+            await populateSymbolsAndEdges(blobHash, repoId, relPath, parsedSymbols, parsedImports);
+        }
     }
 }
 
@@ -183,6 +234,7 @@ async function processTree(treeHash, repoId, targetDir, prefix = '', tracker = n
     assertValidSha(treeHash, 'tree SHA');
     if (tracker) {
         tracker.trees.add(treeHash);
+        await pinStagingObject(tracker.snapshotId, 'tree', treeHash);
     }
 
     const { stdout } = await execFilePromise('git', ['ls-tree', '-z', treeHash], {
@@ -229,7 +281,7 @@ async function processTree(treeHash, repoId, targetDir, prefix = '', tracker = n
                 console.log(`[Import] Skipping sensitive path: ${fullRelPath}`);
                 continue;
             }
-            await processBlob(objectId, fullRelPath, repoId, targetDir);
+            await processBlob(objectId, fullRelPath, repoId, targetDir, tracker?.snapshotId || null, tracker?.stagedAst || null);
             if (tracker && tracker.files) {
                 tracker.files.push({
                     filePath: fullRelPath,
@@ -270,77 +322,106 @@ async function main() {
     const repoName = path.basename(targetDir);
     console.log(`Starting GitHub Import for: ${repoName}`);
 
-    // Get or Create Repo
-    let repoId;
-    const res = await query(`SELECT id FROM repositories WHERE name = $1`, [repoName]);
-    if (res.rows.length > 0) {
-        repoId = res.rows[0].id;
-    } else {
-        const inserted = await query(`INSERT INTO repositories (name, description) VALUES ($1, $2) RETURNING id`, [repoName, `Imported from git repository`]);
-        repoId = inserted.rows[0].id;
-    }
+    // Atomic Get or Create Repo (prevents concurrent first-import UNIQUE race)
+    const repoRes = await query(
+        `INSERT INTO repositories (name, description)
+         VALUES ($1, $2)
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+         RETURNING id`,
+        [repoName, `Imported from git repository`]
+    );
+    const repoId = repoRes.rows[0].id;
 
-    // Fetch Commits
-    // Format: Hash|ParentHash|AuthorName|CommitMessage
-    const { stdout: logOut } = await execFilePromise('git', ['log', '--reverse', '--format=%H|%P|%an|%s'], { cwd: targetDir });
-    const commits = logOut.trim().split('\n').filter(l => l.length > 0);
+    // Register staging snapshot before traversal so concurrent GC never deletes staged objects
+    const snapRes = await query(
+        `INSERT INTO repo_snapshots (repository_id, status, lease_expires_at)
+         VALUES ($1, 'staging', CURRENT_TIMESTAMP + INTERVAL '30 minutes')
+         RETURNING id`,
+        [repoId]
+    );
+    const snapshotId = snapRes.rows[0].id;
 
-    console.log(`Found ${commits.length} commits to process...`);
+    try {
+        // Fetch Commits
+        // Format: Hash|ParentHash|AuthorName|CommitMessage
+        const { stdout: logOut } = await execFilePromise('git', ['log', '--reverse', '--format=%H|%P|%an|%s'], { cwd: targetDir });
+        const commits = logOut.trim().split('\n').filter(l => l.length > 0);
 
-    let latestCommitSha = null;
-    let latestTreeSha = null;
-    const importedTrees = new Set();
-    let headFiles = [];
+        console.log(`Found ${commits.length} commits to process...`);
 
-    for (let i = 0; i < commits.length; i++) {
-        const line = commits[i];
-        const parts = line.split('|');
-        const hash = parts[0];
-        assertValidSha(hash, 'commit SHA');
-        // Git log parent hashes are space separated. Take the first one for simplicity.
-        const parentHash = parts[1] ? parts[1].split(' ')[0] : null;
-        if (parentHash) assertValidSha(parentHash, 'parent commit SHA');
-        const author = parts[2] || 'Unknown';
-        const message = parts.slice(3).join('|') || 'No message';
+        let latestCommitSha = null;
+        let latestTreeSha = null;
+        const importedTrees = new Set();
+        const visitedTrees = new Set();
+        const stagedAst = [];
+        let headFiles = [];
 
-        const existingCommit = await query(`SELECT id, tree_id FROM commits WHERE id = $1`, [hash]);
-        if (existingCommit.rows.length > 0) {
+        for (let i = 0; i < commits.length; i++) {
+            const line = commits[i];
+            const parts = line.split('|');
+            const hash = parts[0];
+            assertValidSha(hash, 'commit SHA');
+            // Git log parent hashes are space separated. Take the first one for simplicity.
+            const parentHash = parts[1] ? parts[1].split(' ')[0] : null;
+            if (parentHash) assertValidSha(parentHash, 'parent commit SHA');
+            const author = parts[2] || 'Unknown';
+            const message = parts.slice(3).join('|') || 'No message';
+
+            await query(
+                `UPDATE repo_snapshots SET lease_expires_at = CURRENT_TIMESTAMP + INTERVAL '30 minutes' WHERE id = $1`,
+                [snapshotId]
+            );
+            await pinStagingObject(snapshotId, 'commit', hash);
+
+            const existingCommit = await query(`SELECT id, tree_id FROM commits WHERE id = $1`, [hash]);
+            if (existingCommit.rows.length > 0) {
+                const existingTreeId = existingCommit.rows[0].tree_id;
+                await collectReachableTrees(existingTreeId, targetDir, importedTrees, visitedTrees);
+                latestCommitSha = hash;
+                latestTreeSha = existingTreeId;
+                continue;
+            }
+
+            console.log(`[${i + 1}/${commits.length}] Importing commit: ${hash.substring(0, 7)} - ${message}`);
+
+            // Get Tree Hash
+            const { stdout: treeOut } = await execFilePromise('git', ['show', '-s', '--format=%T', hash], { cwd: targetDir });
+            const treeHash = treeOut.trim();
+            assertValidSha(treeHash, 'commit tree SHA');
+
+            const isLastCommit = i === commits.length - 1;
+            const commitFiles = isLastCommit ? [] : null;
+            await processTree(treeHash, repoId, targetDir, '', {
+                trees: importedTrees,
+                files: commitFiles,
+                snapshotId,
+                stagedAst: isLastCommit ? stagedAst : null
+            });
+            if (isLastCommit) {
+                headFiles = commitFiles;
+            }
+
+            // Insert Commit
+            await query(
+                `INSERT INTO commits (id, repository_id, tree_id, parent_id, message, author) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING`,
+                [hash, repoId, treeHash, parentHash, message, author]
+            );
+
             latestCommitSha = hash;
-            latestTreeSha = existingCommit.rows[0].tree_id;
-            continue;
+            latestTreeSha = treeHash;
         }
 
-        console.log(`[${i + 1}/${commits.length}] Importing commit: ${hash.substring(0, 7)} - ${message}`);
-
-        // Get Tree Hash
-        const { stdout: treeOut } = await execFilePromise('git', ['show', '-s', '--format=%T', hash], { cwd: targetDir });
-        const treeHash = treeOut.trim();
-        assertValidSha(treeHash, 'commit tree SHA');
-
-        const isLastCommit = i === commits.length - 1;
-        const commitFiles = isLastCommit ? [] : null;
-        await processTree(treeHash, repoId, targetDir, '', { trees: importedTrees, files: commitFiles });
-        if (isLastCommit) {
-            headFiles = commitFiles;
+        // If HEAD commit already existed, collect its tree membership into headFiles/importedTrees
+        if (latestCommitSha && latestTreeSha && headFiles.length === 0) {
+            await processTree(latestTreeSha, repoId, targetDir, '', {
+                trees: importedTrees,
+                files: headFiles,
+                snapshotId,
+                stagedAst
+            });
         }
 
-        // Insert Commit
-        await query(
-            `INSERT INTO commits (id, repository_id, tree_id, parent_id, message, author) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING`,
-            [hash, repoId, treeHash, parentHash, message, author]
-        );
-
-        latestCommitSha = hash;
-        latestTreeSha = treeHash;
-    }
-
-    // If HEAD commit already existed, collect its tree membership into headFiles/importedTrees
-    if (latestCommitSha && latestTreeSha && headFiles.length === 0) {
-        await processTree(latestTreeSha, repoId, targetDir, '', { trees: importedTrees, files: headFiles });
-    }
-
-    // Publish repo_trees (all imported trees) and repo_files (HEAD only) atomically
-    if (latestCommitSha) {
+        // Publish repo_trees (all reachable commit trees), repo_files (HEAD only), and staged AST atomically
         const { stdout: branchOut } = await execFilePromise('git', ['branch', '--show-current'], { cwd: targetDir });
         const branchName = branchOut.trim() || 'main';
 
@@ -349,15 +430,8 @@ async function main() {
             await client.query('BEGIN');
             await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
 
-            const snapRes = await client.query(
-                `INSERT INTO repo_snapshots (repository_id, status, root_tree_id, commit_id, published_at)
-                 VALUES ($1, 'published', $2, $3, CURRENT_TIMESTAMP)
-                 RETURNING id`,
-                [repoId, latestTreeSha, latestCommitSha]
-            );
-            const snapshotId = snapRes.rows[0].id;
-
             const BATCH_SIZE = 100;
+            const AST_BATCH = 50;
             const treeIds = [...importedTrees];
             for (let i = 0; i < treeIds.length; i += BATCH_SIZE) {
                 const batch = treeIds.slice(i, i + BATCH_SIZE);
@@ -401,19 +475,85 @@ async function main() {
                 );
             }
 
-            await client.query(
-                `DELETE FROM repo_files WHERE repository_id = $1 AND snapshot_id IS DISTINCT FROM $2`,
-                [repoId, snapshotId]
-            );
-
-            const branchRes = await client.query(`SELECT id FROM branches WHERE repository_id = $1 AND name = $2`, [repoId, branchName]);
-            if (branchRes.rows.length > 0) {
-                await client.query(`UPDATE branches SET commit_id = $1 WHERE repository_id = $2 AND name = $3`, [latestCommitSha, repoId, branchName]);
-            } else {
-                await client.query(`INSERT INTO branches (repository_id, name, commit_id) VALUES ($1, $2, $3)`, [repoId, branchName, latestCommitSha]);
+            // Apply staged HEAD symbols & edges inside publish tx
+            for (const entry of stagedAst) {
+                await client.query(`DELETE FROM code_symbols WHERE repository_id = $1 AND file_path = $2`, [entry.repoId, entry.relPath]);
+                await client.query(`DELETE FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2`, [entry.repoId, entry.relPath]);
+                if (entry.syms && entry.syms.length > 0) {
+                    for (let i = 0; i < entry.syms.length; i += AST_BATCH) {
+                        const batch = entry.syms.slice(i, i + AST_BATCH);
+                        const values = [];
+                        const params = [];
+                        let pIdx = 1;
+                        for (const sym of batch) {
+                            const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
+                            values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9})`);
+                            params.push(entry.blobHash, entry.repoId, entry.relPath, sym.name, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash);
+                            pIdx += 10;
+                        }
+                        await client.query(
+                            `INSERT INTO code_symbols (blob_id, repository_id, file_path, symbol_name, symbol_type, start_line, end_line, signature, content, symbol_hash)
+                             VALUES ${values.join(', ')}`,
+                            params
+                        );
+                    }
+                }
+                if (entry.imps && entry.imps.length > 0) {
+                    for (let i = 0; i < entry.imps.length; i += AST_BATCH) {
+                        const batch = entry.imps.slice(i, i + AST_BATCH);
+                        const values = [];
+                        const params = [];
+                        let pIdx = 1;
+                        for (const imp of batch) {
+                            values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5})`);
+                            params.push(entry.repoId, entry.blobHash, entry.relPath, imp.targetPath, imp.relation, imp.symbols);
+                            pIdx += 6;
+                        }
+                        await client.query(
+                            `INSERT INTO code_symbol_edges (repository_id, source_blob_id, source_path, target_path, relation, symbols)
+                             VALUES ${values.join(', ')}`,
+                            params
+                        );
+                    }
+                }
             }
 
+            const prunedRes = await client.query(
+                `DELETE FROM repo_files WHERE repository_id = $1 AND snapshot_id IS DISTINCT FROM $2 RETURNING file_path`,
+                [repoId, snapshotId]
+            );
+            const deletedPaths = (prunedRes.rows || []).map((r) => r.file_path);
+            if (deletedPaths.length > 0) {
+                await client.query(
+                    `DELETE FROM code_symbols WHERE repository_id = $1 AND file_path = ANY($2::text[])`,
+                    [repoId, deletedPaths]
+                );
+                await client.query(
+                    `DELETE FROM code_symbol_edges WHERE repository_id = $1 AND source_path = ANY($2::text[])`,
+                    [repoId, deletedPaths]
+                );
+            }
+
+            if (latestCommitSha) {
+                await client.query(
+                    `INSERT INTO branches (repository_id, name, commit_id)
+                     VALUES ($1, $2, $3)
+                     ON CONFLICT (repository_id, name) DO UPDATE SET commit_id = EXCLUDED.commit_id`,
+                    [repoId, branchName, latestCommitSha]
+                );
+            }
+
+            await client.query(
+                `UPDATE repo_snapshots
+                    SET status = 'published',
+                        root_tree_id = $2,
+                        commit_id = $3,
+                        published_at = CURRENT_TIMESTAMP
+                  WHERE id = $1`,
+                [snapshotId, latestTreeSha, latestCommitSha]
+            );
             await client.query(`UPDATE repositories SET active_snapshot_id = $2 WHERE id = $1`, [repoId, snapshotId]);
+            await client.query(`DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`, [snapshotId]);
             await client.query('COMMIT');
         } catch (err) {
             try {
@@ -425,7 +565,20 @@ async function main() {
         } finally {
             client.release();
         }
-        console.log(`✅ Import complete! Branch '${branchName}' updated to point to ${latestCommitSha.substring(0, 7)}`);
+        if (latestCommitSha) {
+            console.log(`✅ Import complete! Branch '${branchName}' updated to point to ${latestCommitSha.substring(0, 7)}`);
+        }
+    } catch (err) {
+        try {
+            await query(
+                `UPDATE repo_snapshots SET status = 'aborted', error_message = $2 WHERE id = $1`,
+                [snapshotId, String(err?.message || err).slice(0, 1000)]
+            );
+            await query(`DELETE FROM repo_snapshot_staging_objects WHERE snapshot_id = $1`, [snapshotId]);
+        } catch (abortErr) {
+            console.error(`[Import] Failed marking snapshot ${snapshotId} aborted: ${abortErr.message}`);
+        }
+        throw err;
     }
 
     await pool.end();

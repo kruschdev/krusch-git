@@ -497,7 +497,10 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                             JOIN repositories r ON r.id = rf.repository_id
                             WHERE (rf.file_path = $1 OR rf.file_path = $2 OR rf.file_name = $1)
                               ${resolvedRepoId ? 'AND rf.repository_id = $3' : ''}
-                            ORDER BY rf.last_seen_at DESC LIMIT 1
+                            ORDER BY CASE WHEN rf.file_path = $1 OR rf.file_path = $2 THEN 0 ELSE 1 END ASC,
+                                     rf.last_seen_at DESC,
+                                     rf.file_path ASC
+                            LIMIT 1
                         `, resolvedRepoId ? [cleanFilePath, file_path, resolvedRepoId] : [cleanFilePath, file_path]);
                     } catch (schemaErr) {
                         if (!schemaErr || (schemaErr.code !== '42P01' && schemaErr.code !== '42703')) {
@@ -507,16 +510,20 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                     }
 
                     if (!blobRes.rows.length) {
-                        // Fall back to legacy blobs only for repos without active_snapshot_id (or pre-006 schema)
+                        // Fall back to legacy blobs only for repos that have never entered snapshot management (or pre-006 schema)
                         try {
                             blobRes = await pool.query(`
                                 SELECT b.*, r.name AS project
                                 FROM blobs b
                                 JOIN repositories r ON b.repository_id = r.id
                                 WHERE r.active_snapshot_id IS NULL
+                                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
                                   AND (b.file_path = $1 OR b.file_path = $2 OR b.file_name = $1)
                                   ${resolvedRepoId ? 'AND b.repository_id = $3' : ''}
-                                ORDER BY b.last_seen_at DESC LIMIT 1
+                                ORDER BY CASE WHEN b.file_path = $1 OR b.file_path = $2 THEN 0 ELSE 1 END ASC,
+                                         b.last_seen_at DESC,
+                                         b.file_path ASC
+                                LIMIT 1
                             `, resolvedRepoId ? [cleanFilePath, file_path, resolvedRepoId] : [cleanFilePath, file_path]);
                         } catch (legacyErr) {
                             if (!legacyErr || (legacyErr.code !== '42P01' && legacyErr.code !== '42703')) {
@@ -528,7 +535,10 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                                 JOIN repositories r ON b.repository_id = r.id
                                 WHERE (b.file_path = $1 OR b.file_path = $2 OR b.file_name = $1)
                                   ${resolvedRepoId ? 'AND b.repository_id = $3' : ''}
-                                ORDER BY b.last_seen_at DESC LIMIT 1
+                                ORDER BY CASE WHEN b.file_path = $1 OR b.file_path = $2 THEN 0 ELSE 1 END ASC,
+                                         b.last_seen_at DESC,
+                                         b.file_path ASC
+                                LIMIT 1
                             `, resolvedRepoId ? [cleanFilePath, file_path, resolvedRepoId] : [cleanFilePath, file_path]);
                         }
                     }
