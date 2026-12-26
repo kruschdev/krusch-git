@@ -1,25 +1,111 @@
 #!/usr/bin/env node
 /**
  * Advanced Homelab Tag & Summary Optimizer.
- * Reads pointer-based local monorepo files on the fly and generates rich semantic summaries 
- * and developer tags using local qwen2.5-coder:7b.
- * 
+ * Reads pointer-based local monorepo files on the fly and generates rich semantic summaries
+ * and developer tags using 3rd Chair gemma4:e2b with a 1st Chair vllm-d3:q4_k_m System-1
+ * approve/deny verification gate.
+ *
  * Usage:
  *   node scripts/generate_homelab_tags.js --repo=berean
  *   node scripts/generate_homelab_tags.js --all
+ *   node scripts/generate_homelab_tags.js --repo=krusch-git --limit=25
+ *   node scripts/generate_homelab_tags.js --repo=krusch-git --no-verify
  */
 
-import { pool, query } from '../db/pool.js';
+import 'dotenv/config';
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import 'dotenv/config';
+import { pool } from '../db/pool.js';
+import {
+    resolveTagModel,
+    resolveTagHost,
+    resolveSystemOneConfig,
+    probeOllamaModel,
+    probeSystemOne,
+    generateVerifiedTags
+} from '../config/ollama.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const OLLAMA_HOST = process.env.TAG_OLLAMA_HOST || process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
-const MODEL = process.env.TAG_MODEL || 'qwen2.5-coder:7b';
-const CONCURRENCY = parseInt(process.env.TAG_CONCURRENCY || '3', 10);
+export const OLLAMA_HOST = resolveTagHost();
+export const MODEL = resolveTagModel();
+const CONCURRENCY = Math.max(1, parseInt(process.env.TAG_CONCURRENCY || '2', 10) || 2);
 const MONOREPO_ROOT = process.env.MONOREPO_ROOT || path.resolve(__dirname, '../../..');
+
+export const CORE_PRIORITY_REPOS = [
+    'krusch-git',
+    'lib',
+    'krusch-context-mcp',
+    'krusch-stack',
+    'jean-sre',
+    'hydrascope',
+    'krusch-grounded-harness',
+    'krusch-cascade-router',
+    'scripts',
+    'krusch-companion',
+    'roughin-platform'
+];
+
+export const EXCLUDED_ALL_REPOS = [
+    'homelab',
+    'langchainjs', 'ai', 'typescript-sdk', 'mcp-servers', 'mastra', 'langgraphjs',
+    'openai-node', 'generative-ai-js', 'LlamaIndexTS', 'voltagent', 'langchain',
+    'agent-framework', 'ai-agents-for-beginners', 'goose-repo', 'generative-ai',
+    'openai-cookbook', 'beeai-framework', 'GenAI_Agents'
+];
+
+export function buildHomelabTagQuery({ repoFilter = null, limit = null } = {}) {
+    const params = [];
+    let repoClause = '';
+    let orderClause = '';
+
+    if (repoFilter) {
+        params.push(repoFilter);
+        repoClause = ` AND r.name = $${params.length}`;
+        orderClause = `ORDER BY b.size ASC`;
+    } else {
+        params.push(EXCLUDED_ALL_REPOS);
+        repoClause = ` AND r.name != ALL($${params.length})`;
+        params.push(CORE_PRIORITY_REPOS);
+        orderClause = `ORDER BY CASE WHEN b.repo_name = ANY($${params.length}) THEN 0 ELSE 1 END, b.size ASC`;
+    }
+
+    let queryText = `
+        WITH latest_blobs AS (
+            SELECT DISTINCT ON (b.repository_id, b.file_path)
+                b.id,
+                b.file_name,
+                b.file_path,
+                b.size,
+                b.summary,
+                r.name AS repo_name
+            FROM blobs b
+            JOIN repositories r ON b.repository_id = r.id
+            WHERE b.file_path IS NOT NULL
+              AND b.file_name ~ '\\.(js|ts|jsx|tsx|py|sql|sh)$'
+              AND b.size > 30
+              AND b.size < 50000${repoClause}
+            ORDER BY b.repository_id, b.file_path, COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST, b.id DESC
+        )
+        SELECT b.id, b.file_name, b.file_path, b.size, b.repo_name
+        FROM latest_blobs b
+        WHERE (
+            b.summary IS NULL
+            OR b.summary LIKE E'%\\n%'
+            OR b.summary ~ '^(#!/|import |export |const |let |var |function |class |from |def |//|/\\*|#|\\{|\\[)'
+            OR b.summary !~ ' \\[[a-z0-9_.+-]+(,\\s*[a-z0-9_.+-]+)+\\]$'
+        )
+        ${orderClause}
+    `;
+
+    const parsedLimit = Number(limit);
+    if (Number.isInteger(parsedLimit) && parsedLimit > 0) {
+        params.push(parsedLimit);
+        queryText += ` LIMIT $${params.length}`;
+    }
+
+    return { queryText, params };
+}
 
 const SYSTEM_PROMPT = `You are an elite code architect and librarian. Given a source code file, output a JSON object with:
 - "summary": A highly precise 1-sentence description (max 140 chars) of what this file implements/does. Be specific about the domain, design pattern, or technologies used.
@@ -33,66 +119,29 @@ Example output:
 {"summary":"Connection pool initialization and transaction helper wrapper for PostgreSQL database","tags":["database","postgres","pool","transactions","sql"]}`;
 
 /**
- * Request structured tags and summary from Ollama
+ * Request structured tags and summary from Ollama (with optional System-1 approve/deny gate).
  */
-async function generateTags(content, fileName) {
-    const truncated = content.substring(0, 5000); // 5k chars provides ample context
-    const prompt = `File: ${fileName}\n\n\`\`\`\n${truncated}\n\`\`\``;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30_000);
-    try {
-        const resp = await fetch(`${OLLAMA_HOST}/api/generate`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                model: MODEL,
-                system: SYSTEM_PROMPT,
-                prompt,
-                stream: false,
-                keep_alive: -1,
-                options: {
-                    num_ctx: 16384,
-                    temperature: 0.1,
-                    num_predict: 250,
-                    top_p: 0.9
-                }
-            }),
-            signal: controller.signal
-        });
-
-        if (!resp.ok) {
-            const err = await resp.text();
-            throw new Error(`Ollama status ${resp.status}: ${err}`);
-        }
-
-        const data = await resp.json();
-        const raw = data.response?.trim();
-        if (!raw) return null;
-
-        // Parse JSON — handle common LLM quirks
-        let cleaned = raw;
-        cleaned = cleaned.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '');
-        const lastBrace = cleaned.lastIndexOf('}');
-        if (lastBrace > 0) cleaned = cleaned.substring(0, lastBrace + 1);
-
-        const parsed = JSON.parse(cleaned);
-        if (!parsed.summary || !Array.isArray(parsed.tags)) return null;
-
-        return {
-            summary: String(parsed.summary).substring(0, 200),
-            tags: parsed.tags.slice(0, 6).map(t => String(t).toLowerCase().trim().substring(0, 30))
-        };
-    } catch (e) {
-        return null;
-    } finally {
-        clearTimeout(timeout);
-    }
+export async function generateTags(content, fileName, options = {}) {
+    return generateVerifiedTags({
+        content,
+        fileName,
+        systemPrompt: SYSTEM_PROMPT,
+        host: options.host || OLLAMA_HOST,
+        model: options.model || MODEL,
+        maxChars: 5000,
+        maxTags: 6,
+        numPredict: 250,
+        timeoutMs: options.timeoutMs ?? 60_000,
+        verifier: options.verifier || null,
+        maxRetries: options.maxRetries ?? 1,
+        fetchImpl: options.fetchImpl || globalThis.fetch
+    });
 }
 
-async function processBlobs(blobs) {
+async function processBlobs(blobs, verifier) {
     let processed = 0;
     let skipped = 0;
+    let denied = 0;
     let failed = 0;
     const startTime = Date.now();
 
@@ -101,8 +150,8 @@ async function processBlobs(blobs) {
     const logInterval = setInterval(() => {
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         const rate = processed > 0 ? (processed / (Date.now() - startTime) * 1000).toFixed(2) : '0';
-        const pct = ((processed + skipped + failed) / blobs.length * 100).toFixed(1);
-        console.log(`[${elapsed}s] Optimized: ${processed} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s`);
+        const pct = ((processed + skipped + denied + failed) / blobs.length * 100).toFixed(1);
+        console.log(`[${elapsed}s] Optimized: ${processed} | Denied: ${denied} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s`);
     }, 15_000);
 
     const queue = [...blobs];
@@ -140,6 +189,7 @@ async function processBlobs(blobs) {
                 }
                 content = await fs.readFile(realFullPath, 'utf-8');
             } catch (err) {
+                console.warn(`[Tagger] Skipping unreadable file ${blob.repo_name}/${blob.file_path}: ${err.message}`);
                 skipped++;
                 continue;
             }
@@ -156,19 +206,26 @@ async function processBlobs(blobs) {
             }
 
             try {
-                const result = await generateTags(content, blob.file_name || 'unknown');
-                if (result) {
-                    const taggedSummary = `${result.summary} [${result.tags.join(', ')}]`;
+                const outcome = await generateTags(content, blob.file_name || 'unknown', { verifier });
+                if ((outcome.status === 'approved' || outcome.status === 'unverified') && outcome.result) {
+                    const taggedSummary = `${outcome.result.summary} [${outcome.result.tags.join(', ')}]`;
                     await pool.query(
                         `UPDATE blobs SET summary = $1 WHERE id = $2`,
                         [taggedSummary, blob.id]
                     );
                     processed++;
+                } else if (outcome.status === 'denied') {
+                    denied++;
+                    if (denied <= 5) {
+                        const v = outcome.verification || {};
+                        console.warn(`[Tagger] Denied ${blob.repo_name}/${blob.file_path}: reason=${v.reason} approve=${Number(v.approveProb || 0).toFixed(2)} grounded=${Number(v.groundedProb || 0).toFixed(2)}`);
+                    }
                 } else {
                     failed++;
                 }
             } catch (e) {
                 failed++;
+                if (failed <= 5) console.warn(`[Tagger] Error on ${blob.repo_name}/${blob.file_path}: ${e.message}`);
             }
         }
     });
@@ -179,9 +236,11 @@ async function processBlobs(blobs) {
     const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
     console.log(`\n🎉 Tag & Summary Optimization Complete!`);
     console.log(`   - Optimized: ${processed}`);
+    console.log(`   - Denied:    ${denied}`);
     console.log(`   - Skipped:   ${skipped}`);
     console.log(`   - Failed:    ${failed}`);
     console.log(`   - Total Time: ${totalTime}s`);
+    return { processed, denied, skipped, failed };
 }
 
 async function main() {
@@ -189,48 +248,71 @@ async function main() {
     const repoFlag = args.find(a => a.startsWith('--repo='));
     const repoFilter = repoFlag ? repoFlag.split('=')[1] : null;
     const allFlag = args.includes('--all');
+    const noVerify = args.includes('--no-verify');
+    const limitFlag = args.find(a => a.startsWith('--limit='));
+    const parsedLimit = limitFlag ? parseInt(limitFlag.split('=')[1], 10) : null;
+    const limit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? parsedLimit : null;
 
     if (!repoFilter && !allFlag) {
-        console.log('Usage: node scripts/generate_homelab_tags.js --repo=NAME or --all');
+        console.log('Usage: node scripts/generate_homelab_tags.js --repo=NAME or --all [--limit=N] [--no-verify]');
         await pool.end();
         return;
     }
 
-    // Verify Ollama connection
-    try {
-        const resp = await fetch(`${OLLAMA_HOST}/api/tags`);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        console.log(`Connected to Ollama at ${OLLAMA_HOST} ✓`);
-    } catch (e) {
-        console.error(`Cannot connect to Ollama at ${OLLAMA_HOST}: ${e.message}`);
+    console.log(`Model: ${MODEL} @ ${OLLAMA_HOST}`);
+    console.log(`Concurrency: ${CONCURRENCY}`);
+
+    // Verify Ollama connection and model availability
+    const ollamaProbe = await probeOllamaModel(OLLAMA_HOST, MODEL);
+    if (!ollamaProbe.reachable) {
+        console.error(`Cannot connect to Ollama at ${OLLAMA_HOST}: ${ollamaProbe.error}`);
         process.exit(1);
     }
+    if (!ollamaProbe.hasModel) {
+        console.error(`Model '${MODEL}' not installed on Ollama at ${OLLAMA_HOST}. Available: ${ollamaProbe.models.join(', ') || 'none'}`);
+        process.exit(1);
+    }
+    console.log(`Connected to Ollama at ${OLLAMA_HOST} ✓ (${MODEL})`);
 
-    // Query for local files that need optimized tags
-    let queryText = `
-        SELECT b.id, b.file_name, b.file_path, b.size, r.name as repo_name
-        FROM blobs b
-        JOIN repositories r ON b.repository_id = r.id
-        WHERE (b.summary IS NULL OR length(b.summary) >= 450 OR b.summary NOT LIKE '%[%]%')
-          AND b.file_name ~ '\\.(js|ts|jsx|tsx|py|sql|sh)$'
-          AND b.size > 30
-          AND b.size < 50000
-    `;
-    const params = [];
-
-    if (repoFilter) {
-        queryText += ` AND r.name = $1`;
-        params.push(repoFilter);
-        console.log(`Target Repository: ${repoFilter}`);
+    // Configure optional 1st Chair System-1 approve/deny classifier gate
+    const sysOne = resolveSystemOneConfig();
+    const effectiveMode = noVerify ? 'off' : sysOne.mode;
+    let verifier = { enabled: false };
+    if (effectiveMode !== 'off') {
+        const sysOneProbe = await probeSystemOne(sysOne.endpoint, sysOne.model);
+        if (sysOneProbe.reachable && sysOneProbe.hasModel) {
+            verifier = {
+                enabled: true,
+                endpoint: sysOne.endpoint,
+                model: sysOne.model,
+                minApproveProb: sysOne.minApproveProb,
+                minGroundedProb: sysOne.minGroundedProb
+            };
+            console.log(`System-1 Classifier: ${sysOne.model} @ ${sysOne.endpoint} ✓ (mode=${effectiveMode})`);
+        } else {
+            const detail = !sysOneProbe.reachable
+                ? sysOneProbe.error
+                : `model '${sysOne.model}' not loaded (found: ${sysOneProbe.models.join(', ') || 'none'})`;
+            if (effectiveMode === 'strict') {
+                console.error(`System-1 classifier required (TAG_VERIFY_SYSTEM_ONE=strict) but unavailable at ${sysOne.endpoint}: ${detail}`);
+                process.exit(1);
+            }
+            console.warn(`System-1 classifier unavailable at ${sysOne.endpoint} (${detail}); continuing unverified.`);
+        }
     } else {
-        // Exclude large external repos to focus purely on custom homelab code
-        const externalRepos = ['langchainjs', 'ai', 'typescript-sdk', 'mcp-servers', 'mastra', 'langgraphjs', 'openai-node', 'generative-ai-js', 'LlamaIndexTS', 'voltagent', 'langchain', 'agent-framework', 'ai-agents-for-beginners', 'goose-repo', 'generative-ai', 'openai-cookbook', 'beeai-framework', 'GenAI_Agents'];
-        queryText += ` AND r.name != ALL($1)`;
-        params.push(externalRepos);
-        console.log('Target: All Custom Homelab Repositories (excluding external dependencies)');
+        console.log('System-1 Classifier: DISABLED');
     }
 
-    queryText += ` ORDER BY b.size ASC`;
+    // Query latest unique code files that need optimized tags
+    const { queryText, params } = buildHomelabTagQuery({ repoFilter, limit });
+    if (repoFilter) {
+        console.log(`Target Repository: ${repoFilter}`);
+    } else {
+        console.log('Target: All Custom Homelab Repositories (latest-per-file, excluding umbrella homelab & external repos)');
+    }
+    if (limit) {
+        console.log(`Limit: ${limit}`);
+    }
 
     const result = await pool.query(queryText, params);
     console.log(`Found ${result.rows.length} files requiring semantic tagging.\n`);
@@ -241,11 +323,14 @@ async function main() {
         return;
     }
 
-    await processBlobs(result.rows);
+    await processBlobs(result.rows, verifier);
     await pool.end();
 }
 
-main().catch(err => {
-    console.error('Fatal error:', err);
-    process.exit(1);
-});
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectRun) {
+    main().catch(err => {
+        console.error('Fatal error:', err);
+        process.exit(1);
+    });
+}

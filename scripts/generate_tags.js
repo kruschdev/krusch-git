@@ -1,20 +1,31 @@
 #!/usr/bin/env node
 /**
- * Generate summaries and tags for external repo blobs using a local LLM.
- * Runs on a dedicated secondary GPU (qwen2.5-coder:1.5b) to avoid competing
- * with primary embedding backfill workers.
+ * Generate summaries and tags for external repo blobs using the 3rd Chair local LLM
+ * (gemma4:e2b) with optional 1st Chair System-1 classifier approve/deny verification
+ * (vllm-d3:q4_k_m @ /v1/systemone).
  *
  * Usage:
  *   node scripts/generate_tags.js --all-external
  *   node scripts/generate_tags.js --project=langchainjs
  *   node scripts/generate_tags.js --project=ai --limit=500
+ *   node scripts/generate_tags.js --project=ai --no-verify
  */
-import { pool, query } from '../db/pool.js';
 import 'dotenv/config';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { pool } from '../db/pool.js';
+import {
+    resolveTagModel,
+    resolveTagHost,
+    resolveSystemOneConfig,
+    probeOllamaModel,
+    probeSystemOne,
+    generateVerifiedTags
+} from '../config/ollama.js';
 
-const OLLAMA_HOST = process.env.TAG_OLLAMA_HOST || process.env.OLLAMA_URL || 'http://127.0.0.1:11434';
-const MODEL = process.env.TAG_MODEL || 'qwen2.5-coder:7b';
-const CONCURRENCY = parseInt(process.env.TAG_CONCURRENCY || '2', 10);
+export const OLLAMA_HOST = resolveTagHost();
+export const MODEL = resolveTagModel();
+const CONCURRENCY = Math.max(1, parseInt(process.env.TAG_CONCURRENCY || '2', 10) || 2);
 
 // Repos that benefit from tagging
 const EXTERNAL_REPOS = new Set([
@@ -39,80 +50,40 @@ Example output:
 {"summary":"Express middleware for JWT authentication with role-based access control","tags":["auth","jwt","middleware","express","rbac"]}`;
 
 /**
- * Call Ollama generate endpoint for a tagging request
+ * Call Ollama generate endpoint (with optional System-1 approve/deny verification).
  */
-async function generateTags(content, fileName) {
-    const truncated = content.substring(0, 4000); // Stay well within 4096 context
-    const prompt = `File: ${fileName}\n\n${truncated}`;
-
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 30_000);
-    try {
-        const resp = await fetch(`${OLLAMA_HOST}/api/generate`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                model: MODEL,
-                system: SYSTEM_PROMPT,
-                prompt,
-                stream: false,
-                keep_alive: -1,
-                options: {
-                    num_ctx: 16384,
-                    temperature: 0.1,
-                    num_predict: 200,
-                    top_p: 0.9
-                }
-            }),
-            signal: controller.signal
-        });
-
-        if (!resp.ok) {
-            const err = await resp.text();
-            throw new Error(`Ollama ${resp.status}: ${err}`);
-        }
-
-        const data = await resp.json();
-        const raw = data.response?.trim();
-        if (!raw) return null;
-
-        // Parse JSON — handle common LLM quirks
-        let cleaned = raw;
-        // Strip markdown fences if present
-        cleaned = cleaned.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '');
-        // Strip trailing text after the JSON
-        const lastBrace = cleaned.lastIndexOf('}');
-        if (lastBrace > 0) cleaned = cleaned.substring(0, lastBrace + 1);
-
-        const parsed = JSON.parse(cleaned);
-        if (!parsed.summary || !Array.isArray(parsed.tags)) return null;
-
-        return {
-            summary: String(parsed.summary).substring(0, 200),
-            tags: parsed.tags.slice(0, 8).map(t => String(t).toLowerCase().substring(0, 30))
-        };
-    } catch (e) {
-        if (e instanceof SyntaxError) return null; // JSON parse failure — skip
-        throw e;
-    } finally {
-        clearTimeout(timeout);
-    }
+export async function generateTags(content, fileName, options = {}) {
+    return generateVerifiedTags({
+        content,
+        fileName,
+        systemPrompt: SYSTEM_PROMPT,
+        host: options.host || OLLAMA_HOST,
+        model: options.model || MODEL,
+        maxChars: 4000,
+        maxTags: 8,
+        numPredict: 250,
+        timeoutMs: options.timeoutMs ?? 30_000,
+        verifier: options.verifier || null,
+        maxRetries: options.maxRetries ?? 1,
+        fetchImpl: options.fetchImpl || globalThis.fetch
+    });
 }
 
 /**
  * Process blobs in batches with concurrency control
  */
-async function processBatch(blobs) {
+async function processBatch(blobs, verifier) {
     let processed = 0;
     let skipped = 0;
+    let denied = 0;
     let failed = 0;
     const startTime = Date.now();
 
     const logInterval = setInterval(() => {
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         const rate = processed > 0 ? (processed / (Date.now() - startTime) * 1000).toFixed(2) : '0';
-        const pct = ((processed + skipped + failed) / blobs.length * 100).toFixed(1);
-        console.log(`[${elapsed}s] Tagged: ${processed} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s`);
+        const pct = ((processed + skipped + denied + failed) / blobs.length * 100).toFixed(1);
+        console.log(`[${elapsed}s] Tagged: ${processed} | Denied: ${denied} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s`);
     }, 30_000);
 
     // Process with concurrency limiter
@@ -122,8 +93,8 @@ async function processBatch(blobs) {
             const blob = queue.shift();
             if (!blob) break;
 
-            const content = typeof blob.content === 'string' 
-                ? blob.content 
+            const content = typeof blob.content === 'string'
+                ? blob.content
                 : blob.content?.toString('utf-8');
 
             if (!content || content.length < 30) {
@@ -138,14 +109,20 @@ async function processBatch(blobs) {
             }
 
             try {
-                const result = await generateTags(content, blob.file_name || 'unknown');
-                if (result) {
-                    const taggedSummary = `${result.summary} [${result.tags.join(', ')}]`;
+                const outcome = await generateTags(content, blob.file_name || 'unknown', { verifier });
+                if ((outcome.status === 'approved' || outcome.status === 'unverified') && outcome.result) {
+                    const taggedSummary = `${outcome.result.summary} [${outcome.result.tags.join(', ')}]`;
                     await pool.query(
                         `UPDATE blobs SET summary = $1 WHERE id = $2`,
                         [taggedSummary, blob.id]
                     );
                     processed++;
+                } else if (outcome.status === 'denied') {
+                    denied++;
+                    if (denied <= 5) {
+                        const v = outcome.verification || {};
+                        console.warn(`Denied ${blob.file_name}: reason=${v.reason} approve=${Number(v.approveProb || 0).toFixed(2)} grounded=${Number(v.groundedProb || 0).toFixed(2)}`);
+                    }
                 } else {
                     failed++;
                 }
@@ -160,8 +137,8 @@ async function processBatch(blobs) {
     clearInterval(logInterval);
 
     const totalTime = ((Date.now() - startTime) / 1000).toFixed(1);
-    console.log(`\nDone: ${processed} tagged, ${skipped} skipped, ${failed} failed (${totalTime}s)`);
-    return { processed, skipped, failed };
+    console.log(`\nDone: ${processed} tagged, ${denied} denied, ${skipped} skipped, ${failed} failed (${totalTime}s)`);
+    return { processed, denied, skipped, failed };
 }
 
 async function main() {
@@ -169,26 +146,59 @@ async function main() {
     const projectFlag = args.find(a => a.startsWith('--project='));
     const projectFilter = projectFlag ? projectFlag.split('=')[1] : null;
     const allExternal = args.includes('--all-external');
+    const noVerify = args.includes('--no-verify');
     const limitFlag = args.find(a => a.startsWith('--limit='));
-    const limit = limitFlag ? parseInt(limitFlag.split('=')[1]) : null;
+    const parsedLimit = limitFlag ? parseInt(limitFlag.split('=')[1], 10) : null;
+    const limit = Number.isInteger(parsedLimit) && parsedLimit > 0 ? parsedLimit : null;
 
     console.log('PG-Git Tag Generator');
     console.log('====================');
     console.log(`Model: ${MODEL} @ ${OLLAMA_HOST}`);
     console.log(`Concurrency: ${CONCURRENCY}`);
 
-    // Verify Ollama connectivity
-    try {
-        const resp = await fetch(`${OLLAMA_HOST}/api/tags`);
-        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        console.log('Ollama: connected ✓');
-    } catch (e) {
-        console.error(`Cannot reach Ollama at ${OLLAMA_HOST}: ${e.message}`);
+    // Verify Ollama connectivity and model availability
+    const ollamaProbe = await probeOllamaModel(OLLAMA_HOST, MODEL);
+    if (!ollamaProbe.reachable) {
+        console.error(`Cannot reach Ollama at ${OLLAMA_HOST}: ${ollamaProbe.error}`);
         process.exit(1);
+    }
+    if (!ollamaProbe.hasModel) {
+        console.error(`Model '${MODEL}' not installed on Ollama at ${OLLAMA_HOST}. Available: ${ollamaProbe.models.join(', ') || 'none'}`);
+        process.exit(1);
+    }
+    console.log(`Ollama: connected ✓ (${MODEL})`);
+
+    // Configure optional 1st Chair System-1 approve/deny classifier gate
+    const sysOne = resolveSystemOneConfig();
+    const effectiveMode = noVerify ? 'off' : sysOne.mode;
+    let verifier = { enabled: false };
+    if (effectiveMode !== 'off') {
+        const sysOneProbe = await probeSystemOne(sysOne.endpoint, sysOne.model);
+        if (sysOneProbe.reachable && sysOneProbe.hasModel) {
+            verifier = {
+                enabled: true,
+                endpoint: sysOne.endpoint,
+                model: sysOne.model,
+                minApproveProb: sysOne.minApproveProb,
+                minGroundedProb: sysOne.minGroundedProb
+            };
+            console.log(`System-1 Classifier: ${sysOne.model} @ ${sysOne.endpoint} ✓ (mode=${effectiveMode})`);
+        } else {
+            const detail = !sysOneProbe.reachable
+                ? sysOneProbe.error
+                : `model '${sysOne.model}' not loaded (found: ${sysOneProbe.models.join(', ') || 'none'})`;
+            if (effectiveMode === 'strict') {
+                console.error(`System-1 classifier required (TAG_VERIFY_SYSTEM_ONE=strict) but unavailable at ${sysOne.endpoint}: ${detail}`);
+                process.exit(1);
+            }
+            console.warn(`System-1 classifier unavailable at ${sysOne.endpoint} (${detail}); continuing unverified.`);
+        }
+    } else {
+        console.log('System-1 Classifier: DISABLED');
     }
 
     if (!projectFilter && !allExternal) {
-        console.log('\nUsage: --project=NAME or --all-external');
+        console.log('\nUsage: --project=NAME or --all-external [--limit=N] [--no-verify]');
         console.log('Available:', [...EXTERNAL_REPOS].join(', '));
         await pool.end();
         return;
@@ -222,7 +232,8 @@ async function main() {
         b.size ASC`;
 
     if (limit) {
-        queryText += ` LIMIT ${limit}`;
+        params.push(limit);
+        queryText += ` LIMIT $${params.length}`;
         console.log(`Limit: ${limit}`);
     }
 
@@ -235,11 +246,14 @@ async function main() {
         return;
     }
 
-    await processBatch(result.rows);
+    await processBatch(result.rows, verifier);
     await pool.end();
 }
 
-main().catch(e => {
-    console.error('Fatal:', e);
-    process.exit(1);
-});
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectRun) {
+    main().catch(e => {
+        console.error('Fatal:', e);
+        process.exit(1);
+    });
+}

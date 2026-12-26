@@ -20,7 +20,7 @@ import {
 } from '../lib/embedding.js';
 import { extractSymbolsAndImports, extractCompactSymbolTokens, computeSymbolHash } from '../lib/ast-chunker.js';
 import { initKruschGitTreeSitter, extractHybridSymbolsAndImports } from '../lib/treesitter-chunker.js';
-import { resolveSummaryModel } from '../config/ollama.js';
+import { resolveSummaryModel, resolveSystemOneConfig, verifyTagCandidateWithSystemOne } from '../config/ollama.js';
 import { isHydraGitEnabled, syncFileAstToHydraDb } from '../lib/hydradb-bridge.js';
 
 const EXCLUDED_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-ext', 'build', '__pycache__', '.ruff_cache', '.mypy_cache', 'data', 'tmp', '.gemini', '.credentials', '.secrets', '.venv', 'venv', 'bench_venv', 'mcp_env', '.vscode', 'nodes', 'sandbox', 'logs', 'sandbox-audits', 'scratch', 'mnt', '.agent', '.turbo', '.next', 'out', '.nyc_output', '.source', 'public', 'r', 'kaggle_games_our']);
@@ -76,37 +76,61 @@ export function buildSymbolSpine(symbols = [], maxChars = 4000) {
 }
 
 
-async function generateInlineSummary(text, fileName) {
+export async function generateInlineSummary(text, fileName, options = {}) {
     const defaultSummary = text.substring(0, 500);
-    if (process.env.SKIP_LLM_SUMMARY === 'true') {
+    if (process.env.SKIP_LLM_SUMMARY === 'true' && !options.force) {
         return defaultSummary;
     }
     if (text.length < 50) return defaultSummary; // Too short for LLM
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+    const timeoutMs = options.timeoutMs ?? 15000;
+    const sysOne = resolveSystemOneConfig();
+    const shouldVerify = options.verifySystemOne === true || (options.verifySystemOne !== false && sysOne.mode === 'strict');
     try {
         const prompt = `Provide a concise 1-line summary of what this code does. Respond ONLY with the summary.\n\nFile: ${fileName}\n\nCode:\n${text.substring(0, 3000)}`;
-        const targetModel = resolveSummaryModel();
-        
+        const targetModel = options.model || resolveSummaryModel();
+
         const makeRequest = async (host) => {
             const controller = new AbortController();
-            const timeout = setTimeout(() => controller.abort(), 15000); // 15s timeout
+            const timeout = setTimeout(() => controller.abort(), timeoutMs);
             try {
-                const response = await fetch(`${host}/api/generate`, {
+                const response = await fetchImpl(`${host}/api/generate`, {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({
                         model: targetModel,
-                        prompt: prompt,
+                        prompt,
                         stream: false,
+                        think: false,
                         keep_alive: -1,
-                        options: { num_ctx: 16384, num_predict: 80 }
+                        options: { num_ctx: 16384, temperature: 0.1, num_predict: 100 }
                     }),
                     signal: controller.signal
                 });
                 if (response.ok) {
                     const data = await response.json();
-                    const summaryText = data.response.trim();
+                    const summaryText = typeof data?.response === 'string' ? data.response.trim() : '';
                     if (summaryText && summaryText.length > 5) {
-                        return summaryText.substring(0, 500); // safety truncation
+                        const candidate = summaryText.substring(0, 500); // safety truncation
+                        if (shouldVerify) {
+                            const verification = await verifyTagCandidateWithSystemOne({
+                                content: text,
+                                fileName,
+                                summary: candidate,
+                                tags: [],
+                                endpoint: options.systemOneEndpoint || sysOne.endpoint,
+                                model: options.systemOneModel || sysOne.model,
+                                minApproveProb: options.minApproveProb ?? sysOne.minApproveProb,
+                                minGroundedProb: options.minGroundedProb ?? sysOne.minGroundedProb,
+                                timeoutMs: options.verifierTimeoutMs ?? timeoutMs,
+                                fetchImpl
+                            });
+                            if (!verification.approved) {
+                                console.warn(`[Summary] System-1 denied summary for ${fileName}: reason=${verification.reason} approve=${verification.approveProb.toFixed(2)} grounded=${verification.groundedProb.toFixed(2)}`);
+                                return defaultSummary;
+                            }
+                        }
+                        return candidate;
                     }
                 } else {
                     console.warn(`[Summary] Non-OK HTTP ${response.status} from ${host} for ${fileName}, falling back to default summary.`);
@@ -120,8 +144,9 @@ async function generateInlineSummary(text, fileName) {
             }
         };
 
-        if (process.env.OLLAMA_SUMMARY_HOST) {
-            return await makeRequest(process.env.OLLAMA_SUMMARY_HOST);
+        const explicitHost = options.host || process.env.OLLAMA_SUMMARY_HOST;
+        if (explicitHost) {
+            return await makeRequest(explicitHost);
         } else {
             return await ollamaQueue.enqueue(async (endpoint) => {
                 return await makeRequest(endpoint);

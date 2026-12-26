@@ -1,24 +1,58 @@
 import fs from 'fs';
 import path from 'path';
 
-const DEFAULT_SUMMARY_MODEL = 'qwen2.5-coder:7b';
-const DEFAULT_OLLAMA_HOST = 'http://127.0.0.1:11434';
+export const DEFAULT_SUMMARY_MODEL = 'gemma4:e2b';
+export const DEFAULT_TAG_MODEL = 'gemma4:e2b';
+export const DEFAULT_OLLAMA_HOST = 'http://127.0.0.1:11434';
+export const DEFAULT_SYSTEM_ONE_HOST = 'http://192.168.1.240:18080';
+export const DEFAULT_SYSTEM_ONE_MODEL = 'vllm-d3:q4_k_m';
 const DEFAULT_CONCURRENCY = 2;
 
-export function loadResolvedFastCodingModel() {
+const RESOLVED_MODELS_PATH = path.resolve(
+    path.dirname(new URL(import.meta.url).pathname),
+    '../../../configs/resolved_models.json'
+);
+
+function readResolvedModelsConfig() {
     try {
-        const resolvedPath = path.resolve(
-            path.dirname(new URL(import.meta.url).pathname),
-            '../../../configs/resolved_models.json'
-        );
-        if (fs.existsSync(resolvedPath)) {
-            const resolved = JSON.parse(fs.readFileSync(resolvedPath, 'utf8'));
-            if (typeof resolved?.mappings?.fast_coding_model === 'string' && resolved.mappings.fast_coding_model.trim()) {
-                return resolved.mappings.fast_coding_model.trim();
-            }
+        if (fs.existsSync(RESOLVED_MODELS_PATH)) {
+            return JSON.parse(fs.readFileSync(RESOLVED_MODELS_PATH, 'utf8'));
         }
     } catch (err) {
         console.warn(`[Config] Optional resolved_models.json read failed: ${err.message}`);
+    }
+    return null;
+}
+
+function toFiniteNumber(val) {
+    if (typeof val !== 'number' && typeof val !== 'string') return NaN;
+    if (typeof val === 'string' && val.trim() === '') return NaN;
+    const num = Number(val);
+    return Number.isFinite(num) ? num : NaN;
+}
+
+function clampProb(raw, fallback) {
+    const num = toFiniteNumber(raw);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.max(0, Math.min(1, num));
+}
+
+function normalizeModelName(name) {
+    return String(name || '').trim().toLowerCase().replace(/:latest$/, '');
+}
+
+export function loadResolvedFastCodingModel() {
+    const resolved = readResolvedModelsConfig();
+    if (typeof resolved?.mappings?.fast_coding_model === 'string' && resolved.mappings.fast_coding_model.trim()) {
+        return resolved.mappings.fast_coding_model.trim();
+    }
+    return null;
+}
+
+export function loadResolvedChairEndpoints() {
+    const resolved = readResolvedModelsConfig();
+    if (resolved?.chair_endpoints && typeof resolved.chair_endpoints === 'object' && !Array.isArray(resolved.chair_endpoints)) {
+        return resolved.chair_endpoints;
     }
     return null;
 }
@@ -29,6 +63,387 @@ export function resolveSummaryModel(env = process.env) {
         throw new Error('Invalid OLLAMA_SUMMARY_MODEL configuration: model name must be a non-empty string');
     }
     return configured;
+}
+
+export function resolveTagModel(env = process.env) {
+    const configured =
+        env.TAG_MODEL?.trim() ||
+        env.OLLAMA_SUMMARY_MODEL?.trim() ||
+        loadResolvedFastCodingModel() ||
+        DEFAULT_TAG_MODEL;
+    if (!configured || typeof configured !== 'string') {
+        throw new Error('Invalid TAG_MODEL configuration: model name must be a non-empty string');
+    }
+    return configured;
+}
+
+export function resolveTagHost(env = process.env) {
+    return (
+        env.TAG_OLLAMA_HOST ||
+        env.KRUSCH_OLLAMA_HOST ||
+        env.OLLAMA_SUMMARY_HOST ||
+        env.OLLAMA_URL ||
+        DEFAULT_OLLAMA_HOST
+    ).trim().replace(/\/+$/, '');
+}
+
+export function resolveSystemOneConfig(env = process.env) {
+    const chairs = loadResolvedChairEndpoints();
+    const rawEndpoint =
+        env.TAG_SYSTEM_ONE_URL ||
+        env.SYSTEM_ONE_URL ||
+        chairs?.first_chair ||
+        DEFAULT_SYSTEM_ONE_HOST;
+    const endpoint = String(rawEndpoint).trim().replace(/\/+$/, '').replace(/\/v1\/systemone$/, '');
+    const model = String(env.TAG_SYSTEM_ONE_MODEL || env.SYSTEM_ONE_MODEL || DEFAULT_SYSTEM_ONE_MODEL).trim();
+
+    const rawMode = String(env.TAG_VERIFY_SYSTEM_ONE ?? 'auto').trim().toLowerCase();
+    let mode = 'auto';
+    if (rawMode === 'false' || rawMode === '0' || rawMode === 'off' || rawMode === 'no') {
+        mode = 'off';
+    } else if (rawMode === 'true' || rawMode === '1' || rawMode === 'strict' || rawMode === 'yes') {
+        mode = 'strict';
+    }
+
+    return {
+        endpoint,
+        model,
+        mode,
+        minApproveProb: clampProb(env.TAG_SYSTEM_ONE_MIN_APPROVE, 0.60),
+        minGroundedProb: clampProb(env.TAG_SYSTEM_ONE_MIN_GROUNDED, 0.50)
+    };
+}
+
+export async function probeOllamaModel(host, model, { fetchImpl = globalThis.fetch, timeoutMs = 5000 } = {}) {
+    const baseHost = String(host || '').trim().replace(/\/+$/, '');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const resp = await fetchImpl(`${baseHost}/api/tags`, { signal: controller.signal });
+        if (!resp.ok) {
+            return { reachable: false, hasModel: false, error: `HTTP ${resp.status}` };
+        }
+        const data = await resp.json();
+        const models = Array.isArray(data?.models)
+            ? data.models.map(m => String(m?.name || m?.model || '').trim()).filter(Boolean)
+            : [];
+        const targetRaw = String(model || '').trim().toLowerCase();
+        const targetNorm = normalizeModelName(model);
+        const hasModel = models.some(name => {
+            const lower = name.toLowerCase();
+            return lower === targetRaw || lower === `${targetNorm}:latest` || normalizeModelName(name) === targetNorm;
+        });
+        return { reachable: true, hasModel, models };
+    } catch (err) {
+        return { reachable: false, hasModel: false, error: err.message };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+export async function probeSystemOne(endpoint, model, { fetchImpl = globalThis.fetch, timeoutMs = 5000 } = {}) {
+    const baseEndpoint = String(endpoint || '').trim().replace(/\/+$/, '').replace(/\/v1\/systemone$/, '');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const resp = await fetchImpl(`${baseEndpoint}/v1/models`, { signal: controller.signal });
+        if (!resp.ok) {
+            return { reachable: false, hasModel: false, error: `HTTP ${resp.status}` };
+        }
+        const data = await resp.json();
+        const list = [];
+        if (Array.isArray(data?.data)) {
+            for (const item of data.data) {
+                const id = String(item?.id || item?.name || '').trim();
+                if (id) list.push(id);
+            }
+        }
+        if (Array.isArray(data?.models)) {
+            for (const item of data.models) {
+                const name = String(item?.name || item?.model || item?.id || '').trim();
+                if (name && !list.includes(name)) list.push(name);
+            }
+        }
+        const targetRaw = String(model || '').trim().toLowerCase();
+        const targetNorm = normalizeModelName(model);
+        const hasModel = list.some(name => {
+            const lower = name.toLowerCase();
+            return lower === targetRaw || normalizeModelName(name) === targetNorm;
+        });
+        return { reachable: true, hasModel, models: list };
+    } catch (err) {
+        return { reachable: false, hasModel: false, error: err.message };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+export async function verifyTagCandidateWithSystemOne({
+    content,
+    fileName,
+    summary,
+    tags = [],
+    endpoint,
+    model = DEFAULT_SYSTEM_ONE_MODEL,
+    minApproveProb = 0.60,
+    minGroundedProb = 0.50,
+    timeoutMs = 30_000,
+    fetchImpl = globalThis.fetch
+} = {}) {
+    const baseEndpoint = String(endpoint || DEFAULT_SYSTEM_ONE_HOST)
+        .trim()
+        .replace(/\/+$/, '')
+        .replace(/\/v1\/systemone$/, '');
+    const url = `${baseEndpoint}/v1/systemone`;
+    const tagsSection = Array.isArray(tags) && tags.length > 0 ? `\nTags: ${JSON.stringify(tags)}` : '';
+    const state = `File: ${fileName}\n\nSource Code:\n${String(content || '').slice(0, 3500)}\n\nCandidate Metadata:\nSummary: ${summary}${tagsSection}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const resp = await fetchImpl(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model,
+                state,
+                questions: {
+                    verdict: {
+                        type: 'choice',
+                        instructions: 'Evaluate whether the candidate summary and tags accurately, specifically, and faithfully describe the source code without hallucinations or generic filler.',
+                        criteria: {
+                            approve: 'Accurate, specific summary grounded in the code and relevant lowercase technical tags',
+                            deny: 'Hallucinated behavior, wrong technologies, generic filler (e.g. This file contains code), or irrelevant tags'
+                        }
+                    },
+                    is_grounded: {
+                        type: 'noul',
+                        instructions: 'Are every claim in the summary and every tag directly supported by the source code?'
+                    }
+                }
+            }),
+            signal: controller.signal
+        });
+
+        if (!resp.ok) {
+            const errText = typeof resp.text === 'function' ? await resp.text().catch(() => '') : '';
+            return {
+                approved: false,
+                choice: 'deny',
+                approveProb: 0,
+                denyProb: 0,
+                groundedProb: 0,
+                reason: 'systemone_error',
+                error: `HTTP ${resp.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`
+            };
+        }
+
+        const data = await resp.json();
+        const verdict = data?.answers?.verdict;
+        if (!verdict || typeof verdict !== 'object') {
+            return {
+                approved: false,
+                choice: 'deny',
+                approveProb: 0,
+                denyProb: 0,
+                groundedProb: 0,
+                reason: 'invalid_systemone_response'
+            };
+        }
+
+        const choice = verdict.choice === 'approve' || verdict.choice === 'deny' ? verdict.choice : null;
+        const approveProb = toFiniteNumber(verdict.probabilities?.approve);
+        const denyProb = toFiniteNumber(verdict.probabilities?.deny);
+        const groundedProb = toFiniteNumber(data?.answers?.is_grounded?.noul);
+
+        if (!choice) {
+            return {
+                approved: false,
+                choice: 'deny',
+                approveProb: Number.isFinite(approveProb) ? approveProb : 0,
+                denyProb: Number.isFinite(denyProb) ? denyProb : 0,
+                groundedProb: Number.isFinite(groundedProb) ? groundedProb : 0,
+                reason: 'invalid_systemone_response'
+            };
+        }
+
+        let reason = 'approved';
+        if (choice !== 'approve') {
+            reason = 'classifier_denied';
+        } else if (!Number.isFinite(approveProb) || approveProb < minApproveProb) {
+            reason = 'low_approve_prob';
+        } else if (!Number.isFinite(groundedProb) || groundedProb < minGroundedProb) {
+            reason = 'low_grounded_prob';
+        }
+
+        return {
+            approved: reason === 'approved',
+            choice,
+            approveProb: Number.isFinite(approveProb) ? approveProb : 0,
+            denyProb: Number.isFinite(denyProb) ? denyProb : 0,
+            groundedProb: Number.isFinite(groundedProb) ? groundedProb : 0,
+            reason
+        };
+    } catch (err) {
+        return {
+            approved: false,
+            choice: 'deny',
+            approveProb: 0,
+            denyProb: 0,
+            groundedProb: 0,
+            reason: 'systemone_error',
+            error: err.message
+        };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function parseTagJson(raw, maxTags = 8) {
+    if (typeof raw !== 'string') return null;
+    let cleaned = raw.trim();
+    if (!cleaned) return null;
+    cleaned = cleaned.replace(/^```json?\s*/i, '').replace(/\s*```$/i, '').trim();
+    const firstBrace = cleaned.indexOf('{');
+    const lastBrace = cleaned.lastIndexOf('}');
+    if (firstBrace >= 0 && lastBrace > firstBrace) {
+        cleaned = cleaned.substring(firstBrace, lastBrace + 1);
+    }
+    const parsed = JSON.parse(cleaned);
+    if (!parsed || typeof parsed !== 'object' || !parsed.summary || !Array.isArray(parsed.tags)) {
+        return null;
+    }
+    const summary = String(parsed.summary).replace(/\s+/g, ' ').trim().substring(0, 200);
+    const seen = new Set();
+    const tags = [];
+    for (const rawTag of parsed.tags) {
+        const normalized = String(rawTag)
+            .toLowerCase()
+            .replace(/[\[\],\r\n]+/g, ' ')
+            .trim()
+            .replace(/\s+/g, '-')
+            .replace(/[^a-z0-9_.+-]/g, '')
+            .replace(/-+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .substring(0, 30);
+        if (normalized && !seen.has(normalized)) {
+            seen.add(normalized);
+            tags.push(normalized);
+            if (tags.length >= maxTags) break;
+        }
+    }
+    if (!summary || tags.length === 0) return null;
+    return { summary, tags };
+}
+
+export async function generateVerifiedTags({
+    content,
+    fileName,
+    systemPrompt,
+    host,
+    model = DEFAULT_TAG_MODEL,
+    maxChars = 4000,
+    maxTags = 8,
+    numPredict = 250,
+    timeoutMs = 30_000,
+    verifier = null,
+    maxRetries = 1,
+    fetchImpl = globalThis.fetch
+} = {}) {
+    const baseHost = String(host || DEFAULT_OLLAMA_HOST).trim().replace(/\/+$/, '');
+    const truncated = String(content || '').substring(0, maxChars);
+    const basePrompt = `File: ${fileName}\n\n${truncated}`;
+    const retries = Math.max(0, Number.isFinite(Number(maxRetries)) ? Math.floor(Number(maxRetries)) : 1);
+
+    let lastCandidate = null;
+    let lastVerification = null;
+
+    for (let attempt = 0; attempt <= retries; attempt++) {
+        const prompt = attempt === 0
+            ? basePrompt
+            : `${basePrompt}\n\nNote: A previous candidate was rejected for being generic or ungrounded. Cite specific functions, modules, or technologies present in the code.`;
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let data;
+        try {
+            const resp = await fetchImpl(`${baseHost}/api/generate`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    model,
+                    system: systemPrompt,
+                    prompt,
+                    stream: false,
+                    think: false,
+                    format: 'json',
+                    keep_alive: -1,
+                    options: {
+                        num_ctx: 16384,
+                        temperature: attempt === 0 ? 0.1 : 0.25,
+                        num_predict: numPredict,
+                        top_p: 0.9
+                    }
+                }),
+                signal: controller.signal
+            });
+
+            if (!resp.ok) {
+                const err = typeof resp.text === 'function' ? await resp.text().catch(() => '') : '';
+                throw new Error(`Ollama ${resp.status}: ${err}`);
+            }
+
+            data = await resp.json();
+        } finally {
+            clearTimeout(timer);
+        }
+
+        let result;
+        try {
+            result = parseTagJson(data?.response, maxTags);
+        } catch (err) {
+            if (err instanceof SyntaxError) {
+                return { status: 'failed', result: null, verification: null, attempts: attempt + 1 };
+            }
+            throw err;
+        }
+
+        if (!result) {
+            return { status: 'failed', result: null, verification: null, attempts: attempt + 1 };
+        }
+
+        if (!verifier?.enabled) {
+            return { status: 'unverified', result, verification: null, attempts: attempt + 1 };
+        }
+
+        const verification = await verifyTagCandidateWithSystemOne({
+            content,
+            fileName,
+            summary: result.summary,
+            tags: result.tags,
+            endpoint: verifier.endpoint,
+            model: verifier.model,
+            minApproveProb: verifier.minApproveProb,
+            minGroundedProb: verifier.minGroundedProb,
+            timeoutMs: verifier.timeoutMs ?? timeoutMs,
+            fetchImpl
+        });
+
+        lastCandidate = result;
+        lastVerification = verification;
+
+        if (verification.approved) {
+            return { status: 'approved', result, verification, attempts: attempt + 1 };
+        }
+    }
+
+    return {
+        status: 'denied',
+        result: null,
+        candidate: lastCandidate,
+        verification: lastVerification,
+        attempts: retries + 1
+    };
 }
 
 export const HOST = (process.env.OLLAMA_SUMMARY_HOST || process.env.OLLAMA_URL || DEFAULT_OLLAMA_HOST).trim();

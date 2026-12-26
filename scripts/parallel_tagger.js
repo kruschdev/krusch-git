@@ -1,6 +1,7 @@
 import { spawn } from 'child_process';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { resolveTagModel, resolveSystemOneConfig } from '../config/ollama.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const scriptPath = path.join(__dirname, 'generate_tags.js');
@@ -12,7 +13,7 @@ const ALL_EXTERNAL_REPOS = [
 ];
 
 // INV-GIT-05: Multi-GPU Fleet Topology specialization:
-// Default to local Ollama (127.0.0.1:11434) or TAG_OLLAMA_HOST for qwen2.5-coder:7b (TAG_MODEL)
+// Default to local Ollama (127.0.0.1:11434) or TAG_OLLAMA_HOST for gemma4:e2b (TAG_MODEL)
 // to prevent VRAM thrashing on secondary compute nodes,
 // unless additional tag hosts are explicitly overridden via environment variables.
 function buildNodes() {
@@ -33,15 +34,20 @@ export const NODES = buildNodes();
 const nodes = NODES;
 
 export async function runForNode(nodeConfig) {
+    const sysOne = resolveSystemOneConfig();
+    const tagModel = resolveTagModel();
     for (const repo of nodeConfig.repos) {
-        console.log(`Starting ${repo} on ${nodeConfig.host}`);
+        console.log(`Starting ${repo} on ${nodeConfig.host} (model=${tagModel}, verify=${sysOne.mode})`);
         await new Promise((resolve, reject) => {
             const child = spawn('node', [scriptPath, `--project=${repo}`], {
                 env: {
                     ...process.env,
                     TAG_OLLAMA_HOST: nodeConfig.host,
                     TAG_CONCURRENCY: process.env.TAG_CONCURRENCY || '2',
-                    TAG_MODEL: process.env.TAG_MODEL || 'qwen2.5-coder:7b'
+                    TAG_MODEL: tagModel,
+                    SYSTEM_ONE_URL: process.env.SYSTEM_ONE_URL || sysOne.endpoint,
+                    SYSTEM_ONE_MODEL: process.env.SYSTEM_ONE_MODEL || sysOne.model,
+                    TAG_VERIFY_SYSTEM_ONE: process.env.TAG_VERIFY_SYSTEM_ONE ?? sysOne.mode
                 },
                 stdio: ['ignore', 'inherit', 'inherit']
             });
