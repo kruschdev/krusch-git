@@ -27,7 +27,7 @@ CREATE TABLE IF NOT EXISTS branches (
 
 CREATE TABLE IF NOT EXISTS trees (
     id VARCHAR(40) PRIMARY KEY,
-    repository_id INTEGER REFERENCES repositories(id) ON DELETE CASCADE,
+    repository_id INTEGER REFERENCES repositories(id) ON DELETE SET NULL,
     created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS tree_entries (
 
 CREATE TABLE IF NOT EXISTS blobs (
     id VARCHAR(40) PRIMARY KEY,
-    repository_id INTEGER REFERENCES repositories(id) ON DELETE CASCADE,
+    repository_id INTEGER REFERENCES repositories(id) ON DELETE SET NULL,
     content BYTEA NULL,
     size INTEGER NOT NULL,
     file_name VARCHAR(255),
@@ -128,5 +128,46 @@ CREATE INDEX IF NOT EXISTS idx_edges_source_blob ON code_symbol_edges(source_blo
 CREATE INDEX IF NOT EXISTS idx_edges_repo_target ON code_symbol_edges(repository_id, target_path);
 CREATE INDEX IF NOT EXISTS idx_edges_repo_source ON code_symbol_edges(repository_id, source_path);
 CREATE INDEX IF NOT EXISTS idx_edges_target_trgm ON code_symbol_edges USING gin (target_path gin_trgm_ops);
+
+-- Snapshot Membership & Immutable Object Ownership (Migration 006)
+CREATE TABLE IF NOT EXISTS repo_snapshots (
+    id BIGSERIAL PRIMARY KEY,
+    repository_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    status VARCHAR(16) NOT NULL CHECK (status IN ('staging', 'published', 'aborted')),
+    root_tree_id VARCHAR(40),
+    commit_id VARCHAR(40),
+    error_message TEXT,
+    started_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    published_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_repo_snapshots_repo_status
+    ON repo_snapshots (repository_id, status, id DESC);
+
+ALTER TABLE repositories
+    ADD COLUMN IF NOT EXISTS active_snapshot_id BIGINT REFERENCES repo_snapshots(id) ON DELETE SET NULL;
+
+CREATE TABLE IF NOT EXISTS repo_files (
+    repository_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    file_path TEXT NOT NULL,
+    file_name VARCHAR(255) NOT NULL,
+    blob_id VARCHAR(40) NOT NULL REFERENCES blobs(id) ON DELETE RESTRICT,
+    snapshot_id BIGINT REFERENCES repo_snapshots(id) ON DELETE SET NULL,
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (repository_id, file_path)
+);
+CREATE INDEX IF NOT EXISTS idx_repo_files_blob_id ON repo_files (blob_id);
+CREATE INDEX IF NOT EXISTS idx_repo_files_repo_name ON repo_files (repository_id, file_name);
+CREATE INDEX IF NOT EXISTS idx_repo_files_repo_snapshot ON repo_files (repository_id, snapshot_id);
+CREATE INDEX IF NOT EXISTS idx_repo_files_path_trgm ON repo_files USING gin (file_path gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_repo_files_name_trgm ON repo_files USING gin (file_name gin_trgm_ops);
+
+CREATE TABLE IF NOT EXISTS repo_trees (
+    repository_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+    tree_id VARCHAR(40) NOT NULL REFERENCES trees(id) ON DELETE RESTRICT,
+    snapshot_id BIGINT REFERENCES repo_snapshots(id) ON DELETE SET NULL,
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (repository_id, tree_id)
+);
+CREATE INDEX IF NOT EXISTS idx_repo_trees_tree_id ON repo_trees (tree_id);
 
 

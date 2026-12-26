@@ -52,6 +52,7 @@ export function buildBackfillQuery({
     projectFilter = null,
     reembedStaleModel = false,
     latestOnly = false,
+    useRepoFiles = false,
     activeModel = getActiveEmbedModel()
 } = {}) {
     const useLatest = Boolean(latestOnly || reembedStaleModel);
@@ -64,6 +65,22 @@ export function buildBackfillQuery({
     } else if (!allRepos) {
         params.push([...HOMELAB_REPOS]);
         repoClause = ` AND r.name = ANY($${params.length})`;
+    }
+
+    if (useRepoFiles) {
+        let targetPredicate = 'b.embedding IS NULL';
+        if (reembedStaleModel) {
+            params.push(activeModel);
+            targetPredicate = `(b.embedding IS NULL OR b.embed_model IS DISTINCT FROM $${params.length})`;
+        }
+        const queryText = `
+            SELECT rf.blob_id AS id, rf.file_name, rf.file_path, b.size, b.summary, b.embed_model, r.name AS repo_name
+            FROM repo_files rf
+            JOIN blobs b ON b.id = rf.blob_id
+            JOIN repositories r ON r.id = rf.repository_id
+            WHERE ${targetPredicate}${repoClause}
+            ORDER BY b.size ASC`;
+        return { queryText, params };
     }
 
     if (!useLatest && !reembedStaleModel) {

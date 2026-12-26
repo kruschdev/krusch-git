@@ -233,6 +233,7 @@ function edgeResolvesToPath(sourcePath, targetPath, candidateFilePath) {
 
 export function createMockDbPool() {
     let nextRepoId = 2;
+    let nextSnapshotId = 1;
     let nextSymbolId = 2;
     let nextEdgeId = 2;
 
@@ -241,9 +242,13 @@ export function createMockDbPool() {
             id: 1,
             name: 'krusch-git',
             description: 'Hermetic baseline repository',
+            active_snapshot_id: null,
             created_at: new Date()
         }]
     ]);
+    const repoSnapshots = new Map();
+    const repoFiles = new Map(); // key: `${repoId}::${filePath}`
+    const repoTrees = new Map(); // key: `${repoId}::${treeId}`
 
     const blobs = new Map([
         ['seed-git-engine-blob-00000000000000000000', {
@@ -362,8 +367,106 @@ export function createMockDbPool() {
             return { rows: [{ '?column?': 1 }], rowCount: 1 };
         }
 
-        if (norm === 'BEGIN' || norm === 'COMMIT' || norm === 'ROLLBACK') {
+        if (norm === 'BEGIN' || norm === 'COMMIT' || norm === 'ROLLBACK' || norm.includes('PG_ADVISORY_XACT_LOCK')) {
             return { rows: [], rowCount: 0 };
+        }
+
+        // INSERT INTO repo_snapshots
+        if (norm.startsWith('INSERT INTO REPO_SNAPSHOTS')) {
+            const id = nextSnapshotId++;
+            const repoId = Number(params[0]);
+            const row = {
+                id,
+                repository_id: repoId,
+                status: 'staging',
+                root_tree_id: null,
+                commit_id: null,
+                error_message: null,
+                started_at: new Date(),
+                published_at: null
+            };
+            repoSnapshots.set(id, row);
+            return { rows: [row], rowCount: 1 };
+        }
+
+        // UPDATE repo_snapshots
+        if (norm.startsWith('UPDATE REPO_SNAPSHOTS')) {
+            const id = Number(params[params.length - 1]);
+            const snap = repoSnapshots.get(id);
+            if (!snap) return { rows: [], rowCount: 0 };
+            if (norm.includes("STATUS = 'ABORTED'")) {
+                snap.status = 'aborted';
+                snap.error_message = params[0] ?? null;
+            } else if (norm.includes("STATUS = 'PUBLISHED'")) {
+                snap.status = 'published';
+                snap.published_at = new Date();
+            }
+            return { rows: [snap], rowCount: 1 };
+        }
+
+        // UPDATE repositories SET active_snapshot_id = ...
+        if (norm.startsWith('UPDATE REPOSITORIES SET ACTIVE_SNAPSHOT_ID')) {
+            if (norm.includes('ACTIVE_SNAPSHOT_ID = NULL')) {
+                const repo = repositories.get(Number(params[0]));
+                if (repo) repo.active_snapshot_id = null;
+                return { rows: repo ? [repo] : [], rowCount: repo ? 1 : 0 };
+            }
+            const snapId = Number(params[0]);
+            const repo = repositories.get(Number(params[1]));
+            if (repo) repo.active_snapshot_id = snapId;
+            return { rows: repo ? [repo] : [], rowCount: repo ? 1 : 0 };
+        }
+
+        // DELETE FROM repo_files / repo_trees
+        if (norm.startsWith('DELETE FROM REPO_FILES')) {
+            const repoId = Number(params[0]);
+            const snapId = Number(params[1]);
+            const deleted = [];
+            for (const [k, rf] of repoFiles.entries()) {
+                if (Number(rf.repository_id) === repoId && Number(rf.snapshot_id) !== snapId) {
+                    repoFiles.delete(k);
+                    deleted.push({ file_path: rf.file_path });
+                }
+            }
+            return { rows: deleted, rowCount: deleted.length };
+        }
+        if (norm.startsWith('DELETE FROM REPO_TREES')) {
+            const repoId = Number(params[0]);
+            const snapId = Number(params[1]);
+            let count = 0;
+            for (const [k, rt] of repoTrees.entries()) {
+                if (Number(rt.repository_id) === repoId && Number(rt.snapshot_id) !== snapId) {
+                    repoTrees.delete(k);
+                    count++;
+                }
+            }
+            return { rows: [], rowCount: count };
+        }
+
+        // SELECT ... FROM repo_files rf JOIN blobs b JOIN repositories r (mcp.js read_blob by file_path only — exclude CTE search/bridge queries)
+        if (!norm.startsWith('WITH ') && norm.includes('FROM REPO_FILES RF') && norm.includes('JOIN BLOBS B')) {
+            const cleanPath = String(params[0] || '');
+            const rawPath = String(params[1] || '');
+            const repoId = params[2] !== undefined ? Number(params[2]) : null;
+            const matches = [];
+            for (const rf of repoFiles.values()) {
+                if (repoId !== null && Number(rf.repository_id) !== repoId) continue;
+                if (rf.file_path === cleanPath || rf.file_path === rawPath || rf.file_name === cleanPath) {
+                    const b = blobs.get(rf.blob_id);
+                    if (b) {
+                        matches.push({
+                            ...b,
+                            repository_id: rf.repository_id,
+                            file_path: rf.file_path,
+                            file_name: rf.file_name,
+                            last_seen_at: rf.last_seen_at,
+                            project: repositories.get(Number(rf.repository_id))?.name || 'krusch-git'
+                        });
+                    }
+                }
+            }
+            matches.sort((a, b) => new Date(b.last_seen_at || 0).getTime() - new Date(a.last_seen_at || 0).getTime());
+            return { rows: matches.slice(0, 1), rowCount: Math.min(1, matches.length) };
         }
 
         // INSERT INTO repositories
@@ -378,7 +481,7 @@ export function createMockDbPool() {
                 }
             }
             const id = nextRepoId++;
-            const row = { id, name, description, created_at: new Date() };
+            const row = { id, name, description, active_snapshot_id: null, created_at: new Date() };
             repositories.set(id, row);
             return { rows: [row], rowCount: 1 };
         }
@@ -387,6 +490,15 @@ export function createMockDbPool() {
         if (norm.startsWith('DELETE FROM REPOSITORIES')) {
             const repoId = Number(params[0]);
             const existed = repositories.delete(repoId);
+            for (const [k, rf] of repoFiles.entries()) {
+                if (Number(rf.repository_id) === repoId) repoFiles.delete(k);
+            }
+            for (const [k, rt] of repoTrees.entries()) {
+                if (Number(rt.repository_id) === repoId) repoTrees.delete(k);
+            }
+            for (const [k, s] of repoSnapshots.entries()) {
+                if (Number(s.repository_id) === repoId) repoSnapshots.delete(k);
+            }
             for (const [bId, b] of blobs.entries()) {
                 if (Number(b.repository_id) === repoId) blobs.delete(bId);
             }
@@ -396,7 +508,7 @@ export function createMockDbPool() {
             for (let i = codeSymbolEdges.length - 1; i >= 0; i--) {
                 if (Number(codeSymbolEdges[i].repository_id) === repoId) codeSymbolEdges.splice(i, 1);
             }
-            return { rows: [], rowCount: existed ? 1 : 0 };
+            return { rows: existed ? [{ id: repoId }] : [], rowCount: existed ? 1 : 0 };
         }
 
         // DELETE FROM code_symbols
@@ -604,8 +716,8 @@ export function createMockDbPool() {
             return { rows: [{ cnt: matching.length, stale_cnt: staleCnt }], rowCount: 1 };
         }
 
-        // 2-Hop Graph Bridge query (WITH bridge_neighbors AS (...))
-        if (norm.includes('WITH BRIDGE_NEIGHBORS')) {
+        // 2-Hop Graph Bridge query (WITH bridge_neighbors / scoped_blobs ... bridge_neighbors AS (...))
+        if (norm.includes('WITH BRIDGE_NEIGHBORS') || norm.includes('BRIDGE_NEIGHBORS AS (')) {
             const repoIds = Array.isArray(params[0]) ? params[0].map(Number) : [];
             const seedPaths = Array.isArray(params[1]) ? params[1].map(normalizePosixRelPath) : [];
             const maxRows = Number(params[2]) || 60;
@@ -691,10 +803,39 @@ export function createMockDbPool() {
             return { rows: sliced, rowCount: sliced.length };
         }
 
-        // getBlob / read_blob query on blobs JOIN repositories
-        if (norm.includes('FROM BLOBS B JOIN REPOSITORIES R') && norm.includes('WHERE B.ID = $1')) {
+        // getBlob / read_blob query on blobs JOIN repositories (with optional LEFT JOIN repo_files & repo scoping)
+        if (norm.includes('FROM BLOBS B JOIN REPOSITORIES R') && (norm.includes('WHERE B.ID = $1') || norm.includes('B.ID = $1'))) {
             const b = blobs.get(String(params[0]));
             if (!b) return { rows: [], rowCount: 0 };
+            if (params.length >= 2) {
+                const targetRepoId = Number(params[1]);
+                const repo = repositories.get(targetRepoId);
+                if (!repo) return { rows: [], rowCount: 0 };
+                let matchingRf = null;
+                for (const rf of repoFiles.values()) {
+                    if (Number(rf.repository_id) === targetRepoId && rf.blob_id === b.id) {
+                        matchingRf = rf;
+                        break;
+                    }
+                }
+                if (matchingRf) {
+                    return {
+                        rows: [{
+                            ...b,
+                            repository_id: matchingRf.repository_id,
+                            file_path: matchingRf.file_path,
+                            file_name: matchingRf.file_name,
+                            last_seen_at: matchingRf.last_seen_at,
+                            project: repo.name
+                        }],
+                        rowCount: 1
+                    };
+                }
+                if (repo.active_snapshot_id == null && Number(b.repository_id) === targetRepoId) {
+                    return { rows: [{ ...b, project: repo.name }], rowCount: 1 };
+                }
+                return { rows: [], rowCount: 0 };
+            }
             const repo = repositories.get(Number(b.repository_id));
             return { rows: [{ ...b, project: repo?.name || 'krusch-git' }], rowCount: 1 };
         }

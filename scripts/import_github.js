@@ -179,8 +179,11 @@ async function processBlob(blobHash, relPath, repoId, targetDir) {
     }
 }
 
-async function processTree(treeHash, repoId, targetDir, prefix = '') {
+async function processTree(treeHash, repoId, targetDir, prefix = '', tracker = null) {
     assertValidSha(treeHash, 'tree SHA');
+    if (tracker) {
+        tracker.trees.add(treeHash);
+    }
 
     const { stdout } = await execFilePromise('git', ['ls-tree', '-z', treeHash], {
         cwd: targetDir,
@@ -220,13 +223,20 @@ async function processTree(treeHash, repoId, targetDir, prefix = '') {
         const fullRelPath = prefix ? `${prefix}/${name}` : name;
 
         if (type === 'tree') {
-            await processTree(objectId, repoId, targetDir, fullRelPath);
+            await processTree(objectId, repoId, targetDir, fullRelPath, tracker);
         } else if (type === 'blob') {
             if (isSensitiveRepoPath(fullRelPath)) {
                 console.log(`[Import] Skipping sensitive path: ${fullRelPath}`);
                 continue;
             }
             await processBlob(objectId, fullRelPath, repoId, targetDir);
+            if (tracker && tracker.files) {
+                tracker.files.push({
+                    filePath: fullRelPath,
+                    fileName: path.basename(fullRelPath),
+                    blobSha: objectId
+                });
+            }
         }
         entries.push({ type, name, objectId });
     }
@@ -278,6 +288,9 @@ async function main() {
     console.log(`Found ${commits.length} commits to process...`);
 
     let latestCommitSha = null;
+    let latestTreeSha = null;
+    const importedTrees = new Set();
+    let headFiles = [];
 
     for (let i = 0; i < commits.length; i++) {
         const line = commits[i];
@@ -290,9 +303,10 @@ async function main() {
         const author = parts[2] || 'Unknown';
         const message = parts.slice(3).join('|') || 'No message';
 
-        const existingCommit = await query(`SELECT id FROM commits WHERE id = $1`, [hash]);
+        const existingCommit = await query(`SELECT id, tree_id FROM commits WHERE id = $1`, [hash]);
         if (existingCommit.rows.length > 0) {
             latestCommitSha = hash;
+            latestTreeSha = existingCommit.rows[0].tree_id;
             continue;
         }
 
@@ -303,8 +317,12 @@ async function main() {
         const treeHash = treeOut.trim();
         assertValidSha(treeHash, 'commit tree SHA');
 
-        // Process the entire tree recursively
-        await processTree(treeHash, repoId, targetDir);
+        const isLastCommit = i === commits.length - 1;
+        const commitFiles = isLastCommit ? [] : null;
+        await processTree(treeHash, repoId, targetDir, '', { trees: importedTrees, files: commitFiles });
+        if (isLastCommit) {
+            headFiles = commitFiles;
+        }
 
         // Insert Commit
         await query(
@@ -313,19 +331,99 @@ async function main() {
         );
 
         latestCommitSha = hash;
+        latestTreeSha = treeHash;
     }
 
-    // Update main branch
+    // If HEAD commit already existed, collect its tree membership into headFiles/importedTrees
+    if (latestCommitSha && latestTreeSha && headFiles.length === 0) {
+        await processTree(latestTreeSha, repoId, targetDir, '', { trees: importedTrees, files: headFiles });
+    }
+
+    // Publish repo_trees (all imported trees) and repo_files (HEAD only) atomically
     if (latestCommitSha) {
-        // Find current branch name
         const { stdout: branchOut } = await execFilePromise('git', ['branch', '--show-current'], { cwd: targetDir });
         const branchName = branchOut.trim() || 'main';
 
-        const branchRes = await query(`SELECT id FROM branches WHERE repository_id = $1 AND name = $2`, [repoId, branchName]);
-        if (branchRes.rows.length > 0) {
-            await query(`UPDATE branches SET commit_id = $1 WHERE repository_id = $2 AND name = $3`, [latestCommitSha, repoId, branchName]);
-        } else {
-            await query(`INSERT INTO branches (repository_id, name, commit_id) VALUES ($1, $2, $3)`, [repoId, branchName, latestCommitSha]);
+        const client = await pool.connect();
+        try {
+            await client.query('BEGIN');
+            await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
+
+            const snapRes = await client.query(
+                `INSERT INTO repo_snapshots (repository_id, status, root_tree_id, commit_id, published_at)
+                 VALUES ($1, 'published', $2, $3, CURRENT_TIMESTAMP)
+                 RETURNING id`,
+                [repoId, latestTreeSha, latestCommitSha]
+            );
+            const snapshotId = snapRes.rows[0].id;
+
+            const BATCH_SIZE = 100;
+            const treeIds = [...importedTrees];
+            for (let i = 0; i < treeIds.length; i += BATCH_SIZE) {
+                const batch = treeIds.slice(i, i + BATCH_SIZE);
+                const values = [];
+                const params = [];
+                let pIdx = 1;
+                for (const tid of batch) {
+                    values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, CURRENT_TIMESTAMP)`);
+                    params.push(repoId, tid, snapshotId);
+                    pIdx += 3;
+                }
+                await client.query(
+                    `INSERT INTO repo_trees (repository_id, tree_id, snapshot_id, last_seen_at)
+                     VALUES ${values.join(', ')}
+                     ON CONFLICT (repository_id, tree_id) DO UPDATE SET
+                         snapshot_id = EXCLUDED.snapshot_id,
+                         last_seen_at = CURRENT_TIMESTAMP`,
+                    params
+                );
+            }
+
+            for (let i = 0; i < headFiles.length; i += BATCH_SIZE) {
+                const batch = headFiles.slice(i, i + BATCH_SIZE);
+                const values = [];
+                const params = [];
+                let pIdx = 1;
+                for (const f of batch) {
+                    values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, CURRENT_TIMESTAMP)`);
+                    params.push(repoId, f.filePath, f.fileName, f.blobSha, snapshotId);
+                    pIdx += 5;
+                }
+                await client.query(
+                    `INSERT INTO repo_files (repository_id, file_path, file_name, blob_id, snapshot_id, last_seen_at)
+                     VALUES ${values.join(', ')}
+                     ON CONFLICT (repository_id, file_path) DO UPDATE SET
+                         file_name = EXCLUDED.file_name,
+                         blob_id = EXCLUDED.blob_id,
+                         snapshot_id = EXCLUDED.snapshot_id,
+                         last_seen_at = CURRENT_TIMESTAMP`,
+                    params
+                );
+            }
+
+            await client.query(
+                `DELETE FROM repo_files WHERE repository_id = $1 AND snapshot_id IS DISTINCT FROM $2`,
+                [repoId, snapshotId]
+            );
+
+            const branchRes = await client.query(`SELECT id FROM branches WHERE repository_id = $1 AND name = $2`, [repoId, branchName]);
+            if (branchRes.rows.length > 0) {
+                await client.query(`UPDATE branches SET commit_id = $1 WHERE repository_id = $2 AND name = $3`, [latestCommitSha, repoId, branchName]);
+            } else {
+                await client.query(`INSERT INTO branches (repository_id, name, commit_id) VALUES ($1, $2, $3)`, [repoId, branchName, latestCommitSha]);
+            }
+
+            await client.query(`UPDATE repositories SET active_snapshot_id = $2 WHERE id = $1`, [repoId, snapshotId]);
+            await client.query('COMMIT');
+        } catch (err) {
+            try {
+                await client.query('ROLLBACK');
+            } catch (rbErr) {
+                console.error(`[Import] Publish rollback failed: ${rbErr.message}`);
+            }
+            throw err;
+        } finally {
+            client.release();
         }
         console.log(`✅ Import complete! Branch '${branchName}' updated to point to ${latestCommitSha.substring(0, 7)}`);
     }

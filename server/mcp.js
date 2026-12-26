@@ -468,7 +468,13 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                         throw new McpError(ErrorCode.InvalidParams, `Repository '${repoParam || repository_id}' not found.`);
                     }
                 }
-                blob = await getBlob(blob_id);
+                blob = await getBlob(blob_id, undefined, resolvedRepoId);
+                if (!blob && resolvedRepoId) {
+                    const globalBlob = await getBlob(blob_id);
+                    if (globalBlob) {
+                        throw new McpError(ErrorCode.InvalidParams, `Blob '${blob_id}' does not belong to repository ${resolvedRepoId}.`);
+                    }
+                }
                 if (blob && resolvedRepoId && Number(blob.repository_id) !== Number(resolvedRepoId)) {
                     throw new McpError(ErrorCode.InvalidParams, `Blob '${blob_id}' does not belong to repository ${resolvedRepoId}.`);
                 }
@@ -477,14 +483,55 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                 const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
                 resolvedRepoId = await resolveRepoId(repoParam, repository_id);
                 if (!hasExplicitRepo || resolvedRepoId) {
-                    const blobRes = await pool.query(`
-                        SELECT b.*, r.name AS project 
-                        FROM blobs b
-                        JOIN repositories r ON b.repository_id = r.id
-                        WHERE (b.file_path = $1 OR b.file_path = $2 OR b.file_name = $1)
-                          ${resolvedRepoId ? 'AND b.repository_id = $3' : ''}
-                        ORDER BY b.last_seen_at DESC LIMIT 1
-                    `, resolvedRepoId ? [cleanFilePath, file_path, resolvedRepoId] : [cleanFilePath, file_path]);
+                    let blobRes;
+                    try {
+                        blobRes = await pool.query(`
+                            SELECT b.*,
+                                   rf.repository_id,
+                                   rf.file_path,
+                                   rf.file_name,
+                                   rf.last_seen_at,
+                                   r.name AS project
+                            FROM repo_files rf
+                            JOIN blobs b ON b.id = rf.blob_id
+                            JOIN repositories r ON r.id = rf.repository_id
+                            WHERE (rf.file_path = $1 OR rf.file_path = $2 OR rf.file_name = $1)
+                              ${resolvedRepoId ? 'AND rf.repository_id = $3' : ''}
+                            ORDER BY rf.last_seen_at DESC LIMIT 1
+                        `, resolvedRepoId ? [cleanFilePath, file_path, resolvedRepoId] : [cleanFilePath, file_path]);
+                    } catch (schemaErr) {
+                        if (!schemaErr || (schemaErr.code !== '42P01' && schemaErr.code !== '42703')) {
+                            throw schemaErr;
+                        }
+                        blobRes = { rows: [] };
+                    }
+
+                    if (!blobRes.rows.length) {
+                        // Fall back to legacy blobs only for repos without active_snapshot_id (or pre-006 schema)
+                        try {
+                            blobRes = await pool.query(`
+                                SELECT b.*, r.name AS project
+                                FROM blobs b
+                                JOIN repositories r ON b.repository_id = r.id
+                                WHERE r.active_snapshot_id IS NULL
+                                  AND (b.file_path = $1 OR b.file_path = $2 OR b.file_name = $1)
+                                  ${resolvedRepoId ? 'AND b.repository_id = $3' : ''}
+                                ORDER BY b.last_seen_at DESC LIMIT 1
+                            `, resolvedRepoId ? [cleanFilePath, file_path, resolvedRepoId] : [cleanFilePath, file_path]);
+                        } catch (legacyErr) {
+                            if (!legacyErr || (legacyErr.code !== '42P01' && legacyErr.code !== '42703')) {
+                                throw legacyErr;
+                            }
+                            blobRes = await pool.query(`
+                                SELECT b.*, r.name AS project
+                                FROM blobs b
+                                JOIN repositories r ON b.repository_id = r.id
+                                WHERE (b.file_path = $1 OR b.file_path = $2 OR b.file_name = $1)
+                                  ${resolvedRepoId ? 'AND b.repository_id = $3' : ''}
+                                ORDER BY b.last_seen_at DESC LIMIT 1
+                            `, resolvedRepoId ? [cleanFilePath, file_path, resolvedRepoId] : [cleanFilePath, file_path]);
+                        }
+                    }
 
                     if (blobRes.rows.length > 0) {
                         blob = blobRes.rows[0];

@@ -29,6 +29,24 @@ const MONOREPO_ROOT_ALLOWLIST = new Set(['lib', 'lib-py', 'scripts', 'docs', '.a
 export const MAX_BLOB_READ_BYTES = 10 * 1024 * 1024;
 const MAX_INT4 = 2147483647;
 
+function isMissingSchemaError(err) {
+    return Boolean(err && (err.code === '42P01' || err.code === '42703'));
+}
+
+async function hasActiveSnapshot(scopedRepoId, queryFn = query) {
+    if (scopedRepoId === null || scopedRepoId === undefined) return false;
+    try {
+        const res = await queryFn(
+            `SELECT active_snapshot_id FROM repositories WHERE id = $1 LIMIT 1`,
+            [scopedRepoId]
+        );
+        return Boolean(res?.rows?.[0]?.active_snapshot_id != null);
+    } catch (err) {
+        if (isMissingSchemaError(err)) return false;
+        throw err;
+    }
+}
+
 function escapesRoot(relPath) {
     return relPath === '..' || relPath.startsWith('..' + path.sep) || path.isAbsolute(relPath);
 }
@@ -88,20 +106,77 @@ export async function insertBlob(repoId, buffer) {
 
 export async function getTreeEntries(treeId, repositoryId = null) {
     if (repositoryId !== undefined && repositoryId !== null) {
-        const res = await query(`
-            SELECT te.*
-            FROM tree_entries te
-            JOIN trees t ON te.tree_id = t.id
-            WHERE te.tree_id = $1 AND t.repository_id = $2
-        `, [treeId, repositoryId]);
-        return res.rows;
+        try {
+            const res = await query(`
+                SELECT te.*
+                FROM tree_entries te
+                JOIN trees t ON te.tree_id = t.id
+                JOIN repositories r ON r.id = $2
+                WHERE te.tree_id = $1
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM repo_trees rt
+                          WHERE rt.repository_id = $2 AND rt.tree_id = te.tree_id
+                      )
+                      OR (r.active_snapshot_id IS NULL AND t.repository_id = $2)
+                  )
+            `, [treeId, repositoryId]);
+            return res.rows;
+        } catch (err) {
+            if (!isMissingSchemaError(err)) throw err;
+            const res = await query(`
+                SELECT te.*
+                FROM tree_entries te
+                JOIN trees t ON te.tree_id = t.id
+                WHERE te.tree_id = $1 AND t.repository_id = $2
+            `, [treeId, repositoryId]);
+            return res.rows;
+        }
     }
     const res = await query(`SELECT * FROM tree_entries WHERE tree_id = $1`, [treeId]);
     return res.rows;
 }
 
-export async function getBlob(blobId, queryFn = query) {
+export async function getBlob(blobId, queryFn = query, repositoryId = null) {
     try {
+        if (repositoryId !== undefined && repositoryId !== null) {
+            try {
+                const res = await queryFn(`
+                    SELECT b.*,
+                           COALESCE(rf.repository_id, b.repository_id) AS repository_id,
+                           COALESCE(rf.file_path, b.file_path) AS file_path,
+                           COALESCE(rf.file_name, b.file_name) AS file_name,
+                           COALESCE(rf.last_seen_at, b.last_seen_at) AS last_seen_at,
+                           r.name AS project
+                    FROM blobs b
+                    JOIN repositories r ON r.id = $2
+                    LEFT JOIN repo_files rf ON rf.blob_id = b.id AND rf.repository_id = $2
+                    WHERE b.id = $1
+                      AND (
+                          rf.blob_id IS NOT NULL
+                          OR (r.active_snapshot_id IS NULL AND b.repository_id = $2)
+                      )
+                    LIMIT 1
+                `, [blobId, repositoryId]);
+                if (!res || !Array.isArray(res.rows) || !res.rows.length) {
+                    return null;
+                }
+                return res.rows[0];
+            } catch (schemaErr) {
+                if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+                const legacyRes = await queryFn(`
+                    SELECT b.*, r.name AS project
+                    FROM blobs b
+                    JOIN repositories r ON b.repository_id = r.id
+                    WHERE b.id = $1 AND b.repository_id = $2
+                    LIMIT 1
+                `, [blobId, repositoryId]);
+                if (!legacyRes || !Array.isArray(legacyRes.rows) || !legacyRes.rows.length) {
+                    return null;
+                }
+                return legacyRes.rows[0];
+            }
+        }
         const res = await queryFn(`
             SELECT b.*, r.name AS project 
             FROM blobs b
@@ -381,11 +456,12 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
 
     const repoFilterParam2 = scopedRepoId !== null ? 'AND b.repository_id = $2' : 'AND ($2::integer IS NULL)';
     const repoFilterParam4 = scopedRepoId !== null ? 'AND b.repository_id = $4' : 'AND ($4::integer IS NULL)';
+    const useScopedRepoFiles = scopedRepoId !== null ? await hasActiveSnapshot(scopedRepoId) : false;
 
-    // 1. HYBRID SEARCH (RRF — HNSW + single-tsquery GIN + B-Tree NOT EXISTS latest-blob deduplication)
+    // 1. HYBRID SEARCH (RRF — HNSW + single-tsquery GIN + repo_files snapshot membership)
     if (searchType === 'hybrid' && vector && textQuery) {
         const vectorStr = `[${vector.join(',')}]`;
-        const sql = `
+        const legacySql = `
             WITH tsq AS MATERIALIZED (
                 SELECT (
                     plainto_tsquery('simple', $4)
@@ -503,15 +579,298 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
             ORDER BY similarity DESC NULLS LAST
             LIMIT $3;
         `;
+        const scopedRepoFilesSql = `
+            WITH tsq AS MATERIALIZED (
+                SELECT (
+                    plainto_tsquery('simple', $4)
+                    || plainto_tsquery('english', $4)
+                    || CASE WHEN $5 <> '' THEN websearch_to_tsquery('english', $5) ELSE ''::tsquery END
+                ) AS q
+            ),
+            dense_matches AS (
+                SELECT
+                    b.id,
+                    rf.repository_id,
+                    rf.file_path,
+                    rf.file_name,
+                    rf.last_seen_at,
+                    b.created_at,
+                    (1 - (b.embedding <=> $1::vector)) AS dense_sim,
+                    ROW_NUMBER() OVER (ORDER BY b.embedding <=> $1::vector ASC) AS dense_rank
+                FROM repo_files rf
+                JOIN blobs b ON b.id = rf.blob_id
+                WHERE rf.repository_id = $2
+                  AND b.embedding IS NOT NULL
+                  AND (b.embed_model IS NULL OR b.embed_model = $6)
+                ORDER BY b.embedding <=> $1::vector ASC
+                LIMIT GREATEST(60, $3 * 10)
+            ),
+            lexical_matches AS (
+                SELECT
+                    b.id,
+                    rf.repository_id,
+                    rf.file_path,
+                    rf.file_name,
+                    rf.last_seen_at,
+                    b.created_at,
+                    (
+                        COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('simple', $4)), 0.0) * 1.5 +
+                        COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('english', $4)), 0.0) * 1.25 +
+                        CASE
+                            WHEN $5 <> '' THEN COALESCE(ts_rank_cd(b.tsv, websearch_to_tsquery('english', $5)), 0.0)
+                            ELSE 0.0
+                        END
+                    ) AS bm25_score,
+                    ROW_NUMBER() OVER (ORDER BY (
+                        COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('simple', $4)), 0.0) * 1.5 +
+                        COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('english', $4)), 0.0) * 1.25 +
+                        CASE
+                            WHEN $5 <> '' THEN COALESCE(ts_rank_cd(b.tsv, websearch_to_tsquery('english', $5)), 0.0)
+                            ELSE 0.0
+                        END
+                    ) DESC) AS bm25_rank
+                FROM repo_files rf
+                JOIN blobs b ON b.id = rf.blob_id, tsq
+                WHERE rf.repository_id = $2
+                  AND tsq.q <> ''::tsquery
+                  AND b.tsv @@ tsq.q
+                ORDER BY bm25_score DESC
+                LIMIT GREATEST(60, $3 * 10)
+            ),
+            fused AS (
+                SELECT
+                    COALESCE(d.id, l.id) AS id,
+                    COALESCE(d.repository_id, l.repository_id) AS repository_id,
+                    COALESCE(d.file_path, l.file_path) AS file_path,
+                    COALESCE(d.file_name, l.file_name) AS file_name,
+                    COALESCE(d.last_seen_at, l.last_seen_at) AS last_seen_at,
+                    COALESCE(d.created_at, l.created_at) AS created_at,
+                    (
+                        COALESCE(1.0 / (60.0 + d.dense_rank), 0.0) +
+                        COALESCE(1.0 / (60.0 + l.bm25_rank), 0.0)
+                    ) AS rrf_score,
+                    COALESCE(d.dense_sim, 0.0) AS dense_sim,
+                    COALESCE(l.bm25_score, 0.0) AS bm25_score
+                FROM dense_matches d
+                FULL OUTER JOIN lexical_matches l
+                  ON d.repository_id = l.repository_id
+                 AND d.file_path = l.file_path
+            )
+            SELECT
+                b.id,
+                f.repository_id,
+                r.name AS project,
+                COALESCE(b.summary, substring(encode(b.content, 'escape') from 1 for 500)) AS summary,
+                b.symbol_spine,
+                b.storage_mode,
+                f.last_seen_at,
+                COALESCE(f.file_name, b.id) AS file_name,
+                f.file_path,
+                (f.rrf_score * exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(f.last_seen_at, f.created_at)))) / 86400.0)) AS similarity,
+                f.dense_sim,
+                f.bm25_score
+            FROM fused f
+            JOIN blobs b ON b.id = f.id
+            JOIN repositories r ON r.id = f.repository_id
+            ORDER BY similarity DESC NULLS LAST
+            LIMIT $3;
+        `;
+        const crossRepoSnapshotSql = `
+            WITH tsq AS MATERIALIZED (
+                SELECT (
+                    plainto_tsquery('simple', $4)
+                    || plainto_tsquery('english', $4)
+                    || CASE WHEN $5 <> '' THEN websearch_to_tsquery('english', $5) ELSE ''::tsquery END
+                ) AS q
+            ),
+            dense_hnsw AS MATERIALIZED (
+                SELECT
+                    b.id,
+                    (1 - (b.embedding <=> $1::vector)) AS dense_sim
+                FROM blobs b
+                WHERE b.embedding IS NOT NULL
+                  AND (b.embed_model IS NULL OR b.embed_model = $6)
+                  AND ($2::integer IS NULL)
+                ORDER BY b.embedding <=> $1::vector ASC
+                LIMIT GREATEST(150, $3 * 20)
+            ),
+            dense_expanded AS (
+                SELECT
+                    dh.id,
+                    rf.repository_id,
+                    rf.file_path,
+                    rf.file_name,
+                    rf.last_seen_at,
+                    b.created_at,
+                    dh.dense_sim
+                FROM dense_hnsw dh
+                JOIN repo_files rf ON rf.blob_id = dh.id
+                JOIN blobs b ON b.id = dh.id
+                JOIN repositories r ON r.id = rf.repository_id
+                WHERE r.active_snapshot_id IS NOT NULL
+                UNION ALL
+                SELECT
+                    dh.id,
+                    b.repository_id,
+                    b.file_path,
+                    COALESCE(b.file_name, b.id) AS file_name,
+                    b.last_seen_at,
+                    b.created_at,
+                    dh.dense_sim
+                FROM dense_hnsw dh
+                JOIN blobs b ON b.id = dh.id
+                JOIN repositories r ON r.id = b.repository_id
+                WHERE r.active_snapshot_id IS NULL
+                  AND (b.file_path IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM blobs b2
+                      WHERE b2.repository_id = b.repository_id
+                        AND b2.file_path = b.file_path
+                        AND (
+                            COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                            OR (
+                                COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                AND b2.id > b.id
+                            )
+                        )
+                  ))
+            ),
+            dense_matches AS (
+                SELECT
+                    d.*,
+                    ROW_NUMBER() OVER (ORDER BY d.dense_sim DESC) AS dense_rank
+                FROM dense_expanded d
+                ORDER BY d.dense_sim DESC
+                LIMIT GREATEST(60, $3 * 10)
+            ),
+            lexical_raw AS MATERIALIZED (
+                SELECT
+                    b.id,
+                    (
+                        COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('simple', $4)), 0.0) * 1.5 +
+                        COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('english', $4)), 0.0) * 1.25 +
+                        CASE
+                            WHEN $5 <> '' THEN COALESCE(ts_rank_cd(b.tsv, websearch_to_tsquery('english', $5)), 0.0)
+                            ELSE 0.0
+                        END
+                    ) AS bm25_score
+                FROM blobs b, tsq
+                WHERE tsq.q <> ''::tsquery
+                  AND b.tsv @@ tsq.q
+                  AND ($2::integer IS NULL)
+                ORDER BY bm25_score DESC
+                LIMIT GREATEST(150, $3 * 20)
+            ),
+            lexical_expanded AS (
+                SELECT
+                    lr.id,
+                    rf.repository_id,
+                    rf.file_path,
+                    rf.file_name,
+                    rf.last_seen_at,
+                    b.created_at,
+                    lr.bm25_score
+                FROM lexical_raw lr
+                JOIN repo_files rf ON rf.blob_id = lr.id
+                JOIN blobs b ON b.id = lr.id
+                JOIN repositories r ON r.id = rf.repository_id
+                WHERE r.active_snapshot_id IS NOT NULL
+                UNION ALL
+                SELECT
+                    lr.id,
+                    b.repository_id,
+                    b.file_path,
+                    COALESCE(b.file_name, b.id) AS file_name,
+                    b.last_seen_at,
+                    b.created_at,
+                    lr.bm25_score
+                FROM lexical_raw lr
+                JOIN blobs b ON b.id = lr.id
+                JOIN repositories r ON r.id = b.repository_id
+                WHERE r.active_snapshot_id IS NULL
+                  AND (b.file_path IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM blobs b2
+                      WHERE b2.repository_id = b.repository_id
+                        AND b2.file_path = b.file_path
+                        AND (
+                            COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                            OR (
+                                COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                AND b2.id > b.id
+                            )
+                        )
+                  ))
+            ),
+            lexical_matches AS (
+                SELECT
+                    l.*,
+                    ROW_NUMBER() OVER (ORDER BY l.bm25_score DESC) AS bm25_rank
+                FROM lexical_expanded l
+                ORDER BY l.bm25_score DESC
+                LIMIT GREATEST(60, $3 * 10)
+            ),
+            fused AS (
+                SELECT
+                    COALESCE(d.id, l.id) AS id,
+                    COALESCE(d.repository_id, l.repository_id) AS repository_id,
+                    COALESCE(d.file_path, l.file_path) AS file_path,
+                    COALESCE(d.file_name, l.file_name) AS file_name,
+                    COALESCE(d.last_seen_at, l.last_seen_at) AS last_seen_at,
+                    COALESCE(d.created_at, l.created_at) AS created_at,
+                    (
+                        COALESCE(1.0 / (60.0 + d.dense_rank), 0.0) +
+                        COALESCE(1.0 / (60.0 + l.bm25_rank), 0.0)
+                    ) AS rrf_score,
+                    COALESCE(d.dense_sim, 0.0) AS dense_sim,
+                    COALESCE(l.bm25_score, 0.0) AS bm25_score
+                FROM dense_matches d
+                FULL OUTER JOIN lexical_matches l
+                  ON d.repository_id = l.repository_id
+                 AND COALESCE(d.file_path, d.id) = COALESCE(l.file_path, l.id)
+            )
+            SELECT
+                b.id,
+                f.repository_id,
+                r.name AS project,
+                COALESCE(b.summary, substring(encode(b.content, 'escape') from 1 for 500)) AS summary,
+                b.symbol_spine,
+                b.storage_mode,
+                f.last_seen_at,
+                COALESCE(f.file_name, b.id) AS file_name,
+                f.file_path,
+                (f.rrf_score * exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(f.last_seen_at, f.created_at)))) / 86400.0)) AS similarity,
+                f.dense_sim,
+                f.bm25_score
+            FROM fused f
+            JOIN blobs b ON b.id = f.id
+            JOIN repositories r ON r.id = f.repository_id
+            ORDER BY similarity DESC NULLS LAST
+            LIMIT $3;
+        `;
+        const sql = scopedRepoId !== null
+            ? (useScopedRepoFiles ? scopedRepoFilesSql : legacySql)
+            : crossRepoSnapshotSql;
         const params = [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery, activeModel];
         let res;
         try {
-            res = await queryWithLegacySchemaFallback(sql, params, () => ({
-                sql: sql
-                    .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '')
-                    .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
-                params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
-            }));
+            try {
+                res = await queryWithLegacySchemaFallback(sql, params, () => ({
+                    sql: sql
+                        .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '')
+                        .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                    params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
+                }));
+            } catch (schemaErr) {
+                if (sql !== legacySql && isMissingSchemaError(schemaErr)) {
+                    res = await queryWithLegacySchemaFallback(legacySql, params, () => ({
+                        sql: legacySql
+                            .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$6\)/g, '')
+                            .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                        params: [vectorStr, scopedRepoId, safeLimit, textQuery, expandedQuery]
+                    }));
+                } else {
+                    throw schemaErr;
+                }
+            }
         } catch (pgErr) {
             if (isHydraGitEnabled()) {
                 const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
@@ -540,10 +899,10 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
         // If hybrid yielded 0 rows, fall through to dense search
     }
 
-    // 2. DENSE SEMANTIC SEARCH (Pure vector — HNSW + B-Tree NOT EXISTS latest-blob deduplication)
+    // 2. DENSE SEMANTIC SEARCH (Pure vector — HNSW + repo_files snapshot membership)
     if (vector) {
         const vectorStr = `[${vector.join(',')}]`;
-        const sql = `
+        const legacySql = `
             WITH ann_raw AS MATERIALIZED (
                 SELECT 
                     b.id,
@@ -602,16 +961,160 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
             ORDER BY similarity DESC NULLS LAST
             LIMIT $3;
         `;
+        const scopedRepoFilesSql = `
+            WITH ann_candidates AS (
+                SELECT
+                    b.id,
+                    rf.repository_id,
+                    b.summary,
+                    b.symbol_spine,
+                    b.storage_mode,
+                    rf.last_seen_at,
+                    b.created_at,
+                    rf.file_name,
+                    rf.file_path,
+                    (b.embedding <=> $1::vector) AS cosine_dist
+                FROM repo_files rf
+                JOIN blobs b ON b.id = rf.blob_id
+                WHERE rf.repository_id = $2
+                  AND b.embedding IS NOT NULL
+                  AND (b.embed_model IS NULL OR b.embed_model = $4)
+                ORDER BY b.embedding <=> $1::vector ASC
+                LIMIT GREATEST(60, $3 * 10)
+            )
+            SELECT
+                c.id,
+                c.repository_id,
+                r.name AS project,
+                COALESCE(c.summary, substring(encode(full_b.content, 'escape') from 1 for 500)) AS summary,
+                c.symbol_spine,
+                c.storage_mode,
+                c.last_seen_at,
+                COALESCE(c.file_name, c.id) AS file_name,
+                c.file_path,
+                (1 - c.cosine_dist) AS raw_dense_sim,
+                exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(c.last_seen_at, c.created_at)))) / 86400.0) AS decay_factor,
+                (1 - c.cosine_dist)
+                    * exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(c.last_seen_at, c.created_at)))) / 86400.0)
+                AS similarity
+            FROM ann_candidates c
+            JOIN blobs full_b ON full_b.id = c.id
+            JOIN repositories r ON r.id = c.repository_id
+            ORDER BY similarity DESC NULLS LAST
+            LIMIT $3;
+        `;
+        const crossRepoSnapshotSql = `
+            WITH ann_hnsw AS MATERIALIZED (
+                SELECT
+                    b.id,
+                    (b.embedding <=> $1::vector) AS cosine_dist
+                FROM blobs b
+                WHERE b.embedding IS NOT NULL
+                  AND (b.embed_model IS NULL OR b.embed_model = $4)
+                  AND ($2::integer IS NULL)
+                ORDER BY b.embedding <=> $1::vector ASC
+                LIMIT GREATEST(150, $3 * 20)
+            ),
+            ann_expanded AS (
+                SELECT
+                    ah.id,
+                    rf.repository_id,
+                    b.summary,
+                    b.symbol_spine,
+                    b.storage_mode,
+                    rf.last_seen_at,
+                    b.created_at,
+                    rf.file_name,
+                    rf.file_path,
+                    ah.cosine_dist
+                FROM ann_hnsw ah
+                JOIN repo_files rf ON rf.blob_id = ah.id
+                JOIN blobs b ON b.id = ah.id
+                JOIN repositories r ON r.id = rf.repository_id
+                WHERE r.active_snapshot_id IS NOT NULL
+                UNION ALL
+                SELECT
+                    ah.id,
+                    b.repository_id,
+                    b.summary,
+                    b.symbol_spine,
+                    b.storage_mode,
+                    b.last_seen_at,
+                    b.created_at,
+                    b.file_name,
+                    b.file_path,
+                    ah.cosine_dist
+                FROM ann_hnsw ah
+                JOIN blobs b ON b.id = ah.id
+                JOIN repositories r ON r.id = b.repository_id
+                WHERE r.active_snapshot_id IS NULL
+                  AND (b.file_path IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM blobs b2
+                      WHERE b2.repository_id = b.repository_id
+                        AND b2.file_path = b.file_path
+                        AND (
+                            COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                            OR (
+                                COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                AND b2.id > b.id
+                            )
+                        )
+                  ))
+            ),
+            ann_candidates AS (
+                SELECT *
+                FROM ann_expanded a
+                ORDER BY a.cosine_dist ASC
+                LIMIT GREATEST(60, $3 * 10)
+            )
+            SELECT
+                c.id,
+                c.repository_id,
+                r.name AS project,
+                COALESCE(c.summary, substring(encode(full_b.content, 'escape') from 1 for 500)) AS summary,
+                c.symbol_spine,
+                c.storage_mode,
+                c.last_seen_at,
+                COALESCE(c.file_name, c.id) AS file_name,
+                c.file_path,
+                (1 - c.cosine_dist) AS raw_dense_sim,
+                exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(c.last_seen_at, c.created_at)))) / 86400.0) AS decay_factor,
+                (1 - c.cosine_dist)
+                    * exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(c.last_seen_at, c.created_at)))) / 86400.0)
+                AS similarity
+            FROM ann_candidates c
+            JOIN blobs full_b ON full_b.id = c.id
+            JOIN repositories r ON r.id = c.repository_id
+            ORDER BY similarity DESC NULLS LAST
+            LIMIT $3;
+        `;
+        const sql = scopedRepoId !== null
+            ? (useScopedRepoFiles ? scopedRepoFilesSql : legacySql)
+            : crossRepoSnapshotSql;
         const params = [vectorStr, scopedRepoId, safeLimit, activeModel];
         let res;
         try {
-            res = await queryWithLegacySchemaFallback(sql, params, () => ({
-                sql: sql
-                    .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$4\)/g, '')
-                    .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
-                    .replace(/c\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
-                params: [vectorStr, scopedRepoId, safeLimit]
-            }));
+            try {
+                res = await queryWithLegacySchemaFallback(sql, params, () => ({
+                    sql: sql
+                        .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$4\)/g, '')
+                        .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
+                        .replace(/c\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                    params: [vectorStr, scopedRepoId, safeLimit]
+                }));
+            } catch (schemaErr) {
+                if (sql !== legacySql && isMissingSchemaError(schemaErr)) {
+                    res = await queryWithLegacySchemaFallback(legacySql, params, () => ({
+                        sql: legacySql
+                            .replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$4\)/g, '')
+                            .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
+                            .replace(/c\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                        params: [vectorStr, scopedRepoId, safeLimit]
+                    }));
+                } else {
+                    throw schemaErr;
+                }
+            }
         } catch (pgErr) {
             if (isHydraGitEnabled() && textQuery) {
                 const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
@@ -651,10 +1154,10 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
         }
     }
 
-    // 3. LEXICAL BM25 SEARCH (Fallback or pure keyword — single combined tsquery + B-Tree NOT EXISTS latest-blob deduplication)
+    // 3. LEXICAL BM25 SEARCH (Fallback or pure keyword — single combined tsquery + repo_files snapshot membership)
     if (textQuery) {
         const escapedLike = escapeIlike(textQuery);
-        const sql = `
+        const legacySql = `
             WITH tsq AS MATERIALIZED (
                 SELECT (
                     plainto_tsquery('simple', $1)
@@ -723,14 +1226,190 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
             ORDER BY l.similarity DESC NULLS LAST
             LIMIT $5;
         `;
+        const scopedRepoFilesSql = `
+            WITH tsq AS MATERIALIZED (
+                SELECT (
+                    plainto_tsquery('simple', $1)
+                    || plainto_tsquery('english', $1)
+                    || CASE WHEN $3 <> '' THEN websearch_to_tsquery('english', $3) ELSE ''::tsquery END
+                ) AS q
+            ),
+            lexical_raw AS MATERIALIZED (
+                SELECT
+                    b.id,
+                    rf.repository_id,
+                    b.summary,
+                    b.symbol_spine,
+                    b.storage_mode,
+                    rf.last_seen_at,
+                    b.created_at,
+                    rf.file_name,
+                    rf.file_path,
+                    (
+                        GREATEST(
+                            COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('simple', $1)), 0.0) * 1.5 +
+                            COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('english', $1)), 0.0) * 1.25 +
+                            CASE
+                                WHEN $3 <> '' THEN COALESCE(ts_rank_cd(b.tsv, websearch_to_tsquery('english', $3)), 0.0)
+                                ELSE 0.0
+                            END,
+                            0.1
+                        ) * exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(rf.last_seen_at, b.created_at)))) / 86400.0)
+                    ) AS similarity
+                FROM repo_files rf
+                JOIN blobs b ON b.id = rf.blob_id, tsq
+                WHERE rf.repository_id = $4
+                  AND (
+                      (tsq.q <> ''::tsquery AND b.tsv @@ tsq.q)
+                      OR rf.file_name ILIKE '%' || $2 || '%'
+                      OR rf.file_path ILIKE '%' || $2 || '%'
+                  )
+                ORDER BY similarity DESC NULLS LAST
+                LIMIT $5
+            )
+            SELECT
+                l.id,
+                l.repository_id,
+                r.name AS project,
+                COALESCE(l.summary, substring(encode(full_b.content, 'escape') from 1 for 500)) AS summary,
+                l.symbol_spine,
+                l.storage_mode,
+                l.last_seen_at,
+                COALESCE(l.file_name, l.id) AS file_name,
+                l.file_path,
+                l.similarity
+            FROM lexical_raw l
+            JOIN blobs full_b ON full_b.id = l.id
+            JOIN repositories r ON r.id = l.repository_id
+            ORDER BY l.similarity DESC NULLS LAST
+            LIMIT $5;
+        `;
+        const crossRepoSnapshotSql = `
+            WITH tsq AS MATERIALIZED (
+                SELECT (
+                    plainto_tsquery('simple', $1)
+                    || plainto_tsquery('english', $1)
+                    || CASE WHEN $3 <> '' THEN websearch_to_tsquery('english', $3) ELSE ''::tsquery END
+                ) AS q
+            ),
+            lexical_raw AS MATERIALIZED (
+                SELECT
+                    b.id,
+                    rf.repository_id,
+                    b.summary,
+                    b.symbol_spine,
+                    b.storage_mode,
+                    rf.last_seen_at,
+                    b.created_at,
+                    rf.file_name,
+                    rf.file_path,
+                    (
+                        GREATEST(
+                            COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('simple', $1)), 0.0) * 1.5 +
+                            COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('english', $1)), 0.0) * 1.25 +
+                            CASE
+                                WHEN $3 <> '' THEN COALESCE(ts_rank_cd(b.tsv, websearch_to_tsquery('english', $3)), 0.0)
+                                ELSE 0.0
+                            END,
+                            0.1
+                        ) * exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(rf.last_seen_at, b.created_at)))) / 86400.0)
+                    ) AS similarity
+                FROM repo_files rf
+                JOIN blobs b ON b.id = rf.blob_id
+                JOIN repositories r ON r.id = rf.repository_id, tsq
+                WHERE r.active_snapshot_id IS NOT NULL
+                  AND ($4::integer IS NULL)
+                  AND (
+                      (tsq.q <> ''::tsquery AND b.tsv @@ tsq.q)
+                      OR rf.file_name ILIKE '%' || $2 || '%'
+                      OR rf.file_path ILIKE '%' || $2 || '%'
+                  )
+                UNION ALL
+                SELECT
+                    b.id,
+                    b.repository_id,
+                    b.summary,
+                    b.symbol_spine,
+                    b.storage_mode,
+                    b.last_seen_at,
+                    b.created_at,
+                    b.file_name,
+                    b.file_path,
+                    (
+                        GREATEST(
+                            COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('simple', $1)), 0.0) * 1.5 +
+                            COALESCE(ts_rank_cd(b.tsv, plainto_tsquery('english', $1)), 0.0) * 1.25 +
+                            CASE
+                                WHEN $3 <> '' THEN COALESCE(ts_rank_cd(b.tsv, websearch_to_tsquery('english', $3)), 0.0)
+                                ELSE 0.0
+                            END,
+                            0.1
+                        ) * exp(-0.01 * GREATEST(0, EXTRACT(EPOCH FROM (CURRENT_TIMESTAMP - COALESCE(b.last_seen_at, b.created_at)))) / 86400.0)
+                    ) AS similarity
+                FROM blobs b
+                JOIN repositories r ON r.id = b.repository_id, tsq
+                WHERE r.active_snapshot_id IS NULL
+                  AND ($4::integer IS NULL)
+                  AND (
+                      (tsq.q <> ''::tsquery AND b.tsv @@ tsq.q)
+                      OR b.file_name ILIKE '%' || $2 || '%'
+                      OR b.file_path ILIKE '%' || $2 || '%'
+                  )
+                  AND (b.file_path IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM blobs b2
+                      WHERE b2.repository_id = b.repository_id
+                        AND b2.file_path = b.file_path
+                        AND (
+                            COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                            OR (
+                                COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                AND b2.id > b.id
+                            )
+                        )
+                  ))
+            )
+            SELECT
+                l.id,
+                l.repository_id,
+                r.name AS project,
+                COALESCE(l.summary, substring(encode(full_b.content, 'escape') from 1 for 500)) AS summary,
+                l.symbol_spine,
+                l.storage_mode,
+                l.last_seen_at,
+                COALESCE(l.file_name, l.id) AS file_name,
+                l.file_path,
+                l.similarity
+            FROM lexical_raw l
+            JOIN blobs full_b ON full_b.id = l.id
+            JOIN repositories r ON r.id = l.repository_id
+            ORDER BY l.similarity DESC NULLS LAST
+            LIMIT $5;
+        `;
+        const sql = scopedRepoId !== null
+            ? (useScopedRepoFiles ? scopedRepoFilesSql : legacySql)
+            : crossRepoSnapshotSql;
         const params = [textQuery, escapedLike, expandedQuery, scopedRepoId, safeLimit];
         try {
-            const res = await queryWithLegacySchemaFallback(sql, params, () => ({
-                sql: sql
-                    .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
-                    .replace(/l\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
-                params
-            }));
+            let res;
+            try {
+                res = await queryWithLegacySchemaFallback(sql, params, () => ({
+                    sql: sql
+                        .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
+                        .replace(/l\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                    params
+                }));
+            } catch (schemaErr) {
+                if (sql !== legacySql && isMissingSchemaError(schemaErr)) {
+                    res = await queryWithLegacySchemaFallback(legacySql, params, () => ({
+                        sql: legacySql
+                            .replace(/b\.symbol_spine,/g, 'NULL::text AS symbol_spine,')
+                            .replace(/l\.symbol_spine,/g, 'NULL::text AS symbol_spine,'),
+                        params
+                    }));
+                } else {
+                    throw schemaErr;
+                }
+            }
             const safeLexRows = res.rows.filter(r => !isSensitiveRow(r));
             if (shouldBridge && safeLexRows.length > 0) {
                 const bridged = await expandCodeGraphBridges(safeLexRows, textQuery, {
@@ -820,7 +1499,7 @@ export async function searchSymbols(queryText, limit = 10, repositoryId = null, 
     const escapedLike = escapeIlike(rawQuery);
     const safeLimit = Math.max(1, Math.min(Number(limit) || 10, 100));
     
-    let sql = `
+    let legacySql = `
         SELECT 
             s.id,
             s.blob_id,
@@ -849,19 +1528,65 @@ export async function searchSymbols(queryText, limit = 10, repositoryId = null, 
             OR s.tsv @@ plainto_tsquery('simple', $1)
         )
     `;
+    let snapshotSql = `
+        SELECT 
+            s.id,
+            s.blob_id,
+            s.repository_id,
+            r.name AS project,
+            s.file_path,
+            s.symbol_name,
+            s.symbol_type,
+            s.start_line,
+            s.end_line,
+            s.signature,
+            s.content,
+            s.symbol_hash,
+            (
+                CASE 
+                    WHEN LOWER(s.symbol_name) = LOWER($1) THEN 1.0
+                    WHEN s.symbol_name ILIKE '%' || $2 || '%' THEN 0.85
+                    ELSE COALESCE(ts_rank_cd(s.tsv, plainto_tsquery('simple', $1)), 0.1)
+                END
+            ) AS similarity
+        FROM code_symbols s
+        JOIN repositories r ON r.id = s.repository_id
+        WHERE (
+            LOWER(s.symbol_name) = LOWER($1)
+            OR s.symbol_name ILIKE '%' || $2 || '%'
+            OR s.tsv @@ plainto_tsquery('simple', $1)
+        )
+          AND (
+              r.active_snapshot_id IS NULL
+              OR EXISTS (
+                  SELECT 1 FROM repo_files rf
+                  WHERE rf.repository_id = s.repository_id
+                    AND rf.file_path = s.file_path
+              )
+          )
+    `;
     const params = [rawQuery, escapedLike];
     if (repositoryId) {
         params.push(repositoryId);
-        sql += ` AND s.repository_id = $${params.length}`;
+        legacySql += ` AND s.repository_id = $${params.length}`;
+        snapshotSql += ` AND s.repository_id = $${params.length}`;
     }
     if (symbolType) {
         params.push(symbolType);
-        sql += ` AND s.symbol_type = $${params.length}`;
+        legacySql += ` AND s.symbol_type = $${params.length}`;
+        snapshotSql += ` AND s.symbol_type = $${params.length}`;
     }
     params.push(safeLimit * 2);
-    sql += ` ORDER BY similarity DESC, s.id DESC, s.start_line ASC LIMIT $${params.length}`;
+    legacySql += ` ORDER BY similarity DESC, s.id DESC, s.start_line ASC LIMIT $${params.length}`;
+    snapshotSql += ` ORDER BY similarity DESC, s.id DESC, s.start_line ASC LIMIT $${params.length}`;
 
-    const res = await query(sql, params);
+    let res;
+    try {
+        res = await query(snapshotSql, params);
+    } catch (schemaErr) {
+        if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+        res = await query(legacySql, params);
+    }
 
     // Deduplicate by (repository_id, file_path, symbol_name, symbol_type, start_line) keeping newest
     const seen = new Set();
@@ -903,6 +1628,14 @@ export async function searchSymbols(queryText, limit = 10, repositoryId = null, 
                     JOIN repositories r ON r.id = sym.repository_id
                     WHERE sym.embedding IS NOT NULL
                       AND (sym.embed_model IS NULL OR sym.embed_model = $2)
+                      AND (
+                          r.active_snapshot_id IS NULL
+                          OR EXISTS (
+                              SELECT 1 FROM repo_files rf
+                              WHERE rf.repository_id = sym.repository_id
+                                AND rf.file_path = sym.file_path
+                          )
+                      )
                 `;
                 if (repositoryId) {
                     semParams.push(repositoryId);
@@ -914,7 +1647,7 @@ export async function searchSymbols(queryText, limit = 10, repositoryId = null, 
                 }
                 semParams.push((safeLimit - uniqueRows.length) * 2);
                 semSql += ` ORDER BY sym.embedding <=> $1::vector ASC LIMIT $${semParams.length}`;
-                const semRes = await queryWithLegacySchemaFallback(semSql, semParams, () => {
+                const buildSemLegacy = () => {
                     const legacyParams = [vecLiteral];
                     let legacySql = `
                         SELECT
@@ -946,7 +1679,15 @@ export async function searchSymbols(queryText, limit = 10, repositoryId = null, 
                     legacyParams.push((safeLimit - uniqueRows.length) * 2);
                     legacySql += ` ORDER BY sym.embedding <=> $1::vector ASC LIMIT $${legacyParams.length}`;
                     return { sql: legacySql, params: legacyParams };
-                });
+                };
+                let semRes;
+                try {
+                    semRes = await queryWithLegacySchemaFallback(semSql, semParams, buildSemLegacy);
+                } catch (schemaErr) {
+                    if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+                    const leg = buildSemLegacy();
+                    semRes = await query(leg.sql, leg.params);
+                }
                 for (const row of semRes.rows) {
                     if (isSensitiveRow(row)) continue;
                     const rawSim = Number(row.similarity);
@@ -1033,11 +1774,20 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
     const queryFn = options.queryFn || query;
 
     try {
+        const useRepoFiles = await hasActiveSnapshot(repositoryId, queryFn);
+        const edgeMembershipClause = useRepoFiles
+            ? `AND EXISTS (SELECT 1 FROM repo_files rf WHERE rf.repository_id = $1 AND rf.file_path = code_symbol_edges.source_path)`
+            : '';
+        const symMembershipClause = useRepoFiles
+            ? `AND EXISTS (SELECT 1 FROM repo_files rf WHERE rf.repository_id = $1 AND rf.file_path = code_symbols.file_path)`
+            : '';
+
         // Outbound imports (deduplicated by target_path + relation)
         const importsRes = await queryFn(`
             SELECT DISTINCT ON (target_path, relation) target_path, relation, symbols
             FROM code_symbol_edges
             WHERE repository_id = $1 AND (source_path = $2 OR source_path = $3)
+              ${edgeMembershipClause}
             ORDER BY target_path ASC, relation ASC, id DESC
             LIMIT 200
         `, [repositoryId, cleanFilePath, filePath]);
@@ -1060,6 +1810,7 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                     SELECT DISTINCT ON (source_path, relation) source_path, relation, symbols
                     FROM code_symbol_edges
                     WHERE repository_id = $1 
+                      ${edgeMembershipClause}
                       AND (
                           target_path = $2
                           OR target_path ILIKE '%' || $3
@@ -1074,6 +1825,7 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                     SELECT DISTINCT ON (source_path, relation) source_path, relation, symbols
                     FROM code_symbol_edges
                     WHERE repository_id = $1 
+                      ${edgeMembershipClause}
                       AND (
                           target_path = $2
                           OR target_path ILIKE '%/' || $3
@@ -1088,6 +1840,7 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                 SELECT DISTINCT ON (source_path, relation) source_path, relation, symbols
                 FROM code_symbol_edges
                 WHERE repository_id = $1 
+                  ${edgeMembershipClause}
                   AND (
                       target_path = $2
                       OR target_path ILIKE '%' || $3
@@ -1104,6 +1857,7 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                 symbol_name, symbol_type, start_line, end_line, signature, symbol_hash
             FROM code_symbols
             WHERE repository_id = $1 AND (file_path = $2 OR file_path = $3)
+              ${symMembershipClause}
             ORDER BY start_line ASC, symbol_name ASC, symbol_type ASC, id DESC
             LIMIT 200
         `, [repositoryId, cleanFilePath, filePath]);

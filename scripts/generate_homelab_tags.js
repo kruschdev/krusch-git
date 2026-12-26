@@ -60,7 +60,7 @@ export const EXCLUDED_ALL_REPOS = [
     'openai-cookbook', 'beeai-framework', 'GenAI_Agents'
 ];
 
-export function buildHomelabTagQuery({ repoFilter = null, limit = null } = {}) {
+export function buildHomelabTagQuery({ repoFilter = null, limit = null, useRepoFiles = false } = {}) {
     const params = [];
     let repoClause = '';
     let orderClause = '';
@@ -76,8 +76,20 @@ export function buildHomelabTagQuery({ repoFilter = null, limit = null } = {}) {
         orderClause = `ORDER BY CASE WHEN b.repo_name = ANY($${params.length}) THEN 0 ELSE 1 END, b.size ASC`;
     }
 
-    let queryText = `
-        WITH latest_blobs AS (
+    const latestCteBody = useRepoFiles
+        ? `
+            SELECT rf.blob_id AS id,
+                   rf.file_name,
+                   rf.file_path,
+                   b.size,
+                   b.summary,
+                   r.name AS repo_name
+            FROM repo_files rf
+            JOIN blobs b ON b.id = rf.blob_id
+            JOIN repositories r ON r.id = rf.repository_id
+            WHERE rf.file_name ~ '\\.(js|ts|jsx|tsx|py|sql|sh)$'${repoClause}
+        `
+        : `
             SELECT DISTINCT ON (b.repository_id, b.file_path)
                 b.id,
                 b.file_name,
@@ -90,6 +102,11 @@ export function buildHomelabTagQuery({ repoFilter = null, limit = null } = {}) {
             WHERE b.file_path IS NOT NULL
               AND b.file_name ~ '\\.(js|ts|jsx|tsx|py|sql|sh)$'${repoClause}
             ORDER BY b.repository_id, b.file_path, COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST, b.id DESC
+        `;
+
+    let queryText = `
+        WITH latest_blobs AS (
+            ${latestCteBody}
         )
         SELECT b.id, b.file_name, b.file_path, b.size, b.repo_name
         FROM latest_blobs b

@@ -436,7 +436,7 @@ function hashTree(entries) {
     return crypto.createHash('sha1').update(`tree ${Buffer.byteLength(content, 'utf8')}\0${content}`).digest('hex');
 }
 
-async function processDirectory(dirPath, repoId, rootDir, progress = createSyncProgress(), repoName = null) {
+async function processDirectory(dirPath, repoId, rootDir, progress = createSyncProgress(), repoName = null, collector = null) {
     const resolvedDir = path.resolve(String(dirPath || ''));
     const resolvedRoot = path.resolve(String(rootDir || ''));
     if (resolvedDir !== resolvedRoot && !resolvedDir.startsWith(resolvedRoot + path.sep)) {
@@ -494,7 +494,7 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
             continue;
         }
         if (item.isDirectory()) {
-            const treeSha = await processDirectory(fullPath, repoId, rootDir, progress, repoName);
+            const treeSha = await processDirectory(fullPath, repoId, rootDir, progress, repoName, collector);
             if (treeSha) {
                 entries.push({ type: 'tree', name: item.name, object_id: treeSha });
             }
@@ -538,7 +538,18 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
             }
 
             const buffer = await fs.readFile(fullPath);
-            const blobSha = await insertBlob(repoId, buffer, fullPath, rootDir, progress, repoName);
+            const relFilePath = path.relative(rootDir, fullPath);
+            if (collector && typeof collector.options?.onFile === 'function') {
+                await collector.options.onFile(relFilePath, fullPath, buffer);
+            }
+            const blobSha = await insertBlob(repoId, buffer, fullPath, rootDir, progress, repoName, collector?.options || {});
+            if (collector) {
+                collector.files.push({
+                    filePath: relFilePath,
+                    fileName: item.name,
+                    blobSha
+                });
+            }
             entries.push({ type: 'blob', name: item.name, object_id: blobSha });
             
             progress.processed++;
@@ -551,9 +562,13 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
     if (entries.length === 0) return null;
 
     const treeSha = hashTree(entries);
+    if (collector) {
+        collector.trees.add(treeSha);
+    }
+    const queryFn = collector?.options?.queryFn || query;
     
     // Insert Tree if not exists
-    await query(`INSERT INTO trees (id, repository_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [treeSha, repoId]);
+    await queryFn(`INSERT INTO trees (id, repository_id) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING`, [treeSha, repoId]);
     
     // Batch-insert tree entries using multi-row VALUES
     const BATCH_SIZE = 100;
@@ -567,13 +582,233 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
             params.push(treeSha, entry.type, entry.name, entry.object_id);
             pIdx += 4;
         }
-        await query(
+        await queryFn(
             `INSERT INTO tree_entries (tree_id, type, name, object_id) VALUES ${values.join(', ')} ON CONFLICT (tree_id, name) DO NOTHING`,
             params
         );
     }
 
     return treeSha;
+}
+
+/**
+ * Snapshot a directory into krusch-git with staged `repo_snapshots` tracking,
+ * advisory-locked atomic publish, deleted/renamed path pruning, and clean empty-repo handling.
+ *
+ * @param {string} targetDir
+ * @param {object} [options={}]
+ */
+export async function snapshotDirectory(targetDir, options = {}) {
+    const resolvedDir = path.resolve(targetDir);
+    const repoName = options.repoName || path.basename(resolvedDir);
+    const queryFn = options.queryFn || query;
+    const poolImpl = options.poolImpl || pool;
+    const progress = options.progress || createSyncProgress();
+
+    // Get or Create Repo
+    let repoId;
+    const repoRes = await queryFn(`SELECT id FROM repositories WHERE name = $1`, [repoName]);
+    if (repoRes.rows.length > 0) {
+        repoId = repoRes.rows[0].id;
+    } else {
+        const inserted = await queryFn(
+            `INSERT INTO repositories (name, description) VALUES ($1, $2) RETURNING id`,
+            [repoName, `Automated snapshot of ${repoName}`]
+        );
+        repoId = inserted.rows[0].id;
+    }
+
+    // Create staging snapshot row (no active_snapshot_id / repo_files changes yet)
+    const snapRes = await queryFn(
+        `INSERT INTO repo_snapshots (repository_id, status) VALUES ($1, 'staging') RETURNING id`,
+        [repoId]
+    );
+    const snapshotId = snapRes.rows[0].id;
+
+    const collector = {
+        files: [],
+        trees: new Set(),
+        options: {
+            queryFn,
+            poolImpl,
+            embedCentroidFn: options.embedCentroidFn,
+            embedBatchFn: options.embedBatchFn,
+            extractFn: options.extractFn,
+            embedSymbols: options.embedSymbols,
+            embedModel: options.embedModel,
+            hydraClient: options.hydraClient,
+            onFile: options.onFile
+        }
+    };
+
+    try {
+        const rootTreeSha = await processDirectory(resolvedDir, repoId, resolvedDir, progress, repoName, collector);
+        const isEmpty = collector.files.length === 0 || !rootTreeSha;
+
+        const client = await poolImpl.connect();
+        try {
+            await client.query('BEGIN');
+            await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
+
+            // Upsert visited repo_files
+            const BATCH_SIZE = 100;
+            for (let i = 0; i < collector.files.length; i += BATCH_SIZE) {
+                const batch = collector.files.slice(i, i + BATCH_SIZE);
+                const values = [];
+                const params = [];
+                let pIdx = 1;
+                for (const f of batch) {
+                    values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, CURRENT_TIMESTAMP)`);
+                    params.push(repoId, f.filePath, f.fileName, f.blobSha, snapshotId);
+                    pIdx += 5;
+                }
+                await client.query(
+                    `INSERT INTO repo_files (repository_id, file_path, file_name, blob_id, snapshot_id, last_seen_at)
+                     VALUES ${values.join(', ')}
+                     ON CONFLICT (repository_id, file_path) DO UPDATE SET
+                         file_name = EXCLUDED.file_name,
+                         blob_id = EXCLUDED.blob_id,
+                         snapshot_id = EXCLUDED.snapshot_id,
+                         last_seen_at = CURRENT_TIMESTAMP`,
+                    params
+                );
+            }
+
+            // Upsert visited repo_trees
+            const treeIds = [...collector.trees];
+            for (let i = 0; i < treeIds.length; i += BATCH_SIZE) {
+                const batch = treeIds.slice(i, i + BATCH_SIZE);
+                const values = [];
+                const params = [];
+                let pIdx = 1;
+                for (const tid of batch) {
+                    values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, CURRENT_TIMESTAMP)`);
+                    params.push(repoId, tid, snapshotId);
+                    pIdx += 3;
+                }
+                await client.query(
+                    `INSERT INTO repo_trees (repository_id, tree_id, snapshot_id, last_seen_at)
+                     VALUES ${values.join(', ')}
+                     ON CONFLICT (repository_id, tree_id) DO UPDATE SET
+                         snapshot_id = EXCLUDED.snapshot_id,
+                         last_seen_at = CURRENT_TIMESTAMP`,
+                    params
+                );
+            }
+
+            // Prune deleted/renamed paths and orphaned trees
+            const prunedRes = await client.query(
+                `DELETE FROM repo_files WHERE repository_id = $1 AND snapshot_id IS DISTINCT FROM $2 RETURNING file_path`,
+                [repoId, snapshotId]
+            );
+            const deletedPaths = (prunedRes.rows || []).map((r) => r.file_path);
+
+            await client.query(
+                `DELETE FROM repo_trees WHERE repository_id = $1 AND snapshot_id IS DISTINCT FROM $2`,
+                [repoId, snapshotId]
+            );
+
+            if (isEmpty) {
+                await client.query(`DELETE FROM code_symbols WHERE repository_id = $1`, [repoId]);
+                await client.query(`DELETE FROM code_symbol_edges WHERE repository_id = $1`, [repoId]);
+                await client.query(`DELETE FROM branches WHERE repository_id = $1 AND name = 'main'`, [repoId]);
+            } else if (deletedPaths.length > 0) {
+                await client.query(
+                    `DELETE FROM code_symbols WHERE repository_id = $1 AND file_path = ANY($2::text[])`,
+                    [repoId, deletedPaths]
+                );
+                await client.query(
+                    `DELETE FROM code_symbol_edges WHERE repository_id = $1 AND source_path = ANY($2::text[])`,
+                    [repoId, deletedPaths]
+                );
+            }
+
+            let commitSha = null;
+            if (!isEmpty) {
+                const branchRes = await client.query(
+                    `SELECT commit_id FROM branches WHERE repository_id = $1 AND name = 'main'`,
+                    [repoId]
+                );
+                const parentId = branchRes.rows[0]?.commit_id || null;
+                let unchanged = false;
+                if (parentId && deletedPaths.length === 0) {
+                    const parentRes = await client.query(`SELECT tree_id FROM commits WHERE id = $1`, [parentId]);
+                    if (parentRes.rows.length > 0 && parentRes.rows[0].tree_id === rootTreeSha) {
+                        unchanged = true;
+                        commitSha = parentId;
+                    }
+                }
+                if (!unchanged) {
+                    const commitMessage = `Automated snapshot at ${new Date().toISOString()}`;
+                    const commitContent = `tree ${rootTreeSha}\nmessage ${commitMessage}`;
+                    commitSha = crypto.createHash('sha1').update(`commit ${commitContent.length}\0${commitContent}`).digest('hex');
+                    await client.query(
+                        `INSERT INTO commits (id, repository_id, tree_id, parent_id, message, author)
+                         VALUES ($1, $2, $3, $4, $5, $6)
+                         ON CONFLICT (id) DO NOTHING`,
+                        [commitSha, repoId, rootTreeSha, parentId, commitMessage, 'Semantic-Agent']
+                    );
+                    if (parentId) {
+                        await client.query(
+                            `UPDATE branches SET commit_id = $1 WHERE repository_id = $2 AND name = 'main'`,
+                            [commitSha, repoId]
+                        );
+                    } else {
+                        await client.query(
+                            `INSERT INTO branches (repository_id, name, commit_id) VALUES ($1, 'main', $2)`,
+                            [repoId, commitSha]
+                        );
+                    }
+                }
+            }
+
+            await client.query(
+                `UPDATE repo_snapshots
+                    SET status = 'published',
+                        root_tree_id = $2,
+                        commit_id = $3,
+                        published_at = CURRENT_TIMESTAMP
+                  WHERE id = $1`,
+                [snapshotId, rootTreeSha, commitSha]
+            );
+            await client.query(
+                `UPDATE repositories SET active_snapshot_id = $2 WHERE id = $1`,
+                [repoId, snapshotId]
+            );
+
+            await client.query('COMMIT');
+            return {
+                repoId,
+                repoName,
+                snapshotId,
+                rootTreeSha,
+                commitSha,
+                fileCount: collector.files.length,
+                deletedCount: deletedPaths.length,
+                isEmpty,
+                progress
+            };
+        } catch (txErr) {
+            try {
+                await client.query('ROLLBACK');
+            } catch (rbErr) {
+                console.error(`[sync_to_pg] Publish rollback failed for ${repoName}: ${rbErr.message}`);
+            }
+            throw txErr;
+        } finally {
+            client.release();
+        }
+    } catch (err) {
+        try {
+            await queryFn(
+                `UPDATE repo_snapshots SET status = 'aborted', error_message = $2 WHERE id = $1`,
+                [snapshotId, String(err?.message || err).slice(0, 1000)]
+            );
+        } catch (abortErr) {
+            console.error(`[sync_to_pg] Failed marking snapshot ${snapshotId} aborted: ${abortErr.message}`);
+        }
+        throw err;
+    }
 }
 
 async function main() {
@@ -612,61 +847,13 @@ Environment Variables:
     console.log(`AST Engine: ${tsReady ? 'web-tree-sitter-wasm (10 languages) + ast-chunker' : 'ast-chunker'}`);
     console.log(`LLM Summary Generation: ${process.env.SKIP_LLM_SUMMARY === 'true' ? 'DISABLED (avoid VRAM thrashing)' : 'ENABLED'}`);
 
-    // Get or Create Repo
-    let repoId;
-    const res = await query(`SELECT id FROM repositories WHERE name = $1`, [repoName]);
-    if (res.rows.length > 0) {
-        repoId = res.rows[0].id;
+    const result = await snapshotDirectory(targetDir, { repoName, progress });
+    if (result.isEmpty) {
+        console.log('Directory is empty or all ignored. Active snapshot cleared.');
     } else {
-        const inserted = await query(`INSERT INTO repositories (name, description) VALUES ($1, $2) RETURNING id`, [repoName, `Automated snapshot of ${repoName}`]);
-        repoId = inserted.rows[0].id;
+        console.log(`✅ Snapshot complete! Commit SHA: ${result.commitSha} (snapshot #${result.snapshotId})`);
+        console.log(`   Files: ${progress.processed} processed, ${progress.embedded} embedded, ${progress.symbols} symbols, ${progress.edges} edges, ${progress.skipped} skipped, ${result.deletedCount} pruned`);
     }
-    console.log(`[Repo Debug] Resolved repository ID for ${repoName}:`, repoId, `type: ${typeof repoId}`);
-
-    // Process Tree
-    const rootTreeSha = await processDirectory(targetDir, repoId, targetDir, progress, repoName);
-    if (!rootTreeSha) {
-        console.log('Directory is empty or all ignored.');
-        await pool.end();
-        return;
-    }
-
-    // Create Commit
-    const commitMessage = `Automated snapshot at ${new Date().toISOString()}`;
-    const commitContent = `tree ${rootTreeSha}\nmessage ${commitMessage}`;
-    const commitSha = crypto.createHash('sha1').update(`commit ${commitContent.length}\0${commitContent}`).digest('hex');
-
-    // Get parent commit if exists
-    let parentId = null;
-    const branchRes = await query(`SELECT commit_id FROM branches WHERE repository_id = $1 AND name = 'main'`, [repoId]);
-    if (branchRes.rows.length > 0) {
-        parentId = branchRes.rows[0].commit_id;
-    }
-
-    // Skip if nothing changed (assuming root tree is same as parent's root tree)
-    if (parentId) {
-        const parentRes = await query(`SELECT tree_id FROM commits WHERE id = $1`, [parentId]);
-        if (parentRes.rows.length > 0 && parentRes.rows[0].tree_id === rootTreeSha) {
-            console.log('No changes detected since last snapshot. Skipping commit.');
-            await pool.end();
-            return;
-        }
-    }
-
-    await query(
-        `INSERT INTO commits (id, repository_id, tree_id, parent_id, message, author) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (id) DO NOTHING`,
-        [commitSha, repoId, rootTreeSha, parentId, commitMessage, 'Semantic-Agent']
-    );
-
-    // Update branch
-    if (parentId) {
-        await query(`UPDATE branches SET commit_id = $1 WHERE repository_id = $2 AND name = 'main'`, [commitSha, repoId]);
-    } else {
-        await query(`INSERT INTO branches (repository_id, name, commit_id) VALUES ($1, $2, $3)`, [repoId, 'main', commitSha]);
-    }
-
-    console.log(`✅ Snapshot complete! Commit SHA: ${commitSha}`);
-    console.log(`   Files: ${progress.processed} processed, ${progress.embedded} embedded, ${progress.symbols} symbols, ${progress.edges} edges, ${progress.skipped} skipped`);
     
     // Log fleet health if available
     try {
