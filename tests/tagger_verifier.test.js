@@ -749,9 +749,11 @@ test('generateVerifiedTags escalates denied candidates to Qwen4 and forces indep
     assert.equal(verifier.stats().secondChairRescues, 1);
     assert.equal(verifier.stats().firstChair, 1);
     assert.equal(verifier.stats().secondChair, 1);
-    // Confirm final verification call hit D3 /v1/systemone, NOT Q4 self-grading
+    // Confirm final verification call hit D3 /v1/systemone, NOT Q4 self-grading, and escalation used max_tokens: 768
     assert.ok(calls.at(-1).url.endsWith('/v1/systemone'));
     assert.equal(calls.filter(c => c.url.endsWith('/api/generate')).length, 1);
+    const escalationCall = calls.find(c => c.url.endsWith('/v1/chat/completions') && !c.body.messages[0].content.includes('strict code-metadata verifier'));
+    assert.equal(escalationCall.body.max_tokens, 768);
 });
 
 test('generateVerifiedTags falls back cleanly to E2B retry when Q4 is busy during escalation', async () => {

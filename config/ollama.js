@@ -498,7 +498,7 @@ export async function generateTagsWithSecondChair({
     model = DEFAULT_SECOND_CHAIR_MODEL,
     maxChars = 2500,
     maxTags = 8,
-    maxTokens = 512,
+    maxTokens = 768,
     timeoutMs = 45_000,
     fetchImpl = globalThis.fetch
 } = {}) {
@@ -633,8 +633,6 @@ export function createChairVerifierPool({
                     counters.secondChairEscalations++;
                     return escalated;
                 }
-                q4CooldownUntil = Date.now() + cooldownMs;
-                counters.secondChairFallbacks++;
                 return null;
             } finally {
                 q4InFlight = false;
