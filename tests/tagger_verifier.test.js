@@ -692,6 +692,119 @@ test('verifyTagCandidateWithSystemOne sends single verdict question and EXCLUDED
     }
 });
 
+test('generateVerifiedTags escalates denied candidates to Qwen4 and forces independent D3 verification (never self-graded)', async () => {
+    const calls = [];
+    const fetchImpl = async (url, init) => {
+        const body = init?.body ? JSON.parse(init.body) : null;
+        calls.push({ url, body });
+        if (url.endsWith('/slots')) {
+            return jsonResponse([{ id: 0, is_processing: false }]);
+        }
+        if (url.endsWith('/api/generate')) {
+            return jsonResponse({
+                response: '{"summary":"This file contains code.","tags":["code","file"]}'
+            });
+        }
+        if (url.endsWith('/v1/chat/completions')) {
+            // 1st call: Q4 verifies E2B's bad candidate -> deny
+            if (body.messages[0].content.includes('strict code-metadata verifier')) {
+                return jsonResponse({
+                    choices: [{ message: { content: '{"verdict":"deny","grounded":0.1}' } }]
+                });
+            }
+            // 2nd call: Q4 escalates and rewrites metadata
+            return jsonResponse({
+                choices: [{ message: { content: '{"summary":"MCP server exposing git-engine search and graph tools via @modelcontextprotocol/sdk.","tags":["mcp","git","search","sdk"]}' } }]
+            });
+        }
+        if (url.endsWith('/v1/systemone')) {
+            return jsonResponse({
+                answers: {
+                    verdict: { choice: 'approve', probabilities: { approve: 0.99, deny: 0.01 } }
+                }
+            });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const verifier = createChairVerifierPool({
+        systemOne: { enabled: true, endpoint: 'http://192.168.1.240:18080', model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
+        secondChair: { enabled: true, endpoint: 'http://192.168.1.225:18080', model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
+        fetchImpl
+    });
+
+    const outcome = await generateVerifiedTags({
+        content: 'export function registerTools() {}',
+        fileName: 'server/mcp.js',
+        systemPrompt: 'Return JSON.',
+        host: 'http://127.0.0.1:11434',
+        verifier,
+        fetchImpl
+    });
+
+    assert.equal(outcome.status, 'approved');
+    assert.equal(outcome.escalated, true);
+    assert.equal(outcome.attempts, 2);
+    assert.equal(verifier.stats().secondChairEscalations, 1);
+    assert.equal(verifier.stats().secondChairRescues, 1);
+    assert.equal(verifier.stats().firstChair, 1);
+    assert.equal(verifier.stats().secondChair, 1);
+    // Confirm final verification call hit D3 /v1/systemone, NOT Q4 self-grading
+    assert.ok(calls.at(-1).url.endsWith('/v1/systemone'));
+    assert.equal(calls.filter(c => c.url.endsWith('/api/generate')).length, 1);
+});
+
+test('generateVerifiedTags falls back cleanly to E2B retry when Q4 is busy during escalation', async () => {
+    let ollamaCalls = 0;
+    let q4Busy = false;
+    const fetchImpl = async (url) => {
+        if (url.endsWith('/slots')) {
+            return jsonResponse([{ id: 0, is_processing: q4Busy }]);
+        }
+        if (url.endsWith('/api/generate')) {
+            ollamaCalls++;
+            if (ollamaCalls === 1) {
+                q4Busy = true;
+                return jsonResponse({ response: '{"summary":"This file contains code.","tags":["code","file"]}' });
+            }
+            return jsonResponse({ response: '{"summary":"Health endpoint returning service uptime and DB status.","tags":["health","express","api"]}' });
+        }
+        if (url.endsWith('/v1/systemone')) {
+            return jsonResponse({
+                answers: {
+                    verdict: {
+                        choice: ollamaCalls === 1 ? 'deny' : 'approve',
+                        probabilities: ollamaCalls === 1 ? { approve: 0.05, deny: 0.95 } : { approve: 0.97, deny: 0.03 }
+                    }
+                }
+            });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+    };
+
+    const verifier = createChairVerifierPool({
+        systemOne: { enabled: true, endpoint: 'http://192.168.1.240:18080', model: 'vllm-d3:q4_k_m', minApproveProb: 0.6, minGroundedProb: 0.5 },
+        secondChair: { enabled: true, endpoint: 'http://192.168.1.225:18080', model: 'qwen4-35b-a3b:arete-wave82', minGroundedProb: 0.5 },
+        fetchImpl
+    });
+
+    const outcome = await generateVerifiedTags({
+        content: 'app.get("/health", (req, res) => res.json({ ok: true }));',
+        fileName: 'server/health.js',
+        systemPrompt: 'Return JSON.',
+        host: 'http://127.0.0.1:11434',
+        verifier,
+        fetchImpl
+    });
+
+    assert.equal(outcome.status, 'approved');
+    assert.equal(outcome.escalated, false);
+    assert.equal(outcome.attempts, 2);
+    assert.equal(ollamaCalls, 2);
+    assert.equal(verifier.stats().secondChairEscalations, 0);
+    assert.equal(verifier.stats().secondChairRescues, 0);
+});
+
 after(async () => {
     await pool.end();
 });

@@ -490,6 +490,60 @@ export async function verifyTagCandidateWithSecondChair({
     }
 }
 
+export async function generateTagsWithSecondChair({
+    content,
+    fileName,
+    systemPrompt,
+    endpoint = DEFAULT_SECOND_CHAIR_HOST,
+    model = DEFAULT_SECOND_CHAIR_MODEL,
+    maxChars = 2500,
+    maxTags = 8,
+    maxTokens = 512,
+    timeoutMs = 45_000,
+    fetchImpl = globalThis.fetch
+} = {}) {
+    const baseEndpoint = String(endpoint || DEFAULT_SECOND_CHAIR_HOST)
+        .trim()
+        .replace(/\/+$/, '')
+        .replace(/\/v1\/chat\/completions$/, '');
+    const url = `${baseEndpoint}/v1/chat/completions`;
+    const sys = systemPrompt || 'You are a precise code librarian. Output ONLY valid JSON {"summary":"<1 concise specific sentence max 140 chars>","tags":["tag1","tag2","tag3","tag4"]}. Only cite APIs, exports, tools, or plugins explicitly visible in the code.';
+    const userPrompt = `File: ${fileName}\n\n${extractCodeWindow(content, maxChars)}\n\nNote: A fast-tier summary was rejected as generic or ungrounded. Cite specific functions, exports, modules, plugins, or ports explicitly visible in the code.`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        const resp = await fetchImpl(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                model,
+                temperature: 0.1,
+                max_tokens: maxTokens,
+                response_format: { type: 'json_object' },
+                messages: [
+                    { role: 'system', content: sys },
+                    { role: 'user', content: userPrompt }
+                ]
+            }),
+            signal: controller.signal
+        });
+        if (!resp.ok) {
+            return null;
+        }
+        const data = await resp.json();
+        const raw = typeof data?.choices?.[0]?.message?.content === 'string'
+            ? data.choices[0].message.content
+            : '';
+        return parseTagJson(raw, maxTags);
+    } catch (err) {
+        console.warn(`[Q4 Escalate] Failed for ${fileName}: ${err.message}`);
+        return null;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 export function createChairVerifierPool({
     systemOne = null,
     secondChair = null,
@@ -508,7 +562,9 @@ export function createChairVerifierPool({
         firstChair: 0,
         secondChair: 0,
         secondChairYielded: 0,
-        secondChairFallbacks: 0
+        secondChairFallbacks: 0,
+        secondChairEscalations: 0,
+        secondChairRescues: 0
     };
 
     const wakeNextWaiter = () => {
@@ -537,11 +593,60 @@ export function createChairVerifierPool({
         stats() {
             return { ...counters };
         },
-        async verify(candidate) {
+        recordRescue() {
+            counters.secondChairRescues++;
+        },
+        async escalateWithSecondChair({
+            content,
+            fileName,
+            systemPrompt,
+            maxChars = 2500,
+            maxTags = 8,
+            timeoutMs = 45_000
+        } = {}) {
+            if (!q4Enabled || !sysEnabled) return null;
+            if (Date.now() < q4CooldownUntil || Date.now() < q4YieldUntil) return null;
+            if (q4InFlight) {
+                await waitForSlot(5_000);
+                if (q4InFlight || Date.now() < q4CooldownUntil || Date.now() < q4YieldUntil) return null;
+            }
+            q4InFlight = true;
+            try {
+                const idle = await isLlamaServerIdle(secondChair.endpoint, { fetchImpl });
+                if (!idle) {
+                    counters.secondChairYielded++;
+                    q4YieldUntil = Date.now() + yieldBackoffMs;
+                    return null;
+                }
+                const escalated = await generateTagsWithSecondChair({
+                    content,
+                    fileName,
+                    systemPrompt,
+                    endpoint: secondChair.endpoint,
+                    model: secondChair.model,
+                    maxChars,
+                    maxTags,
+                    timeoutMs,
+                    fetchImpl
+                });
+                if (escalated) {
+                    counters.secondChairEscalations++;
+                    return escalated;
+                }
+                q4CooldownUntil = Date.now() + cooldownMs;
+                counters.secondChairFallbacks++;
+                return null;
+            } finally {
+                q4InFlight = false;
+                wakeNextWaiter();
+            }
+        },
+        async verify(candidate, options = {}) {
+            const forceFirstChair = Boolean(options?.forceFirstChair) && sysEnabled;
             let triedQ4 = false;
             while (true) {
                 const now = Date.now();
-                const q4Eligible = q4Enabled && !triedQ4 && !q4InFlight && now >= q4CooldownUntil && now >= q4YieldUntil;
+                const q4Eligible = !forceFirstChair && q4Enabled && !triedQ4 && !q4InFlight && now >= q4CooldownUntil && now >= q4YieldUntil;
                 if (q4Eligible) {
                     triedQ4 = true;
                     q4InFlight = true;
@@ -701,61 +806,80 @@ export async function generateVerifiedTags({
     let lastVerification = null;
 
     for (let attempt = 0; attempt <= retries; attempt++) {
-        const prompt = attempt === 0
-            ? basePrompt
-            : `${basePrompt}\n\nNote: A previous candidate was rejected for being generic or ungrounded. Cite specific functions, modules, or technologies present in the code.`;
+        let result = null;
+        let usedSecondChair = false;
 
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), timeoutMs);
-        let data;
-        try {
-            const resp = await fetchImpl(`${baseHost}/api/generate`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    model,
-                    system: systemPrompt,
-                    prompt,
-                    stream: false,
-                    think: false,
-                    format: 'json',
-                    keep_alive: -1,
-                    options: {
-                        num_ctx: 16384,
-                        temperature: attempt === 0 ? 0.1 : 0.25,
-                        num_predict: numPredict,
-                        top_p: 0.9
-                    }
-                }),
-                signal: controller.signal
+        if (attempt > 0 && typeof verifier?.escalateWithSecondChair === 'function') {
+            const escalated = await verifier.escalateWithSecondChair({
+                content,
+                fileName,
+                systemPrompt,
+                maxChars,
+                maxTags,
+                timeoutMs: verifier.timeoutMs ?? Math.max(timeoutMs, 45_000)
             });
-
-            if (!resp.ok) {
-                const err = typeof resp.text === 'function' ? await resp.text().catch(() => '') : '';
-                throw new Error(`Ollama ${resp.status}: ${err}`);
+            if (escalated) {
+                result = escalated;
+                usedSecondChair = true;
             }
-
-            data = await resp.json();
-        } finally {
-            clearTimeout(timer);
-        }
-
-        let result;
-        try {
-            result = parseTagJson(data?.response, maxTags);
-        } catch (err) {
-            if (err instanceof SyntaxError) {
-                return { status: 'failed', result: null, verification: null, attempts: attempt + 1 };
-            }
-            throw err;
         }
 
         if (!result) {
-            return { status: 'failed', result: null, verification: null, attempts: attempt + 1 };
+            const prompt = attempt === 0
+                ? basePrompt
+                : `${basePrompt}\n\nNote: A previous candidate was rejected for being generic or ungrounded. Cite specific functions, modules, or technologies present in the code.`;
+
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), timeoutMs);
+            let data;
+            try {
+                const resp = await fetchImpl(`${baseHost}/api/generate`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        model,
+                        system: systemPrompt,
+                        prompt,
+                        stream: false,
+                        think: false,
+                        format: 'json',
+                        keep_alive: -1,
+                        options: {
+                            num_ctx: 16384,
+                            temperature: attempt === 0 ? 0.1 : 0.25,
+                            num_predict: numPredict,
+                            top_p: 0.9
+                        }
+                    }),
+                    signal: controller.signal
+                });
+
+                if (!resp.ok) {
+                    const err = typeof resp.text === 'function' ? await resp.text().catch(() => '') : '';
+                    throw new Error(`Ollama ${resp.status}: ${err}`);
+                }
+
+                data = await resp.json();
+            } finally {
+                clearTimeout(timer);
+            }
+
+            try {
+                result = parseTagJson(data?.response, maxTags);
+            } catch (err) {
+                if (err instanceof SyntaxError) {
+                    return { status: 'failed', result: null, verification: null, attempts: attempt + 1 };
+                }
+                throw err;
+            }
+
+            if (!result) {
+                return { status: 'failed', result: null, verification: null, attempts: attempt + 1 };
+            }
         }
 
         if (!verifier?.enabled) {
-            return { status: 'unverified', result, verification: null, attempts: attempt + 1 };
+            return { status: 'unverified', result, verification: null, attempts: attempt + 1, escalated: usedSecondChair };
         }
 
         const candidate = {
@@ -766,7 +890,7 @@ export async function generateVerifiedTags({
             timeoutMs: verifier.timeoutMs ?? timeoutMs
         };
         const verification = typeof verifier.verify === 'function'
-            ? await verifier.verify(candidate)
+            ? await verifier.verify(candidate, { forceFirstChair: usedSecondChair })
             : await verifyTagCandidateWithSystemOne({
                 ...candidate,
                 endpoint: verifier.endpoint,
@@ -780,7 +904,10 @@ export async function generateVerifiedTags({
         lastVerification = verification;
 
         if (verification.approved) {
-            return { status: 'approved', result, verification, attempts: attempt + 1 };
+            if (usedSecondChair && typeof verifier.recordRescue === 'function') {
+                verifier.recordRescue();
+            }
+            return { status: 'approved', result, verification, attempts: attempt + 1, escalated: usedSecondChair };
         }
     }
 

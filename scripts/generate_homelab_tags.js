@@ -152,7 +152,7 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
     const formatChairStats = () => {
         if (typeof verifier?.stats !== 'function') return '';
         const s = verifier.stats();
-        return ` | D3: ${s.firstChair} | Q4: ${s.secondChair} | Q4-yield: ${s.secondChairYielded} | Q4-fb: ${s.secondChairFallbacks}`;
+        return ` | D3: ${s.firstChair} | Q4: ${s.secondChair} | Q4-yield: ${s.secondChairYielded} | Q4-fb: ${s.secondChairFallbacks} | Q4-rescue: ${s.secondChairRescues}/${s.secondChairEscalations}`;
     };
 
     console.log(`[Tagger] Spawning ${concurrency} parallel workers to optimize ${blobs.length} blobs...\n`);
@@ -251,7 +251,7 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
     console.log(`   - Failed:    ${failed}`);
     if (typeof verifier?.stats === 'function') {
         const s = verifier.stats();
-        console.log(`   - Verifiers: D3=${s.firstChair}, Q4=${s.secondChair}, Q4-yield=${s.secondChairYielded}, Q4-fallback=${s.secondChairFallbacks}`);
+        console.log(`   - Verifiers: D3=${s.firstChair}, Q4=${s.secondChair}, Q4-yield=${s.secondChairYielded}, Q4-fallback=${s.secondChairFallbacks}, Q4-esc=${s.secondChairEscalations}, Q4-rescue=${s.secondChairRescues}`);
     }
     console.log(`   - Total Time: ${totalTime}s`);
     return { processed, denied, skipped, failed };
