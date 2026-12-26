@@ -181,8 +181,8 @@ async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = nu
             try {
                 await pinClient.query('ROLLBACK');
             } catch (rbErr) {
-                rollbackErr = rbErr;
-                console.error(`[Import] Pin rollback failed for ${relPath}: ${rbErr.message}`);
+                rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+                console.error(`[Import] Pin rollback failed for ${relPath}: ${rollbackErr.message}`);
             }
             throw pinErr;
         } finally {
@@ -300,8 +300,8 @@ async function processTree(treeHash, repoId, targetDir, prefix = '', tracker = n
                 try {
                     await pinClient.query('ROLLBACK');
                 } catch (rbErr) {
-                    rollbackErr = rbErr;
-                    console.error(`[Import] Tree pin rollback failed for ${treeHash}: ${rbErr.message}`);
+                    rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+                    console.error(`[Import] Tree pin rollback failed for ${treeHash}: ${rollbackErr.message}`);
                 }
                 throw pinErr;
             } finally {
@@ -482,8 +482,8 @@ async function main() {
                 try {
                     await commitPinClient.query('ROLLBACK');
                 } catch (rbErr) {
-                    rollbackErr = rbErr;
-                    console.error(`[Import] Commit pin rollback failed for ${hash}: ${rbErr.message}`);
+                    rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+                    console.error(`[Import] Commit pin rollback failed for ${hash}: ${rollbackErr.message}`);
                 }
                 throw pinErr;
             } finally {

@@ -375,8 +375,8 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
             try {
                 await pinClient.query('ROLLBACK');
             } catch (rbErr) {
-                rollbackErr = rbErr;
-                console.error(`[insertBlob] Pin rollback failed for ${relativePath}: ${rbErr.message}`);
+                rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+                console.error(`[insertBlob] Pin rollback failed for ${relativePath}: ${rollbackErr.message}`);
             }
             throw pinErr;
         } finally {
@@ -681,8 +681,8 @@ async function processDirectory(dirPath, repoId, rootDir, progress = createSyncP
             try {
                 await pinClient.query('ROLLBACK');
             } catch (rbErr) {
-                rollbackErr = rbErr;
-                console.error(`[processDirectory] Tree pin rollback failed for ${treeSha}: ${rbErr.message}`);
+                rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+                console.error(`[processDirectory] Tree pin rollback failed for ${treeSha}: ${rollbackErr.message}`);
             }
             throw pinErr;
         } finally {

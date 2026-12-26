@@ -790,7 +790,7 @@ export function createMockDbPool() {
         if (norm.startsWith('DELETE FROM COMMITS') || norm.startsWith('DELETE FROM TREES')) {
             return { rows: [], rowCount: 0 };
         }
-        if (norm.startsWith('DELETE FROM BLOBS')) {
+        if (norm.startsWith('DELETE FROM BLOBS') && norm.includes('NOT EXISTS') && norm.includes('FROM REPO_FILES')) {
             const activeStagingBlobIds = new Set();
             for (const so of repoStagingObjects.values()) {
                 if (so.object_type !== 'blob') continue;
