@@ -59,7 +59,7 @@ export async function generateTags(content, fileName, options = {}) {
         systemPrompt: SYSTEM_PROMPT,
         host: options.host || OLLAMA_HOST,
         model: options.model || MODEL,
-        maxChars: 4000,
+        maxChars: 2500,
         maxTags: 8,
         numPredict: 250,
         timeoutMs: options.timeoutMs ?? 30_000,

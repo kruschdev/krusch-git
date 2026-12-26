@@ -12,6 +12,7 @@ import {
     resolveTagHost,
     resolveSystemOneConfig,
     resolveSecondChairConfig,
+    extractCodeWindow,
     isLlamaServerIdle,
     verifyTagCandidateWithSystemOne,
     verifyTagCandidateWithSecondChair,
@@ -649,6 +650,46 @@ test('createChairVerifierPool queues excess workers until Q4 or D3 frees up with
     await Promise.all([p1, p2, p3, p4]);
     assert.equal(poolVerifier.stats().secondChair, 3);
     assert.equal(poolVerifier.stats().firstChair, 1);
+});
+
+test('extractCodeWindow returns short text untouched and 80/20 head+tail for long files', () => {
+    const shortText = 'export const a = 1;';
+    assert.equal(extractCodeWindow(shortText, 2500), shortText);
+
+    const head = 'H'.repeat(120);
+    const mid = 'M'.repeat(100);
+    const tail = 'T'.repeat(80);
+    const windowed = extractCodeWindow(head + mid + tail, 100);
+    assert.equal(windowed, `${'H'.repeat(80)}\n...\n${'T'.repeat(20)}`);
+});
+
+test('verifyTagCandidateWithSystemOne sends single verdict question and EXCLUDED_ALL_REPOS skips third-party repos', async () => {
+    let capturedBody = null;
+    const res = await verifyTagCandidateWithSystemOne({
+        content: 'export function ping() { return "pong"; }',
+        fileName: 'ping.js',
+        summary: 'Returns pong for health checks.',
+        tags: ['health', 'ping'],
+        endpoint: 'http://192.168.1.240:18080',
+        minApproveProb: 0.60,
+        fetchImpl: async (_url, init) => {
+            capturedBody = JSON.parse(init.body);
+            return jsonResponse({
+                answers: {
+                    verdict: { choice: 'approve', probabilities: { approve: 0.96, deny: 0.04 } }
+                }
+            });
+        }
+    });
+    assert.deepEqual(Object.keys(capturedBody.questions), ['verdict']);
+    assert.equal(res.approved, true);
+    assert.equal(res.approveProb, 0.96);
+    assert.equal(res.groundedProb, 0.96);
+    assert.equal(res.reason, 'approved');
+
+    for (const repo of ['vllm', 'cult-ui', 'dbos-worker', 'express']) {
+        assert.ok(EXCLUDED_ALL_REPOS.includes(repo), `Expected ${repo} in EXCLUDED_ALL_REPOS`);
+    }
 });
 
 after(async () => {

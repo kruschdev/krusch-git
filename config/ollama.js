@@ -162,9 +162,19 @@ export async function isLlamaServerIdle(endpoint, { fetchImpl = globalThis.fetch
     }
 }
 
-function buildCandidateState({ fileName, content, summary, tags = [] }) {
+export function extractCodeWindow(content, maxChars = 2500) {
+    const str = String(content || '');
+    const limit = Math.max(0, Number.isFinite(Number(maxChars)) ? Math.floor(Number(maxChars)) : 2500);
+    if (limit === 0) return '';
+    if (str.length <= limit) return str;
+    const headChars = Math.floor(limit * 0.8);
+    const tailChars = limit - headChars;
+    return `${str.slice(0, headChars)}\n...\n${str.slice(str.length - tailChars)}`;
+}
+
+function buildCandidateState({ fileName, content, summary, tags = [], maxChars = 2500 }) {
     const tagsSection = Array.isArray(tags) && tags.length > 0 ? `\nTags: ${JSON.stringify(tags)}` : '';
-    return `File: ${fileName}\n\nSource Code:\n${String(content || '').slice(0, 3500)}\n\nCandidate Metadata:\nSummary: ${summary}${tagsSection}`;
+    return `File: ${fileName}\n\nSource Code:\n${extractCodeWindow(content, maxChars)}\n\nCandidate Metadata:\nSummary: ${summary}${tagsSection}`;
 }
 
 export async function probeOllamaModel(host, model, { fetchImpl = globalThis.fetch, timeoutMs = 5000 } = {}) {
@@ -262,15 +272,11 @@ export async function verifyTagCandidateWithSystemOne({
                 questions: {
                     verdict: {
                         type: 'choice',
-                        instructions: 'Evaluate whether the candidate summary and tags accurately, specifically, and faithfully describe the source code without hallucinations or generic filler.',
+                        instructions: 'Evaluate whether the candidate summary and tags accurately, specifically, and faithfully describe the source code without hallucinations, unsupported claims, or generic filler.',
                         criteria: {
-                            approve: 'Accurate, specific summary grounded in the code and relevant lowercase technical tags',
-                            deny: 'Hallucinated behavior, wrong technologies, generic filler (e.g. This file contains code), or irrelevant tags'
+                            approve: 'Accurate, specific summary and relevant lowercase technical tags directly supported by the source code',
+                            deny: 'Hallucinated behavior, unsupported claims, wrong technologies, generic filler (e.g. This file contains code), or irrelevant tags'
                         }
-                    },
-                    is_grounded: {
-                        type: 'noul',
-                        instructions: 'Are every claim in the summary and every tag directly supported by the source code?'
                     }
                 }
             }),
@@ -308,7 +314,11 @@ export async function verifyTagCandidateWithSystemOne({
         const choice = verdict.choice === 'approve' || verdict.choice === 'deny' ? verdict.choice : null;
         const approveProb = toFiniteNumber(verdict.probabilities?.approve);
         const denyProb = toFiniteNumber(verdict.probabilities?.deny);
-        const groundedProb = toFiniteNumber(data?.answers?.is_grounded?.noul);
+        const rawGrounded = data?.answers?.is_grounded?.noul;
+        const hasExplicitGrounded = rawGrounded !== undefined && rawGrounded !== null && Number.isFinite(toFiniteNumber(rawGrounded));
+        const groundedProb = hasExplicitGrounded
+            ? toFiniteNumber(rawGrounded)
+            : (Number.isFinite(approveProb) ? approveProb : 0);
 
         if (!choice) {
             return {
@@ -327,7 +337,7 @@ export async function verifyTagCandidateWithSystemOne({
             reason = 'classifier_denied';
         } else if (!Number.isFinite(approveProb) || approveProb < minApproveProb) {
             reason = 'low_approve_prob';
-        } else if (!Number.isFinite(groundedProb) || groundedProb < minGroundedProb) {
+        } else if (hasExplicitGrounded && groundedProb < minGroundedProb) {
             reason = 'low_grounded_prob';
         }
 
@@ -674,7 +684,7 @@ export async function generateVerifiedTags({
     systemPrompt,
     host,
     model = DEFAULT_TAG_MODEL,
-    maxChars = 4000,
+    maxChars = 2500,
     maxTags = 8,
     numPredict = 250,
     timeoutMs = 30_000,
@@ -683,7 +693,7 @@ export async function generateVerifiedTags({
     fetchImpl = globalThis.fetch
 } = {}) {
     const baseHost = String(host || DEFAULT_OLLAMA_HOST).trim().replace(/\/+$/, '');
-    const truncated = String(content || '').substring(0, maxChars);
+    const truncated = extractCodeWindow(content, maxChars);
     const basePrompt = `File: ${fileName}\n\n${truncated}`;
     const retries = Math.max(0, Number.isFinite(Number(maxRetries)) ? Math.floor(Number(maxRetries)) : 1);
 

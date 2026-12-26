@@ -50,6 +50,9 @@ export const CORE_PRIORITY_REPOS = [
 
 export const EXCLUDED_ALL_REPOS = [
     'homelab',
+    'vllm', 'vllm-hermes', 'cult-ui', 'express', 'dbos-worker',
+    'TheAgentCompany', 'BitNet', 'NeoVertex1', 'tabbyAPI', 'Brain3',
+    'searxng', 'LEANN', 'agent-toolkit-for-aws',
     'langchainjs', 'ai', 'typescript-sdk', 'mcp-servers', 'mastra', 'langgraphjs',
     'openai-node', 'generative-ai-js', 'LlamaIndexTS', 'voltagent', 'langchain',
     'agent-framework', 'ai-agents-for-beginners', 'goose-repo', 'generative-ai',
@@ -130,7 +133,7 @@ export async function generateTags(content, fileName, options = {}) {
         systemPrompt: SYSTEM_PROMPT,
         host: options.host || OLLAMA_HOST,
         model: options.model || MODEL,
-        maxChars: 5000,
+        maxChars: 2500,
         maxTags: 6,
         numPredict: 250,
         timeoutMs: options.timeoutMs ?? 60_000,
@@ -340,7 +343,7 @@ async function main() {
 
     const activeConcurrency = process.env.TAG_CONCURRENCY
         ? CONCURRENCY
-        : (systemOneCfg.enabled && secondChairCfg.enabled ? 4 : 2);
+        : (systemOneCfg.enabled && secondChairCfg.enabled ? 6 : 2);
     console.log(`Concurrency: ${activeConcurrency}`);
 
     // Query latest unique code files that need optimized tags
