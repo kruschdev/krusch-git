@@ -11,6 +11,7 @@ import {
     normalizeRepoCollection,
     resolveImportTargetDocId,
     syncFileAstToHydraDb,
+    searchHydraCodeBlobs,
     getHydraSymbolGraph,
     createStandaloneHydraFallbackClient
 } from '../lib/hydradb-bridge.js';
@@ -21,6 +22,7 @@ import {
 } from '../lib/embedding.js';
 import {
     BRIDGE_NEIGHBORS_SQL,
+    LEGACY_BRIDGE_NEIGHBORS_SQL,
     expandCodeGraphBridges
 } from '../lib/graph-bridge.js';
 import { PriorityQueue } from '../lib/llm-queue.js';
@@ -1138,4 +1140,401 @@ test('R2-10..11: lib/embedding.js isolates failed bisected sibling and throws wh
         if (prevMock === undefined) delete process.env.MOCK_EMBEDDINGS;
         else process.env.MOCK_EMBEDDINGS = prevMock;
     }
+});
+
+test('R3-L2-01: db-mock exact-identity UNION lookup handles cross-repo ambiguity, active/legacy scoping, and rejects file_name-only matches', async () => {
+    const mock = createMockDbPool();
+    const repoARes = await mock.query(`INSERT INTO repositories (name) VALUES ($1) RETURNING id`, ['union-repo-a']);
+    const repoBRes = await mock.query(`INSERT INTO repositories (name) VALUES ($1) RETURNING id`, ['union-repo-b']);
+    const repoCRes = await mock.query(`INSERT INTO repositories (name) VALUES ($1) RETURNING id`, ['union-repo-c']);
+    const repoA = repoARes.rows[0].id;
+    const repoB = repoBRes.rows[0].id;
+    const repoC = repoCRes.rows[0].id;
+
+    // Repo A: snapshot-managed with active index.js and stale snapshot copy
+    const snapA1 = (await mock.query(
+        `INSERT INTO repo_snapshots (repository_id, status) VALUES ($1, 'published') RETURNING id`,
+        [repoA]
+    )).rows[0].id;
+    const snapA2 = (await mock.query(
+        `INSERT INTO repo_snapshots (repository_id, status) VALUES ($1, 'published') RETURNING id`,
+        [repoA]
+    )).rows[0].id;
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, storage_mode) VALUES ($1, $2, 10, 'index.js', 'index.js', 'pointer')`,
+        ['sha-a-idx', repoA]
+    );
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, storage_mode) VALUES ($1, $2, 10, 'stale.js', 'stale.js', 'pointer')`,
+        ['sha-a-stale', repoA]
+    );
+    await mock.query(
+        `INSERT INTO repo_files (repository_id, file_path, file_name, blob_id, snapshot_id) VALUES ($1, 'stale.js', 'stale.js', 'sha-a-stale', $2)`,
+        [repoA, snapA1]
+    );
+    await mock.query(
+        `INSERT INTO repo_files (repository_id, file_path, file_name, blob_id, snapshot_id) VALUES ($1, 'index.js', 'index.js', 'sha-a-idx', $2)`,
+        [repoA, snapA2]
+    );
+    await mock.query(`UPDATE repositories SET active_snapshot_id = $2 WHERE id = $1`, [repoA, snapA2]);
+
+    // Repo B: legacy never-managed with exact index.js AND nested pkg/only-nested.js (same basename)
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, storage_mode) VALUES ($1, $2, 10, 'index.js', 'index.js', 'pointer')`,
+        ['sha-b-idx', repoB]
+    );
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, storage_mode) VALUES ($1, $2, 10, 'only-nested.js', 'pkg/only-nested.js', 'pointer')`,
+        ['sha-b-nested', repoB]
+    );
+
+    // Repo C: has snapshot history with active_snapshot_id = NULL (legacy blob must remain hidden)
+    await mock.query(
+        `INSERT INTO repo_snapshots (repository_id, status) VALUES ($1, 'failed') RETURNING id`,
+        [repoC]
+    );
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, storage_mode) VALUES ($1, $2, 10, 'index.js', 'index.js', 'pointer')`,
+        ['sha-c-hidden', repoC]
+    );
+
+    const unionSql = `
+        SELECT DISTINCT rf.repository_id, rf.file_path
+        FROM repo_files rf
+        JOIN repositories r ON r.id = rf.repository_id
+        WHERE r.active_snapshot_id IS NOT NULL
+          AND rf.snapshot_id = r.active_snapshot_id
+          AND (rf.file_path = $1 OR rf.file_path = $2)
+        UNION
+        SELECT DISTINCT b.repository_id, b.file_path
+        FROM blobs b
+        JOIN repositories r ON r.id = b.repository_id
+        WHERE r.active_snapshot_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+          AND (b.file_path = $1 OR b.file_path = $2)
+        ORDER BY repository_id ASC, file_path ASC
+        LIMIT 2
+    `;
+
+    // Cross-repo ambiguity detected: Repo A + Repo B returned in ASC order; Repo C excluded
+    const crossRepo = await mock.query(unionSql, ['index.js', 'index.js']);
+    assert.deepEqual(crossRepo.rows, [
+        { repository_id: repoA, file_path: 'index.js' },
+        { repository_id: repoB, file_path: 'index.js' }
+    ]);
+
+    // file_name-only match must NOT resolve
+    const nestedOnly = await mock.query(unionSql, ['only-nested.js', 'only-nested.js']);
+    assert.deepEqual(nestedOnly.rows, []);
+
+    // Inactive snapshot entry must NOT resolve
+    const staleOnly = await mock.query(unionSql, ['stale.js', 'stale.js']);
+    assert.deepEqual(staleOnly.rows, []);
+
+    // Repo-scoped query returns only that repository
+    const scopedSql = unionSql
+        .replace('AND (rf.file_path = $1 OR rf.file_path = $2)', 'AND (rf.file_path = $1 OR rf.file_path = $2) AND rf.repository_id = $3')
+        .replace('AND (b.file_path = $1 OR b.file_path = $2)', 'AND (b.file_path = $1 OR b.file_path = $2) AND b.repository_id = $3');
+    const scopedB = await mock.query(scopedSql, ['index.js', 'index.js', repoB]);
+    assert.deepEqual(scopedB.rows, [{ repository_id: repoB, file_path: 'index.js' }]);
+});
+
+test('R3-L2-02: db-mock separates dependency-graph exact-path ORDER BY s.id DESC LIMIT 1 from file-symbols DISTINCT lookup', async () => {
+    const mock = createMockDbPool();
+    const repo1 = (await mock.query(`INSERT INTO repositories (name) VALUES ($1) RETURNING id`, ['dep-repo-1'])).rows[0].id;
+    const repo2 = (await mock.query(`INSERT INTO repositories (name) VALUES ($1) RETURNING id`, ['dep-repo-2'])).rows[0].id;
+
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, storage_mode) VALUES ($1, $2, 10, 'shared.js', 'src/shared.js', 'pointer')`,
+        ['sha-dep-1', repo1]
+    );
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, storage_mode) VALUES ($1, $2, 10, 'shared.js', 'src/shared.js', 'pointer')`,
+        ['sha-dep-2', repo2]
+    );
+
+    // Insert lower id in repo1, higher id in repo2
+    await mock.query(
+        `INSERT INTO code_symbols (repository_id, blob_id, file_path, symbol_name, symbol_type, start_line, end_line, content)
+         VALUES ($1, 'sha-dep-1', 'src/shared.js', 'olderSym', 'function', 1, 2, 'function olderSym() {}')`,
+        [repo1]
+    );
+    await mock.query(
+        `INSERT INTO code_symbols (repository_id, blob_id, file_path, symbol_name, symbol_type, start_line, end_line, content)
+         VALUES ($1, 'sha-dep-2', 'src/shared.js', 'newerSym', 'function', 1, 2, 'function newerSym() {}')`,
+        [repo2]
+    );
+    await mock.query(
+        `INSERT INTO code_symbols (repository_id, blob_id, file_path, symbol_name, symbol_type, start_line, end_line, content)
+         VALUES ($1, 'sha-dep-1', 'src/shared.js', 'secondOlderSym', 'function', 4, 5, 'function secondOlderSym() {}')`,
+        [repo1]
+    );
+    // Latest symbol is in repo1 (id is highest) -> verify ORDER BY s.id DESC returns repo1,
+    // while flipping newest to repo2 after proves it truly follows s.id DESC rather than repo id ASC!
+    const depLookupSql = `
+        SELECT s.repository_id FROM code_symbols s
+        JOIN repositories r ON r.id = s.repository_id
+        WHERE (s.file_path = $1 OR s.file_path = $2)
+          AND (
+            (r.active_snapshot_id IS NULL AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id))
+            OR EXISTS (SELECT 1 FROM repo_files rf WHERE rf.repository_id = s.repository_id AND rf.snapshot_id = r.active_snapshot_id AND rf.file_path = s.file_path AND rf.blob_id = s.blob_id)
+          )
+        ORDER BY s.id DESC LIMIT 1
+    `;
+    const fileSymbolsLookupSql = `
+        SELECT DISTINCT s.repository_id, s.file_path
+        FROM code_symbols s
+        JOIN repositories r ON r.id = s.repository_id
+        WHERE (s.file_path = $1 OR s.file_path = $2)
+        ORDER BY s.repository_id ASC, s.file_path ASC
+        LIMIT 2
+    `;
+
+    const depFirst = await mock.query(depLookupSql, ['src/shared.js', 'src/shared.js']);
+    assert.deepEqual(depFirst.rows, [{ repository_id: repo1 }]);
+
+    await mock.query(
+        `INSERT INTO code_symbols (repository_id, blob_id, file_path, symbol_name, symbol_type, start_line, end_line, content)
+         VALUES ($1, 'sha-dep-2', 'src/shared.js', 'newestSym', 'function', 8, 9, 'function newestSym() {}')`,
+        [repo2]
+    );
+    const depSecond = await mock.query(depLookupSql, ['src/shared.js', 'src/shared.js']);
+    assert.deepEqual(depSecond.rows, [{ repository_id: repo2 }]);
+
+    const distinctRes = await mock.query(fileSymbolsLookupSql, ['src/shared.js', 'src/shared.js']);
+    assert.deepEqual(distinctRes.rows, [
+        { repository_id: repo1, file_path: 'src/shared.js' },
+        { repository_id: repo2, file_path: 'src/shared.js' }
+    ]);
+});
+
+test('R3-L2-03: dotted module stems reject .spec.ts and .mock.ts while resolving exact extensions and dir-index in SQL, graph-bridge, and db-mock', async () => {
+    // 1. SQL templates must never use unrestricted || '.%' prefix LIKE matching
+    assert.doesNotMatch(BRIDGE_NEIGHBORS_SQL, /\|\|\s*'\.%'/);
+    assert.doesNotMatch(LEGACY_BRIDGE_NEIGHBORS_SQL, /\|\|\s*'\.%'/);
+
+    // 2. db-mock BRIDGE_NEIGHBORS_SQL (exercises edgeResolvesToPath) for dotted module stem ./user.service & ./helper.js
+    const mock = createMockDbPool();
+    const repoId = (await mock.query(`INSERT INTO repositories (name) VALUES ($1) RETURNING id`, ['dotted-stem'])).rows[0].id;
+    const blobFixtures = [
+        ['sha-caller', 'caller.ts', 'src/caller.ts'],
+        ['sha-map-caller', 'map-caller.ts', 'src/map-caller.ts'],
+        ['sha-us-ts', 'user.service.ts', 'src/user.service.ts'],
+        ['sha-us-js', 'user.service.js', 'src/user.service.js'],
+        ['sha-us-idx-ts', 'index.ts', 'src/user.service/index.ts'],
+        ['sha-us-idx-js', 'index.js', 'src/user.service/index.js'],
+        ['sha-us-spec', 'user.service.spec.ts', 'src/user.service.spec.ts'],
+        ['sha-us-mock', 'user.service.mock.ts', 'src/user.service.mock.ts'],
+        ['sha-helper-js', 'helper.js', 'src/helper.js'],
+        ['sha-helper-map', 'helper.js.map', 'src/helper.js.map']
+    ];
+    for (const [id, fileName, filePath] of blobFixtures) {
+        await mock.query(
+            `INSERT INTO blobs (id, repository_id, size, file_name, file_path, storage_mode) VALUES ($1, $2, 10, $3, $4, 'pointer')`,
+            [id, repoId, fileName, filePath]
+        );
+    }
+    await mock.query(
+        `INSERT INTO code_symbol_edges (repository_id, source_path, source_blob_id, target_path, relation, symbols)
+         VALUES ($1, 'src/caller.ts', 'sha-caller', './user.service', 'IMPORTS', $2)`,
+        [repoId, ['UserService']]
+    );
+    await mock.query(
+        `INSERT INTO code_symbol_edges (repository_id, source_path, source_blob_id, target_path, relation, symbols)
+         VALUES ($1, 'src/map-caller.ts', 'sha-map-caller', './helper.js', 'IMPORTS', $2)`,
+        [repoId, ['helper']]
+    );
+    const outRes = await mock.query(BRIDGE_NEIGHBORS_SQL, [[repoId], ['src/caller.ts'], 60]);
+    const outPaths = outRes.rows.map((r) => r.file_path).sort();
+    assert.deepEqual(outPaths, [
+        'src/user.service.js',
+        'src/user.service.ts',
+        'src/user.service/index.js',
+        'src/user.service/index.ts'
+    ]);
+    const mapOutRes = await mock.query(BRIDGE_NEIGHBORS_SQL, [[repoId], ['src/map-caller.ts'], 60]);
+    assert.deepEqual(mapOutRes.rows.map((r) => r.file_path), ['src/helper.js']);
+
+    // Inbound direction via BRIDGE_NEIGHBORS_SQL
+    const inboundSpec = await mock.query(BRIDGE_NEIGHBORS_SQL, [[repoId], ['src/user.service.spec.ts'], 60]);
+    assert.deepEqual(inboundSpec.rows, []);
+    const inboundMock = await mock.query(BRIDGE_NEIGHBORS_SQL, [[repoId], ['src/user.service.mock.ts'], 60]);
+    assert.deepEqual(inboundMock.rows, []);
+    const inboundReal = await mock.query(BRIDGE_NEIGHBORS_SQL, [[repoId], ['src/user.service.ts'], 60]);
+    assert.deepEqual(inboundReal.rows.map((r) => r.file_path), ['src/caller.ts']);
+    const inboundMap = await mock.query(BRIDGE_NEIGHBORS_SQL, [[repoId], ['src/helper.js.map'], 60]);
+    assert.deepEqual(inboundMap.rows, []);
+
+    // 3. lib/graph-bridge.js expandCodeGraphBridges verifies dotted stems strictly
+    const hop1 = [{
+        id: 'sha-caller',
+        repository_id: 1,
+        project: 'demo',
+        file_name: 'caller.ts',
+        file_path: 'src/caller.ts',
+        summary: 'imports user service',
+        symbol_spine: 'caller'
+    }];
+    const bridged = await expandCodeGraphBridges(hop1, 'caller userServiceToken', {
+        repositoryId: 1,
+        limit: 5,
+        queryFn: async () => ({
+            rows: [
+                {
+                    id: 'sha-spec',
+                    repository_id: 1,
+                    project: 'demo',
+                    file_name: 'user.service.spec.ts',
+                    file_path: 'src/user.service.spec.ts',
+                    summary: 'userServiceToken spec',
+                    seed_path: 'src/caller.ts',
+                    edge_source_path: 'src/caller.ts',
+                    target_path: './user.service',
+                    relation: 'IMPORTS',
+                    edge_symbols: ['userServiceToken']
+                },
+                {
+                    id: 'sha-mock',
+                    repository_id: 1,
+                    project: 'demo',
+                    file_name: 'user.service.mock.ts',
+                    file_path: 'src/user.service.mock.ts',
+                    summary: 'userServiceToken mock',
+                    seed_path: 'src/caller.ts',
+                    edge_source_path: 'src/caller.ts',
+                    target_path: './user.service',
+                    relation: 'IMPORTS',
+                    edge_symbols: ['userServiceToken']
+                },
+                {
+                    id: 'sha-real',
+                    repository_id: 1,
+                    project: 'demo',
+                    file_name: 'user.service.ts',
+                    file_path: 'src/user.service.ts',
+                    summary: 'userServiceToken real implementation',
+                    seed_path: 'src/caller.ts',
+                    edge_source_path: 'src/caller.ts',
+                    target_path: './user.service',
+                    relation: 'IMPORTS',
+                    edge_symbols: ['userServiceToken']
+                },
+                {
+                    id: 'sha-dir-idx',
+                    repository_id: 1,
+                    project: 'demo',
+                    file_name: 'index.ts',
+                    file_path: 'src/user.service/index.ts',
+                    summary: 'userServiceToken barrel',
+                    seed_path: 'src/caller.ts',
+                    edge_source_path: 'src/caller.ts',
+                    target_path: './user.service',
+                    relation: 'IMPORTS',
+                    edge_symbols: ['userServiceToken']
+                }
+            ]
+        })
+    });
+    const bridgedPaths = bridged.map((r) => r.file_path);
+    assert.ok(bridgedPaths.includes('src/user.service.ts'));
+    assert.ok(bridgedPaths.includes('src/user.service/index.ts'));
+    assert.ok(!bridgedPaths.includes('src/user.service.spec.ts'));
+    assert.ok(!bridgedPaths.includes('src/user.service.mock.ts'));
+});
+
+test('R3-L2-04: searchHydraCodeBlobs maps options.search_type to supported queryBy/query_by enum', async () => {
+    const capturedBodies = [];
+    const server = await startHttpServer((req, res) => {
+        let raw = '';
+        req.on('data', (chunk) => { raw += chunk; });
+        req.on('end', () => {
+            if (req.url === '/query') {
+                capturedBodies.push(JSON.parse(raw));
+            }
+            res.statusCode = 200;
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({
+                success: true,
+                data: {
+                    chunks: [{ source_id: 'demo::src/a.js', text: 'needle', score: 0.9, metadata: { repo: 'demo', file_path: 'src/a.js' } }],
+                    graph_context: { chunk_relations: [] }
+                }
+            }));
+        });
+    });
+
+    try {
+        const client = createStandaloneHydraFallbackClient({
+            apiKey: 'test-key',
+            baseUrl: server.baseUrl,
+            database: 'krusch_git',
+            collection: 'demo'
+        });
+
+        await searchHydraCodeBlobs('needle', 3, 'demo', { hydraClient: client, search_type: 'keyword' });
+        await searchHydraCodeBlobs('needle', 3, 'demo', { hydraClient: client, search_type: 'semantic' });
+        await searchHydraCodeBlobs('needle', 3, 'demo', { hydraClient: client, search_type: 'hybrid' });
+        await searchHydraCodeBlobs('needle', 3, 'demo', { hydraClient: client });
+
+        assert.deepEqual(capturedBodies.map((b) => b.query_by), ['text', 'hybrid', 'hybrid', 'hybrid']);
+    } finally {
+        await server.close();
+    }
+});
+
+test('R3-L2-05: getHydraSymbolGraph honors concrete same-repo chunk_relations targets over directory index under partial context', async () => {
+    const makePartialClient = (relations) => ({
+        isConfigured: () => true,
+        async queryContext() {
+            return {
+                // Intentionally omits demo::src/foo.ts while returning demo::src/foo/index.ts
+                chunks: [
+                    { source_id: 'demo::src/foo/index.ts', metadata: { repo: 'demo', file_path: 'src/foo/index.ts' } },
+                    {
+                        source_id: 'demo::src/caller.ts',
+                        metadata: {
+                            repo: 'demo',
+                            file_path: 'src/caller.ts',
+                            imports_json: JSON.stringify([{ target_path: './foo', relation: 'IMPORTS', symbols: ['x'] }])
+                        }
+                    }
+                ],
+                graph_context: {
+                    chunk_relations: relations
+                }
+            };
+        }
+    });
+
+    // Concrete same-repo target demo::src/foo.ts in chunk_relations prevents ./foo from falsely matching src/foo/index.ts
+    const dirWithConcreteRel = await getHydraSymbolGraph('src/foo/index.ts', 'demo', {
+        repoName: 'demo',
+        hydraClient: makePartialClient([
+            { source: 'demo::src/rel.ts', target: 'demo::src/foo.ts', relation: 'IMPORTS' }
+        ])
+    });
+    assert.deepEqual(dirWithConcreteRel.dependents, []);
+
+    // Querying src/foo.ts under the same partial context picks up both peer import caller and chunk_relations caller
+    const fileWithPartialChunks = await getHydraSymbolGraph('src/foo.ts', 'demo', {
+        repoName: 'demo',
+        hydraClient: makePartialClient([
+            { source: 'demo::src/rel.ts', target: 'demo::src/foo.ts', relation: 'IMPORTS' }
+        ])
+    });
+    assert.deepEqual(
+        fileWithPartialChunks.dependents.map((d) => d.source_path).sort(),
+        ['src/caller.ts', 'src/rel.ts']
+    );
+
+    // Foreign-repo relation targets must NOT pollute knownDocIds
+    const dirWithForeignRel = await getHydraSymbolGraph('src/foo/index.ts', 'demo', {
+        repoName: 'demo',
+        hydraClient: makePartialClient([
+            { source: 'other::src/rel.ts', target: 'demo::src/foo.ts', relation: 'IMPORTS' },
+            { source: 'demo::src/rel2.ts', target: 'other::src/foo.ts', relation: 'IMPORTS' },
+            { source: 'demo::src/rel3.ts', target: 'demo::src/foo.ts', metadata: { repo: 'other' } }
+        ])
+    });
+    assert.deepEqual(dirWithForeignRel.dependents.map((d) => d.source_path), ['src/caller.ts']);
 });

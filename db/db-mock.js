@@ -202,6 +202,20 @@ const RECOGNIZED_EXT_SET = new Set([
     '.json', '.md', '.sql', '.yaml', '.yml', '.map'
 ]);
 
+const IMPORT_EXT_CANDIDATES = Object.freeze([
+    '.js', '.mjs', '.cjs', '.jsx',
+    '.ts', '.mts', '.cts', '.tsx',
+    '.py', '.go', '.rs', '.java',
+    '.c', '.h', '.cc', '.cpp', '.hpp',
+    '.cs', '.php', '.rb', '.kt', '.kts',
+    '.json'
+]);
+
+const DIR_INDEX_CANDIDATES = Object.freeze([
+    '/index.js', '/index.mjs', '/index.cjs', '/index.jsx',
+    '/index.ts', '/index.mts', '/index.cts', '/index.tsx'
+]);
+
 function unescapeIlike(str) {
     return String(str || '').replace(/\\([%_\\])/g, '$1');
 }
@@ -221,9 +235,8 @@ function edgeResolvesToPath(sourcePath, targetPath, candidateFilePath) {
         if (cand === clean) return true;
         if (hasExplicitExt(clean)) return false;
         return (
-            cand.startsWith(`${clean}.`) ||
-            cand === `${clean}/index.js` ||
-            cand === `${clean}/index.ts`
+            IMPORT_EXT_CANDIDATES.some((ext) => cand === `${clean}${ext}`) ||
+            DIR_INDEX_CANDIDATES.some((idx) => cand === `${clean}${idx}`)
         );
     };
 
@@ -237,14 +250,8 @@ function edgeResolvesToPath(sourcePath, targetPath, candidateFilePath) {
         if (cand === stripped || cand.endsWith(`/${stripped}`)) return true;
         if (hasExplicitExt(stripped)) return false;
         return (
-            cand === `${stripped}.js` ||
-            cand === `${stripped}.ts` ||
-            cand.endsWith(`/${stripped}.js`) ||
-            cand.endsWith(`/${stripped}.ts`) ||
-            cand === `${stripped}/index.js` ||
-            cand === `${stripped}/index.ts` ||
-            cand.endsWith(`/${stripped}/index.js`) ||
-            cand.endsWith(`/${stripped}/index.ts`)
+            IMPORT_EXT_CANDIDATES.some((ext) => cand === `${stripped}${ext}` || cand.endsWith(`/${stripped}${ext}`)) ||
+            DIR_INDEX_CANDIDATES.some((idx) => cand === `${stripped}${idx}` || cand.endsWith(`/${stripped}${idx}`))
         );
     }
 
@@ -252,13 +259,8 @@ function edgeResolvesToPath(sourcePath, targetPath, candidateFilePath) {
     if (matchTarget(cleanBare) || cand.endsWith(`/${cleanBare}`)) return true;
     if (hasExplicitExt(cleanBare)) return false;
     return (
-        cand.endsWith(`/${cleanBare}.js`) ||
-        cand.endsWith(`/${cleanBare}.ts`) ||
-        cand.endsWith(`/${cleanBare}.py`) ||
-        cand === `${cleanBare}/index.js` ||
-        cand === `${cleanBare}/index.ts` ||
-        cand.endsWith(`/${cleanBare}/index.js`) ||
-        cand.endsWith(`/${cleanBare}/index.ts`)
+        IMPORT_EXT_CANDIDATES.some((ext) => cand.endsWith(`/${cleanBare}${ext}`)) ||
+        DIR_INDEX_CANDIDATES.some((idx) => cand === `${cleanBare}${idx}` || cand.endsWith(`/${cleanBare}${idx}`))
     );
 }
 
@@ -1602,6 +1604,41 @@ export function createMockDbPool() {
             return { rows: [{ ...b, project: repo?.name || 'krusch-git' }], rowCount: 1 };
         }
 
+        // server/mcp.js exact-file identity UNION lookup (active repo_files UNION legacy never-managed blobs)
+        if (norm.includes('FROM REPO_FILES RF') && norm.includes('UNION') && norm.includes('FROM BLOBS B')) {
+            const cleanPath = String(params[0] || '');
+            const rawPath = String(params[1] ?? cleanPath);
+            const repoId = params[2] !== undefined && params[2] !== null ? Number(params[2]) : null;
+            const limitMatch = norm.match(/LIMIT\s+(\d+)/);
+            const limitVal = limitMatch ? Number(limitMatch[1]) : Infinity;
+
+            const seen = new Set();
+            const rows = [];
+            const pushMatch = (rid, fp) => {
+                if (repoId !== null && !Number.isNaN(repoId) && Number(rid) !== repoId) return;
+                if (fp !== cleanPath && fp !== rawPath) return;
+                const key = `${Number(rid)}::${fp}`;
+                if (seen.has(key)) return;
+                seen.add(key);
+                rows.push({ repository_id: Number(rid), file_path: fp });
+            };
+
+            for (const rf of repoFiles.values()) {
+                const rid = Number(rf.repository_id);
+                const repo = repositories.get(rid);
+                if (!repo || repo.active_snapshot_id == null) continue;
+                if (Number(rf.snapshot_id) !== Number(repo.active_snapshot_id)) continue;
+                pushMatch(rid, rf.file_path);
+            }
+            for (const b of getLegacyNeverManagedBlobs(repoId)) {
+                pushMatch(b.repository_id, b.file_path);
+            }
+
+            rows.sort((a, b) => (a.repository_id - b.repository_id) || String(a.file_path || '').localeCompare(String(b.file_path || '')));
+            const sliced = rows.slice(0, limitVal);
+            return { rows: sliced, rowCount: sliced.length };
+        }
+
         if (norm.includes('FROM BLOBS B JOIN REPOSITORIES R') && norm.includes('B.FILE_PATH = $1')) {
             const cleanPath = String(params[0] || '');
             const rawPath = String(params[1] || '');
@@ -1809,8 +1846,32 @@ export function createMockDbPool() {
             return { rows, rowCount: rows.length };
         }
 
-        // krusch_git_file_symbols: exact path lookup
-        if (norm.includes('FROM CODE_SYMBOLS S JOIN REPOSITORIES R') && norm.includes('S.FILE_PATH = $1 OR S.FILE_PATH = $2')) {
+        // krusch_git_dependency_graph: exact-path repository lookup (ORDER BY s.id DESC LIMIT 1)
+        if (
+            norm.includes('FROM CODE_SYMBOLS S JOIN REPOSITORIES R') &&
+            norm.includes('S.FILE_PATH = $1 OR S.FILE_PATH = $2') &&
+            norm.includes('ORDER BY S.ID DESC')
+        ) {
+            const p1 = String(params[0] || '');
+            const p2 = String(params[1] ?? p1);
+            const repoMatch = norm.match(/S\.REPOSITORY_ID = \$(\d+)/);
+            const repoId = repoMatch ? Number(params[Number(repoMatch[1]) - 1]) : null;
+            const limitMatch = norm.match(/LIMIT (\d+)/);
+            const limitVal = limitMatch ? Number(limitMatch[1]) : 1;
+            const rows = codeSymbols
+                .filter((s) => isSymbolVisible(s, repoId) && (s.file_path === p1 || s.file_path === p2))
+                .sort((a, b) => Number(b.id) - Number(a.id))
+                .slice(0, limitVal)
+                .map((s) => ({ repository_id: s.repository_id }));
+            return { rows, rowCount: rows.length };
+        }
+
+        // krusch_git_file_symbols: exact path lookup (DISTINCT repository_id, file_path)
+        if (
+            norm.includes('FROM CODE_SYMBOLS S JOIN REPOSITORIES R') &&
+            norm.includes('S.FILE_PATH = $1 OR S.FILE_PATH = $2') &&
+            norm.includes('SELECT DISTINCT S.REPOSITORY_ID, S.FILE_PATH')
+        ) {
             const p1 = String(params[0] || '');
             const p2 = String(params[1] || '');
             const repoMatch = norm.match(/S\.REPOSITORY_ID = \$(\d+)/);
