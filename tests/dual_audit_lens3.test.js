@@ -1676,3 +1676,110 @@ test('R04 #2: sync_external_docs validates doc repoName and overrides ambient RE
     const extSrc = await fs.readFile(path.join(PROJECT_ROOT, 'scripts/sync_external_docs.js'), 'utf8');
     assert.match(extSrc, /await runSyncToPg\(repoDir,\s*\{\s*repoName:\s*safeDocName\s*\}\)/);
 });
+
+// ── Round 5 P0/P1 Regression Tests ─────────────────────────────────────────────
+
+test('R05 #1: resolveProjectTasks normalizes and validates repo names before collision detection', async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r05-norm-'));
+    const homelabRoot = path.join(tmpBase, 'projects');
+    const appDir = path.join(homelabRoot, 'app');
+    const appTrailingSpaceDir = path.join(homelabRoot, 'app ');
+    try {
+        await fs.mkdir(appDir, { recursive: true });
+        await fs.mkdir(appTrailingSpaceDir, { recursive: true });
+
+        // Exact trigger: distinct canonical dirs projects/app and projects/app  both normalize to "app"
+        await assert.rejects(
+            () => resolveProjectTasks({
+                singleProject: null,
+                homelabRoot,
+                rootDirs: [],
+                canonicalProjects: []
+            }),
+            /Repository name collision for "app"/
+        );
+
+        // Two distinct symlink aliases normalizing to "app" with different realpaths MUST also collide
+        await fs.rm(appDir, { recursive: true, force: true });
+        await fs.rm(appTrailingSpaceDir, { recursive: true, force: true });
+        const target1 = path.join(homelabRoot, 'parent', 'target1');
+        const target2 = path.join(homelabRoot, 'parent', 'target2');
+        await fs.mkdir(target1, { recursive: true });
+        await fs.mkdir(target2, { recursive: true });
+        await fs.symlink(target1, appDir);
+        await fs.symlink(target2, appTrailingSpaceDir);
+        await assert.rejects(
+            () => resolveProjectTasks({
+                singleProject: null,
+                homelabRoot,
+                rootDirs: [],
+                canonicalProjects: []
+            }),
+            /Repository name collision for "app"/
+        );
+
+        // Invalid discovered directory name (internal space) MUST be rejected cleanly
+        await fs.unlink(appDir);
+        await fs.unlink(appTrailingSpaceDir);
+        await fs.mkdir(path.join(homelabRoot, 'bad name'), { recursive: true });
+        await assert.rejects(
+            () => resolveProjectTasks({
+                singleProject: null,
+                homelabRoot,
+                rootDirs: [],
+                canonicalProjects: []
+            }),
+            /Invalid repoName value "bad name"/
+        );
+    } finally {
+        await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+});
+
+test('R05 #2: resolveProjectTasks two-pass resolution retains valid symlink alias sdk when projects/lib yields to root lib', async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r05-alias-'));
+    const homelabRoot = path.join(tmpBase, 'projects');
+    const appDir = path.join(homelabRoot, 'app');
+    const appInternalDir = path.join(appDir, 'internal');
+    const rootLibDir = path.join(tmpBase, 'lib');
+    const projectLibLink = path.join(homelabRoot, 'lib');
+    const projectSdkLink = path.join(homelabRoot, 'sdk');
+    try {
+        await fs.mkdir(appInternalDir, { recursive: true });
+        await fs.mkdir(rootLibDir, { recursive: true });
+        await fs.symlink(appInternalDir, projectLibLink);
+        await fs.symlink(appInternalDir, projectSdkLink);
+
+        const realRootLib = await fs.realpath(rootLibDir);
+        const realApp = await fs.realpath(appDir);
+        const realAppInternal = await fs.realpath(appInternalDir);
+        const rootDirs = [{ name: 'lib', path: rootLibDir }];
+
+        // Exact trigger: both projects/lib and projects/sdk symlink to projects/app/internal alongside root lib
+        const tasks = await resolveProjectTasks({
+            singleProject: null,
+            homelabRoot,
+            rootDirs,
+            canonicalProjects: []
+        });
+        assert.deepEqual(tasks.map((t) => t.name).sort(), ['app', 'lib', 'sdk']);
+        assert.equal(tasks.find((t) => t.name === 'app').path, realApp);
+        assert.equal(tasks.find((t) => t.name === 'lib').path, realRootLib);
+        assert.equal(tasks.find((t) => t.name === 'sdk').path, realAppInternal);
+
+        // Reverse alphabetical ordering: a-sdk appears before lib and both canonical lib + a-sdk are retained
+        await fs.unlink(projectSdkLink);
+        await fs.symlink(appInternalDir, path.join(homelabRoot, 'a-sdk'));
+        const reversedTasks = await resolveProjectTasks({
+            singleProject: null,
+            homelabRoot,
+            rootDirs,
+            canonicalProjects: []
+        });
+        assert.deepEqual(reversedTasks.map((t) => t.name).sort(), ['a-sdk', 'app', 'lib']);
+        assert.equal(reversedTasks.find((t) => t.name === 'lib').path, realRootLib);
+        assert.equal(reversedTasks.find((t) => t.name === 'a-sdk').path, realAppInternal);
+    } finally {
+        await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+});

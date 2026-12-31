@@ -62,6 +62,14 @@ const ROOT_DIRS = [
 const HOMELAB_ROOT = path.join(MONOREPO_ROOT, 'projects');
 const VALID_PROJECT_RE = /^[a-zA-Z0-9._-]+$/;
 
+function normalizeRepoName(rawName, label = 'repoName') {
+    const trimmed = String(rawName ?? '').trim();
+    if (!trimmed || trimmed === '.' || trimmed === '..' || !VALID_PROJECT_RE.test(trimmed)) {
+        throw new Error(`Invalid ${label} value "${trimmed}": must match /^[a-zA-Z0-9._-]+$/ and not be "." or ".."`);
+    }
+    return trimmed;
+}
+
 export function parseSyncAllArgs(argv = process.argv.slice(2)) {
     let singleProject = null;
     const projectFlag = argv.find((a) => a === '--project' || a.startsWith('--project='));
@@ -72,10 +80,7 @@ export function parseSyncAllArgs(argv = process.argv.slice(2)) {
         } else {
             singleProject = projectFlag.slice('--project='.length);
         }
-        singleProject = String(singleProject).trim();
-        if (!singleProject || singleProject === '.' || singleProject === '..' || !VALID_PROJECT_RE.test(singleProject)) {
-            throw new Error(`Invalid --project value "${singleProject}": must match /^[a-zA-Z0-9._-]+$/ and not be "." or ".."`);
-        }
+        singleProject = normalizeRepoName(singleProject, '--project');
     }
 
     let parallel = 3;
@@ -104,19 +109,17 @@ function isStrictlyInsideRoot(rootDir, targetPath) {
 }
 
 export function resolveSingleProjectTask(singleProject, { homelabRoot = HOMELAB_ROOT, rootDirs = ROOT_DIRS } = {}) {
-    if (!singleProject || singleProject === '.' || singleProject === '..' || !VALID_PROJECT_RE.test(singleProject)) {
-        throw new Error(`Invalid --project value "${singleProject || ''}"`);
-    }
-    const rootDirMatch = rootDirs.find((d) => d.name === singleProject);
+    const normalizedProject = normalizeRepoName(singleProject, '--project');
+    const rootDirMatch = rootDirs.find((d) => d.name === normalizedProject);
     if (rootDirMatch) {
         return rootDirMatch;
     }
     const resolvedBase = path.resolve(homelabRoot);
-    const resolvedTarget = path.resolve(resolvedBase, singleProject);
+    const resolvedTarget = path.resolve(resolvedBase, normalizedProject);
     if (!isStrictlyInsideRoot(resolvedBase, resolvedTarget)) {
-        throw new Error(`Project path escapes HOMELAB_ROOT: ${singleProject}`);
+        throw new Error(`Project path escapes HOMELAB_ROOT: ${normalizedProject}`);
     }
-    return { name: singleProject, path: resolvedTarget };
+    return { name: normalizedProject, path: resolvedTarget };
 }
 
 export async function validateProjectPathContainment(task, { homelabRoot = HOMELAB_ROOT, rootDirs = ROOT_DIRS } = {}) {
@@ -159,7 +162,7 @@ export async function resolveProjectTasks({
             throw new Error(`Explicit target project not found: ${task.name} (${task.path})`);
         }
         const validated = await validateProjectPathContainment(task, { homelabRoot, rootDirs });
-        return [validated];
+        return [{ name: normalizeRepoName(validated.name, 'repoName'), path: validated.path }];
     }
 
     let discoveredProjects = [];
@@ -181,21 +184,8 @@ export async function resolveProjectTasks({
         ...rootDirs.map(d => ({ name: d.name, path: d.path }))
     ];
 
-    const tasksByRealPath = new Map();
-    const seenRepoNames = new Map();
-    const removeEntry = (entry) => {
-        if (!entry) return;
-        if (tasksByRealPath.get(entry.task.path) === entry) {
-            tasksByRealPath.delete(entry.task.path);
-        }
-        if (seenRepoNames.get(entry.task.name) === entry) {
-            seenRepoNames.delete(entry.task.name);
-        }
-    };
-    const setEntry = (entry) => {
-        tasksByRealPath.set(entry.task.path, entry);
-        seenRepoNames.set(entry.task.name, entry);
-    };
+    const canonicalCandidates = [];
+    const symlinkCandidates = [];
 
     for (const task of candidates) {
         let lst;
@@ -219,52 +209,72 @@ export async function resolveProjectTasks({
             continue;
         }
 
-        const existingByPath = tasksByRealPath.get(validated.path);
-        const existingByName = seenRepoNames.get(validated.name);
-        const isDifferentPathCollision = existingByName && existingByName.task.path !== validated.path;
+        const normalizedTask = {
+            name: normalizeRepoName(validated.name, 'repoName'),
+            path: validated.path
+        };
+        if (isSymlink) {
+            symlinkCandidates.push(normalizedTask);
+        } else {
+            canonicalCandidates.push(normalizedTask);
+        }
+    }
 
+    const tasksByRealPath = new Map();
+    const seenRepoNames = new Map();
+
+    // Pass 1: Register all canonical non-symlink directories first.
+    for (const task of canonicalCandidates) {
+        const existingByPath = tasksByRealPath.get(task.path);
         if (existingByPath) {
-            if (!(existingByPath.isSymlink && !isSymlink)) {
-                console.warn(`⚠️  Skipping duplicate project alias ${validated.name}: same canonical path as ${existingByPath.task.name} (${validated.path})`);
-                continue;
-            }
-            if (isDifferentPathCollision) {
-                if (!existingByName.isSymlink) {
-                    throw new Error(`Repository name collision for "${validated.name}": distinct canonical paths ${existingByName.task.path} and ${validated.path}`);
-                }
-                console.warn(`⚠️  Skipping symlink alias ${existingByName.task.name} (${existingByName.task.path}) in favor of canonical directory ${validated.name} (${validated.path})`);
-                removeEntry(existingByName);
-            }
-            console.warn(`⚠️  Skipping symlink alias ${existingByPath.task.name} in favor of canonical directory ${validated.name} (${validated.path})`);
-            removeEntry(existingByPath);
-            setEntry({ task: validated, isSymlink: false });
+            console.warn(`⚠️  Skipping duplicate project alias ${task.name}: same canonical path as ${existingByPath.name} (${task.path})`);
             continue;
         }
-
-        if (isDifferentPathCollision) {
-            if (existingByName.isSymlink && !isSymlink) {
-                console.warn(`⚠️  Skipping symlink alias ${existingByName.task.name} (${existingByName.task.path}) in favor of canonical directory ${validated.name} (${validated.path})`);
-                removeEntry(existingByName);
-            } else if (!existingByName.isSymlink && isSymlink) {
-                console.warn(`⚠️  Skipping symlink alias ${validated.name} (${validated.path}) due to repository name collision with canonical directory ${existingByName.task.name} (${existingByName.task.path})`);
-                continue;
-            } else {
-                throw new Error(`Repository name collision for "${validated.name}": distinct canonical paths ${existingByName.task.path} and ${validated.path}`);
-            }
+        const existingByName = seenRepoNames.get(task.name);
+        if (existingByName && existingByName.path !== task.path) {
+            throw new Error(`Repository name collision for "${task.name}": distinct canonical paths ${existingByName.path} and ${task.path}`);
         }
-
-        setEntry({ task: validated, isSymlink });
+        const entry = { name: task.name, path: task.path, isSymlink: false };
+        tasksByRealPath.set(entry.path, entry);
+        seenRepoNames.set(entry.name, entry);
     }
-    return Array.from(tasksByRealPath.values(), (entry) => entry.task);
+
+    // Pass 2: Register non-conflicting symlink aliases.
+    for (const task of symlinkCandidates) {
+        const existingByName = seenRepoNames.get(task.name);
+        if (existingByName) {
+            if (existingByName.path === task.path) {
+                console.warn(`⚠️  Skipping duplicate project alias ${task.name}: same canonical path as ${existingByName.name} (${task.path})`);
+                continue;
+            }
+            if (!existingByName.isSymlink) {
+                console.warn(`⚠️  Skipping symlink alias ${task.name} (${task.path}) due to repository name collision with canonical directory ${existingByName.name} (${existingByName.path})`);
+                continue;
+            }
+            throw new Error(`Repository name collision for "${task.name}": distinct canonical paths ${existingByName.path} and ${task.path}`);
+        }
+        const existingByPath = tasksByRealPath.get(task.path);
+        if (existingByPath) {
+            console.warn(`⚠️  Skipping duplicate project alias ${task.name}: same canonical path as ${existingByPath.name} (${task.path})`);
+            continue;
+        }
+        const entry = { name: task.name, path: task.path, isSymlink: true };
+        tasksByRealPath.set(entry.path, entry);
+        seenRepoNames.set(entry.name, entry);
+    }
+
+    return Array.from(tasksByRealPath.values(), (entry) => ({ name: entry.name, path: entry.path }));
 }
 
 export function runSyncScriptStreaming(syncScript, targetPath, { spawnImpl, timeoutMs = 3600_000, env = process.env, repoName = null } = {}) {
     const args = [syncScript, targetPath];
     const childEnv = { ...env };
     if (repoName !== null && repoName !== undefined) {
-        const trimmedRepo = String(repoName).trim();
-        if (!trimmedRepo || trimmedRepo === '.' || trimmedRepo === '..' || !VALID_PROJECT_RE.test(trimmedRepo)) {
-            return Promise.reject(new Error(`Invalid repoName value "${trimmedRepo}": must match /^[a-zA-Z0-9._-]+$/ and not be "." or ".."`));
+        let trimmedRepo;
+        try {
+            trimmedRepo = normalizeRepoName(repoName, 'repoName');
+        } catch (err) {
+            return Promise.reject(err);
         }
         args.push(`--repo-name=${trimmedRepo}`);
         childEnv.REPO_NAME = trimmedRepo;
