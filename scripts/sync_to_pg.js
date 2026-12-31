@@ -22,7 +22,50 @@ import {
 import { extractSymbolsAndImports, extractCompactSymbolTokens, computeSymbolHash } from '../lib/ast-chunker.js';
 import { initKruschGitTreeSitter, extractHybridSymbolsAndImports } from '../lib/treesitter-chunker.js';
 import { resolveSummaryModel, resolveSystemOneConfig, extractCodeWindow, verifyTagCandidateWithSystemOne } from '../config/ollama.js';
-import { isHydraGitEnabled, syncFileAstToHydraDb } from '../lib/hydradb-bridge.js';
+import { isHydraGitEnabled, syncFileAstToHydraDb, formatHydraCodeDocId } from '../lib/hydradb-bridge.js';
+
+const VALID_REPO_NAME_RE = /^[a-zA-Z0-9._-]+$/;
+
+export function validateRepoName(rawName, source = 'repoName') {
+    const trimmed = String(rawName ?? '').trim();
+    if (!trimmed || trimmed === '.' || trimmed === '..' || !VALID_REPO_NAME_RE.test(trimmed)) {
+        throw new Error(`Invalid ${source} value "${trimmed}": must match /^[a-zA-Z0-9._-]+$/ and not be "." or ".."`);
+    }
+    return trimmed;
+}
+
+export function parseSyncToPgArgs(argv = process.argv.slice(2), env = process.env) {
+    if (argv.includes('--help') || argv.includes('-h')) {
+        return { help: true, rawDir: null, repoName: null };
+    }
+    let rawDir = null;
+    let repoNameOverride = null;
+    let sawRepoNameFlag = false;
+
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
+        if (arg === '--repo-name') {
+            sawRepoNameFlag = true;
+            const nextVal = argv[i + 1];
+            if (nextVal === undefined) {
+                throw new Error('Invalid --repo-name value "": must match /^[a-zA-Z0-9._-]+$/ and not be "." or ".."');
+            }
+            repoNameOverride = validateRepoName(nextVal, '--repo-name');
+            i++;
+        } else if (arg.startsWith('--repo-name=')) {
+            sawRepoNameFlag = true;
+            repoNameOverride = validateRepoName(arg.slice('--repo-name='.length), '--repo-name');
+        } else if (rawDir === null) {
+            rawDir = arg;
+        }
+    }
+
+    if (!sawRepoNameFlag && env?.REPO_NAME !== undefined && String(env.REPO_NAME) !== '') {
+        repoNameOverride = validateRepoName(env.REPO_NAME, 'REPO_NAME');
+    }
+
+    return { help: false, rawDir, repoName: repoNameOverride };
+}
 
 const EXCLUDED_DIRS = new Set(['.git', 'node_modules', 'dist', 'dist-ext', 'build', '__pycache__', '.ruff_cache', '.mypy_cache', 'data', 'tmp', '.gemini', '.credentials', '.secrets', '.venv', 'venv', 'bench_venv', 'mcp_env', '.vscode', 'nodes', 'sandbox', 'logs', 'sandbox-audits', 'scratch', 'mnt', '.agent', '.turbo', '.next', 'out', '.nyc_output', '.source', 'public', 'r', 'kaggle_games_our']);
 
@@ -182,22 +225,24 @@ export async function loadExistingSymbolEmbeddings(client, repoId, filePath) {
         `SELECT blob_id, symbol_hash, symbol_name, symbol_type, start_line, embedding::text AS embedding, embed_model
            FROM code_symbols
           WHERE repository_id = $1
-            AND file_path = $2
-            AND embedding IS NOT NULL`,
+            AND file_path = $2`,
         [repoId, filePath]
     );
     for (const row of (res?.rows || [])) {
-        if (!row || !row.embedding) continue;
-        const entry = { embedding: row.embedding, embed_model: row.embed_model ?? null };
-        if (row.symbol_hash) {
-            const hashKey = `${row.blob_id}\0${row.symbol_hash}`;
-            const nextCount = (byHashCount.get(hashKey) || 0) + 1;
+        if (!row) continue;
+        const hashKey = row.symbol_hash ? `${row.blob_id}\0${row.symbol_hash}` : null;
+        let nextCount = 0;
+        if (hashKey) {
+            nextCount = (byHashCount.get(hashKey) || 0) + 1;
             byHashCount.set(hashKey, nextCount);
-            if (nextCount === 1) {
-                byHash.set(hashKey, entry);
-            } else {
+            if (nextCount > 1) {
                 byHash.delete(hashKey);
             }
+        }
+        if (row.embedding == null || row.embedding === '') continue;
+        const entry = { embedding: row.embedding, embed_model: row.embed_model ?? null };
+        if (hashKey && nextCount === 1) {
+            byHash.set(hashKey, entry);
         }
         byIdentity.set(`${row.blob_id}\0${row.symbol_name}\0${row.symbol_type}\0${row.start_line}`, entry);
     }
@@ -225,19 +270,22 @@ export function resolvePreservedSymbolEmbedding(sha, sym, symHash, safeSymName, 
  * snapshot BEFORE the first staging snapshot is created.
  * Brand-new empty repos stay active_snapshot_id IS NULL until their first publish succeeds.
  */
-export async function seedLegacyBaselineSnapshotIfNeeded(poolImpl, repoId) {
-    const client = await poolImpl.connect();
+export async function seedLegacyBaselineSnapshotIfNeeded(poolImpl, repoId, { client: providedClient = null } = {}) {
+    const ownsClient = !providedClient;
+    const client = providedClient || await poolImpl.connect();
     let rollbackErr = null;
     try {
-        await client.query('BEGIN');
-        await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
+        if (ownsClient) {
+            await client.query('BEGIN');
+            await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
+        }
 
         const repoCheck = await client.query(
             `SELECT id FROM repositories WHERE id = $1 AND active_snapshot_id IS NULL FOR UPDATE`,
             [repoId]
         );
         if (!repoCheck?.rows?.length) {
-            await client.query('COMMIT');
+            if (ownsClient) await client.query('COMMIT');
             return null;
         }
 
@@ -246,7 +294,7 @@ export async function seedLegacyBaselineSnapshotIfNeeded(poolImpl, repoId) {
             [repoId]
         );
         if (existingSnap?.rows?.length) {
-            await client.query('COMMIT');
+            if (ownsClient) await client.query('COMMIT');
             return null;
         }
 
@@ -255,7 +303,7 @@ export async function seedLegacyBaselineSnapshotIfNeeded(poolImpl, repoId) {
             [repoId]
         );
         if (!legacyBlob?.rows?.length) {
-            await client.query('COMMIT');
+            if (ownsClient) await client.query('COMMIT');
             return null;
         }
 
@@ -321,18 +369,22 @@ export async function seedLegacyBaselineSnapshotIfNeeded(poolImpl, repoId) {
             [repoId, baselineSnapshotId]
         );
 
-        await client.query('COMMIT');
+        if (ownsClient) await client.query('COMMIT');
         return baselineSnapshotId;
     } catch (err) {
-        try {
-            await client.query('ROLLBACK');
-        } catch (rbErr) {
-            rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
-            console.error(`[sync_to_pg] Legacy baseline snapshot rollback failed for repo ${repoId}: ${rollbackErr.message}`);
+        if (ownsClient) {
+            try {
+                await client.query('ROLLBACK');
+            } catch (rbErr) {
+                rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+                console.error(`[sync_to_pg] Legacy baseline snapshot rollback failed for repo ${repoId}: ${rollbackErr.message}`);
+            }
         }
         throw err;
     } finally {
-        client.release(rollbackErr || undefined);
+        if (ownsClient) {
+            client.release(rollbackErr || undefined);
+        }
     }
 }
 
@@ -510,7 +562,8 @@ export async function populateSymbolsAndEdges(sha, repoId, buffer, relativePath,
                     symbolSpine,
                     symbols,
                     imports,
-                    hydraClient: options.hydraClient || null
+                    hydraClient: options.hydraClient || null,
+                    knownDocIds: options.knownDocIds || null
                 });
             } catch (hydraErr) {
                 console.warn(`[HydraDB] Non-fatal AST sync warning for ${relativePath}: ${hydraErr.message}`);
@@ -667,6 +720,7 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
                         repoName: resolvedRepoName,
                         summary: existingSummary || '',
                         hydraClient: options.hydraClient,
+                        knownDocIds: options.knownDocIds,
                         stageOnly: options.stageOnly,
                         stagedAst: options.stagedAst
                     });
@@ -738,6 +792,7 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
         repoName: resolvedRepoName,
         summary,
         hydraClient: options.hydraClient,
+        knownDocIds: options.knownDocIds,
         stageOnly: options.stageOnly,
         stagedAst: options.stagedAst
     });
@@ -1290,11 +1345,17 @@ export async function snapshotDirectory(targetDir, options = {}) {
         }
 
         // Run post-commit progress accounting and HydraDB sync AFTER releasing the DB client
+        const knownDocIds = new Set(
+            collector.files.map((f) => formatHydraCodeDocId(repoName, f.filePath))
+        );
         for (const entry of collector.stagedAst) {
             progress.symbols += entry.symbols ? entry.symbols.length : 0;
             progress.edges += entry.imports ? entry.imports.length : 0;
             if (isHydraGitEnabled({ hydraClient: entry.hydraClient, requireSyncFlag: !entry.hydraClient })) {
                 try {
+                    const entryKnownDocIds = entry.repoName === repoName
+                        ? knownDocIds
+                        : new Set(collector.files.map((f) => formatHydraCodeDocId(entry.repoName, f.filePath)));
                     await syncFileAstToHydraDb({
                         repoName: entry.repoName,
                         relativePath: entry.relativePath,
@@ -1303,7 +1364,8 @@ export async function snapshotDirectory(targetDir, options = {}) {
                         symbolSpine: entry.symbolSpine,
                         symbols: entry.symbols,
                         imports: entry.imports,
-                        hydraClient: entry.hydraClient
+                        hydraClient: entry.hydraClient,
+                        knownDocIds: entryKnownDocIds
                     });
                 } catch (hydraErr) {
                     console.warn(`[HydraDB] Non-fatal AST sync warning for ${entry.relativePath}: ${hydraErr.message}`);
@@ -1346,15 +1408,23 @@ export async function snapshotDirectory(targetDir, options = {}) {
 }
 
 async function main() {
-    const rawArg = process.argv[2];
-    if (rawArg === '--help' || rawArg === '-h') {
+    let parsedArgs;
+    try {
+        parsedArgs = parseSyncToPgArgs(process.argv.slice(2), process.env);
+    } catch (argErr) {
+        console.error(`❌ Error: ${argErr.message}`);
+        process.exit(1);
+    }
+    if (parsedArgs.help) {
         console.log(`
-Usage: node scripts/sync_to_pg.js [target_directory]
+Usage: node scripts/sync_to_pg.js [target_directory] [options]
 
 Options:
+  --repo-name=<name>   Explicit repository name (defaults to directory basename)
   --help, -h           Show this help message
 
 Environment Variables:
+  REPO_NAME            Explicit repository name (overridden by --repo-name)
   SKIP_LLM_SUMMARY     Set to 'true' to disable Ollama LLM summary generation
   REEMBED_STALE_MODEL  Set to 'true' to re-embed blobs whose embed_model differs from active model
   DATABASE_URL         PostgreSQL connection URL
@@ -1362,7 +1432,7 @@ Environment Variables:
         process.exit(0);
     }
 
-    const targetDir = rawArg ? path.resolve(rawArg) : process.cwd();
+    const targetDir = parsedArgs.rawDir ? path.resolve(parsedArgs.rawDir) : process.cwd();
     if (!fsSync.existsSync(targetDir)) {
         console.error(`❌ Error: Target directory does not exist: ${targetDir}`);
         process.exit(1);
@@ -1372,7 +1442,7 @@ Environment Variables:
         console.error(`❌ Error: Target path is not a directory: ${targetDir}`);
         process.exit(1);
     }
-    const repoName = path.basename(targetDir);
+    const repoName = parsedArgs.repoName || path.basename(targetDir);
     
     const progress = createSyncProgress();
     const tsReady = await initKruschGitTreeSitter();

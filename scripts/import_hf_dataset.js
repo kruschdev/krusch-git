@@ -209,12 +209,12 @@ export async function ensureDatasetPublishedSnapshot(
     }
 
     if (poolImpl) {
-        await seedLegacyFn(poolImpl, repoId);
         const client = await poolImpl.connect();
         let rollbackErr = null;
         try {
             await client.query('BEGIN');
             await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1::int)`, [repoId]);
+            await seedLegacyFn(poolImpl, repoId, { client });
             const repoRes = await client.query(
                 `SELECT active_snapshot_id FROM repositories WHERE id = $1 FOR UPDATE`,
                 [repoId]

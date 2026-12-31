@@ -181,7 +181,7 @@ export async function resolveProjectTasks({
         ...rootDirs.map(d => ({ name: d.name, path: d.path }))
     ];
 
-    const tasks = [];
+    const tasksByRealPath = new Map();
     for (const task of candidates) {
         let lst;
         try {
@@ -195,21 +195,44 @@ export async function resolveProjectTasks({
             continue;
         }
         if (!lst) continue;
+        const isSymlink = lst.isSymbolicLink();
         try {
             const validated = await validateProjectPathContainment(task, { homelabRoot, rootDirs });
-            tasks.push(validated);
+            const existing = tasksByRealPath.get(validated.path);
+            if (existing) {
+                if (existing.isSymlink && !isSymlink) {
+                    console.warn(`⚠️  Skipping symlink alias ${existing.task.name} in favor of canonical directory ${validated.name} (${validated.path})`);
+                    tasksByRealPath.set(validated.path, { task: validated, isSymlink: false });
+                } else {
+                    console.warn(`⚠️  Skipping duplicate project alias ${validated.name}: same canonical path as ${existing.task.name} (${validated.path})`);
+                }
+                continue;
+            }
+            tasksByRealPath.set(validated.path, { task: validated, isSymlink });
         } catch (err) {
             console.warn(`⚠️  Skipping unsafe project path ${task.name}: ${err.message}`);
         }
     }
-    return tasks;
+    return Array.from(tasksByRealPath.values(), (entry) => entry.task);
 }
 
-export function runSyncScriptStreaming(syncScript, targetPath, { spawnImpl, timeoutMs = 3600_000, env = process.env } = {}) {
+export function runSyncScriptStreaming(syncScript, targetPath, { spawnImpl, timeoutMs = 3600_000, env = process.env, repoName = null } = {}) {
+    const args = [syncScript, targetPath];
+    const childEnv = { ...env };
+    if (repoName !== null && repoName !== undefined) {
+        const trimmedRepo = String(repoName).trim();
+        if (!trimmedRepo || trimmedRepo === '.' || trimmedRepo === '..' || !VALID_PROJECT_RE.test(trimmedRepo)) {
+            return Promise.reject(new Error(`Invalid repoName value "${trimmedRepo}": must match /^[a-zA-Z0-9._-]+$/ and not be "." or ".."`));
+        }
+        args.push(`--repo-name=${trimmedRepo}`);
+        childEnv.REPO_NAME = trimmedRepo;
+    } else {
+        delete childEnv.REPO_NAME;
+    }
     return new Promise((resolve, reject) => {
-        const child = spawnImpl(process.execPath, [syncScript, targetPath], {
+        const child = spawnImpl(process.execPath, args, {
             stdio: 'inherit',
-            env: { ...env }
+            env: childEnv
         });
         let timedOut = false;
         let killTimer = null;
@@ -293,7 +316,8 @@ Environment Variables:
                     await runSyncScriptStreaming(syncScript, task.path, {
                         spawnImpl: spawn,
                         timeoutMs: 3600_000,
-                        env: process.env
+                        env: process.env,
+                        repoName: task.name
                     });
                     results.success++;
                 } catch (err) {

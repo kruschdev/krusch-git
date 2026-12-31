@@ -18,7 +18,9 @@ import {
     resolvePreservedSymbolEmbedding,
     insertBlob,
     generateInlineSummary,
-    snapshotDirectory
+    snapshotDirectory,
+    validateRepoName,
+    parseSyncToPgArgs
 } from '../scripts/sync_to_pg.js';
 import {
     populateSymbolsAndEdges as importPopulateSymbolsAndEdges,
@@ -987,35 +989,38 @@ test('R02 #4: HF checkpoint never advances past an earlier failed batch when a l
 test('R02 #5: ensureDatasetPublishedSnapshot seeds legacy baseline before activating and serializes under repo publish advisory lock', async () => {
     const events = [];
     let activeSnapId = null;
+    let passedClient = null;
+    const clientObj = {
+        async query(sql, params) {
+            events.push(sql.replace(/\s+/g, ' ').trim());
+            if (/SELECT active_snapshot_id FROM repositories/i.test(sql)) {
+                return { rows: [{ active_snapshot_id: activeSnapId }] };
+            }
+            if (/INSERT INTO repo_snapshots/i.test(sql)) {
+                return { rows: [{ id: 555 }] };
+            }
+            if (/UPDATE repositories/i.test(sql)) {
+                activeSnapId = params[1];
+                return { rows: [{ active_snapshot_id: activeSnapId }] };
+            }
+            return { rows: [] };
+        },
+        release() {}
+    };
     const poolImpl = {
         async connect() {
-            return {
-                async query(sql, params) {
-                    events.push(sql.replace(/\s+/g, ' ').trim());
-                    if (/SELECT active_snapshot_id FROM repositories/i.test(sql)) {
-                        return { rows: [{ active_snapshot_id: activeSnapId }] };
-                    }
-                    if (/INSERT INTO repo_snapshots/i.test(sql)) {
-                        return { rows: [{ id: 555 }] };
-                    }
-                    if (/UPDATE repositories/i.test(sql)) {
-                        activeSnapId = params[1];
-                        return { rows: [{ active_snapshot_id: activeSnapId }] };
-                    }
-                    return { rows: [] };
-                },
-                release() {}
-            };
+            return clientObj;
         }
     };
 
-    // Legacy dataset repo: seedLegacyFn populates active_snapshot_id=42 before snapshot creation
+    // Legacy dataset repo: seedLegacyFn runs inside BEGIN + advisory lock BEFORE reading active_snapshot_id / COMMIT
     const legacyRes = await ensureDatasetPublishedSnapshot(
         async () => ({ rows: [{ tbl: 'repo_files' }] }),
         7,
         {
             poolImpl,
-            seedLegacyFn: async () => {
+            seedLegacyFn: async (_pool, _repoId, opts) => {
+                passedClient = opts?.client ?? null;
                 events.push('SEED_LEGACY_BASELINE');
                 activeSnapId = 42;
                 return 42;
@@ -1023,11 +1028,16 @@ test('R02 #5: ensureDatasetPublishedSnapshot seeds legacy baseline before activa
         }
     );
     assert.deepEqual(legacyRes, { hasRepoFiles: true, snapshotId: 42 });
-    assert.equal(events[0], 'SEED_LEGACY_BASELINE');
-    assert.ok(events.some((e) => /pg_advisory_xact_lock\(hashtext\('krusch_git_repo_publish'\), \$1::int\)/i.test(e)));
+    assert.equal(passedClient, clientObj, 'seedLegacyFn must receive the locked outer client');
+    const beginIdx = events.findIndex((e) => e === 'BEGIN');
+    const lockIdx = events.findIndex((e) => /pg_advisory_xact_lock\(hashtext\('krusch_git_repo_publish'\), \$1::int\)/i.test(e));
+    const seedIdx = events.indexOf('SEED_LEGACY_BASELINE');
+    const readActiveIdx = events.findIndex((e) => /SELECT active_snapshot_id FROM repositories/i.test(e));
+    const commitIdx = events.findIndex((e) => e === 'COMMIT');
+    assert.ok(beginIdx >= 0 && lockIdx > beginIdx && seedIdx > lockIdx && readActiveIdx > seedIdx && commitIdx > readActiveIdx, `Unexpected event order: ${JSON.stringify(events)}`);
     assert.ok(!events.some((e) => /INSERT INTO repo_snapshots/i.test(e)), 'Seeded legacy snapshot must be reused');
 
-    // Empty new repo: no legacy snapshot -> creates published snapshot under lock
+    // Empty new repo: no legacy snapshot -> creates published snapshot under same single lock
     activeSnapId = null;
     events.length = 0;
     const newRes = await ensureDatasetPublishedSnapshot(
@@ -1042,8 +1052,12 @@ test('R02 #5: ensureDatasetPublishedSnapshot seeds legacy baseline before activa
         }
     );
     assert.deepEqual(newRes, { hasRepoFiles: true, snapshotId: 555 });
-    assert.equal(events[0], 'SEED_LEGACY_CHECK');
-    assert.ok(events.some((e) => /INSERT INTO repo_snapshots/i.test(e)));
+    const newBeginIdx = events.findIndex((e) => e === 'BEGIN');
+    const newLockIdx = events.findIndex((e) => /pg_advisory_xact_lock/i.test(e));
+    const newSeedIdx = events.indexOf('SEED_LEGACY_CHECK');
+    const newInsertIdx = events.findIndex((e) => /INSERT INTO repo_snapshots/i.test(e));
+    const newCommitIdx = events.findIndex((e) => e === 'COMMIT');
+    assert.ok(newBeginIdx >= 0 && newLockIdx > newBeginIdx && newSeedIdx > newLockIdx && newInsertIdx > newSeedIdx && newCommitIdx > newInsertIdx, `Unexpected event order: ${JSON.stringify(events)}`);
 });
 
 test('R02 #6: import_github upsertGitBlobRow materializes raced pointer rows without clobbering existing metadata', async () => {
@@ -1264,5 +1278,300 @@ test('R02 #10: scaffold_nesting_dolls creates missing sibling workflow files eve
         assert.ok(!src.includes('isAlreadyUpdated'), 'Project-wide isAlreadyUpdated early return must be removed');
     } finally {
         await fs.rm(tmpProj, { recursive: true, force: true });
+    }
+});
+
+// ── Round 3 P0/P1 Regression Tests ─────────────────────────────────────────────
+
+test('R03 #1: in-root symlink projects/sdk -> projects/app/lib preserves repo name sdk, deduplicates canonical paths, and validates --repo-name / REPO_NAME', async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r03-symlink-'));
+    const homelabRoot = path.join(tmpBase, 'projects');
+    const appDir = path.join(homelabRoot, 'app');
+    const appLibDir = path.join(appDir, 'lib');
+    const sdkLink = path.join(homelabRoot, 'sdk');
+    const appAliasEarly = path.join(homelabRoot, 'a-app-alias');
+    const appAliasLate = path.join(homelabRoot, 'z-app-alias');
+    try {
+        await fs.mkdir(appLibDir, { recursive: true });
+        await fs.symlink(appLibDir, sdkLink);
+        await fs.symlink(appDir, appAliasEarly);
+        await fs.symlink(appDir, appAliasLate);
+
+        // Explicit --project=sdk keeps name 'sdk' even though realpath ends in '/lib'
+        const explicitSdk = await resolveProjectTasks({
+            singleProject: 'sdk',
+            homelabRoot,
+            rootDirs: [],
+            canonicalProjects: []
+        });
+        assert.equal(explicitSdk.length, 1);
+        assert.equal(explicitSdk[0].name, 'sdk');
+        assert.equal(explicitSdk[0].path, await fs.realpath(appLibDir));
+
+        // Auto-discovery keeps 'app' (preferring real directory over both earlier & later aliases) and keeps 'sdk' (distinct realpath)
+        const discovered = await resolveProjectTasks({
+            singleProject: null,
+            homelabRoot,
+            rootDirs: [],
+            canonicalProjects: []
+        });
+        assert.deepEqual(discovered.map((t) => t.name).sort(), ['app', 'sdk']);
+
+        // runSyncScriptStreaming passes explicit --repo-name and REPO_NAME env
+        let spawnCall = null;
+        await runSyncScriptStreaming('/tmp/sync_to_pg.js', explicitSdk[0].path, {
+            repoName: 'sdk',
+            env: { REPO_NAME: 'wrong-ambient' },
+            spawnImpl: makeFakeSpawn(({ cmd, args, opts, child }) => {
+                spawnCall = { cmd, args, opts };
+                child.emit('close', 0, null);
+            })
+        });
+        assert.equal(spawnCall.args[1], explicitSdk[0].path);
+        assert.equal(spawnCall.args[2], '--repo-name=sdk');
+        assert.equal(spawnCall.opts.env.REPO_NAME, 'sdk');
+
+        // Unset repoName clears ambient REPO_NAME
+        let cleanCall = null;
+        await runSyncScriptStreaming('/tmp/sync_to_pg.js', '/tmp/proj', {
+            env: { REPO_NAME: 'ambient-override' },
+            spawnImpl: makeFakeSpawn(({ args, opts, child }) => {
+                cleanCall = { args, opts };
+                child.emit('close', 0, null);
+            })
+        });
+        assert.equal(cleanCall.args.length, 2);
+        assert.equal(cleanCall.opts.env.REPO_NAME, undefined);
+
+        // Reject invalid repoName in runSyncScriptStreaming
+        await assert.rejects(
+            () => runSyncScriptStreaming('/tmp/sync_to_pg.js', '/tmp/proj', { repoName: '../bad', spawnImpl: makeFakeSpawn(() => {}) }),
+            /Invalid repoName/
+        );
+
+        // sync_to_pg CLI arg / env validation
+        assert.deepEqual(parseSyncToPgArgs(['/tmp/app/lib', '--repo-name=sdk'], {}), { help: false, rawDir: '/tmp/app/lib', repoName: 'sdk' });
+        assert.deepEqual(parseSyncToPgArgs(['--repo-name', 'sdk', '/tmp/app/lib'], {}), { help: false, rawDir: '/tmp/app/lib', repoName: 'sdk' });
+        assert.deepEqual(parseSyncToPgArgs(['/tmp/app/lib'], { REPO_NAME: 'sdk' }), { help: false, rawDir: '/tmp/app/lib', repoName: 'sdk' });
+        assert.equal(validateRepoName('my_repo.v2-beta'), 'my_repo.v2-beta');
+        for (const bad of ['', ' ', '.', '..', '../evil', 'a/b', 'a\\b']) {
+            assert.throws(() => validateRepoName(bad), /Invalid repoName/);
+            assert.throws(() => parseSyncToPgArgs(['/tmp/app', `--repo-name=${bad}`], {}), /Invalid --repo-name/);
+        }
+        assert.throws(() => parseSyncToPgArgs(['/tmp/app', '--repo-name'], {}), /Invalid --repo-name/);
+        assert.throws(() => parseSyncToPgArgs(['/tmp/app'], { REPO_NAME: '../bad' }), /Invalid REPO_NAME/);
+    } finally {
+        await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+});
+
+test('R03 #2: partially embedded duplicate hashes count null rows and never transfer embeddings between symbols', async () => {
+    const sha = 'e'.repeat(40);
+    for (const rows of [
+        // Order A: embedded row first, null-embedding duplicate second
+        [
+            { blob_id: sha, symbol_hash: 'partial-dup', symbol_name: 'embeddedFn', symbol_type: 'function', start_line: 1, embedding: '[1,0]', embed_model: 'm1' },
+            { blob_id: sha, symbol_hash: 'partial-dup', symbol_name: 'unembeddedFn', symbol_type: 'function', start_line: 20, embedding: null, embed_model: null }
+        ],
+        // Order B: null-embedding duplicate first, embedded row second
+        [
+            { blob_id: sha, symbol_hash: 'partial-dup', symbol_name: 'unembeddedFn', symbol_type: 'function', start_line: 20, embedding: null, embed_model: null },
+            { blob_id: sha, symbol_hash: 'partial-dup', symbol_name: 'embeddedFn', symbol_type: 'function', start_line: 1, embedding: '[1,0]', embed_model: 'm1' }
+        ]
+    ]) {
+        let capturedSql = '';
+        const mockClient = {
+            async query(sql) {
+                capturedSql = sql;
+                return { rows };
+            }
+        };
+        const preserved = await loadExistingSymbolEmbeddings(mockClient, 1, 'src/partial.js');
+        assert.ok(!/embedding\s+IS\s+NOT\s+NULL/i.test(capturedSql), 'Query must include null-embedding rows to count hash collisions');
+        assert.equal(preserved.byHashCount.get(`${sha}\0partial-dup`), 2);
+        assert.equal(preserved.byHash.has(`${sha}\0partial-dup`), false, 'Colliding hash must be removed from byHash');
+
+        // Exact identity of embedded row is still preserved
+        assert.deepEqual(
+            resolvePreservedSymbolEmbedding(sha, { type: 'function', startLine: 1 }, 'partial-dup', 'embeddedFn', preserved),
+            { embedding: '[1,0]', embed_model: 'm1' }
+        );
+        // Unembedded duplicate (same or shifted line) MUST NOT steal embeddedFn's embedding
+        assert.equal(
+            resolvePreservedSymbolEmbedding(sha, { type: 'function', startLine: 20 }, 'partial-dup', 'unembeddedFn', preserved),
+            null
+        );
+        assert.equal(
+            resolvePreservedSymbolEmbedding(sha, { type: 'function', startLine: 25 }, 'partial-dup', 'unembeddedFn', preserved),
+            null
+        );
+    }
+});
+
+test('R03 #3: buildHomelabTagQuery applies LIMIT over distinct blob IDs before joining all eligible active memberships', () => {
+    const qAllLimit = buildHomelabTagQuery({ repoFilter: null, limit: 1, useRepoFiles: true });
+    assert.match(qAllLimit.queryText, /WITH\s+latest_blobs\s+AS/i);
+    assert.match(qAllLimit.queryText, /eligible_blobs\s+AS/i);
+    assert.match(qAllLimit.queryText, /selected_blobs\s+AS\s*\(\s*SELECT\s+b\.id,[\s\S]*GROUP\s+BY\s+b\.id[\s\S]*LIMIT\s+\$3/i);
+    assert.match(qAllLimit.queryText, /FROM\s+eligible_blobs\s+b\s+JOIN\s+selected_blobs\s+sb\s+ON\s+sb\.id\s*=\s*b\.id/i);
+    assert.doesNotMatch(qAllLimit.queryText, /JOIN\s+selected_blobs\s+sb[\s\S]*\bLIMIT\b/i, 'Outer join must NOT apply LIMIT after expanding shared memberships');
+    assert.equal(qAllLimit.params[2], 1);
+
+    const qAllLegacy = buildHomelabTagQuery({ repoFilter: null, limit: 1, useRepoFiles: false });
+    assert.match(qAllLegacy.queryText, /selected_blobs\s+AS/i);
+    assert.match(qAllLegacy.queryText, /GROUP\s+BY\s+b\.id/i);
+
+    const qRepoLimit = buildHomelabTagQuery({ repoFilter: 'krusch-git', limit: 2, useRepoFiles: true });
+    assert.match(qRepoLimit.queryText, /selected_blobs\s+AS[\s\S]*GROUP\s+BY\s+b\.id[\s\S]*LIMIT\s+\$2/i);
+    assert.deepEqual(qRepoLimit.params, ['krusch-git', 2]);
+});
+
+test('R03 #4: ensureDatasetPublishedSnapshot holds one continuous advisory lock across real seedLegacyBaselineSnapshotIfNeeded and activation', async () => {
+    const events = [];
+    let connectCount = 0;
+    let releaseCount = 0;
+    let activeSnapId = null;
+    const client = {
+        async query(sql, params) {
+            const norm = sql.replace(/\s+/g, ' ').trim();
+            events.push(norm);
+            if (/FROM repositories WHERE id = \$1 AND active_snapshot_id IS NULL/i.test(norm)) {
+                return { rows: activeSnapId === null ? [{ id: params[0] }] : [] };
+            }
+            if (/FROM repo_snapshots WHERE repository_id = \$1/i.test(norm)) {
+                return { rows: [] };
+            }
+            if (/FROM blobs WHERE repository_id = \$1 AND file_path IS NOT NULL/i.test(norm)) {
+                return { rows: [{ '?column?': 1 }] };
+            }
+            if (/INSERT INTO repo_snapshots[\s\S]*SELECT/i.test(norm)) {
+                return { rows: [] };
+            }
+            if (/INSERT INTO repo_snapshots[\s\S]*VALUES/i.test(norm)) {
+                return { rows: [{ id: 321 }] };
+            }
+            if (/UPDATE repositories SET active_snapshot_id = \$2/i.test(norm)) {
+                activeSnapId = params[1];
+                return { rows: [{ active_snapshot_id: activeSnapId }] };
+            }
+            if (/SELECT active_snapshot_id FROM repositories WHERE id = \$1 FOR UPDATE/i.test(norm)) {
+                return { rows: [{ active_snapshot_id: activeSnapId }] };
+            }
+            return { rows: [], rowCount: 1 };
+        },
+        release() {
+            releaseCount++;
+        }
+    };
+    const poolImpl = {
+        async connect() {
+            connectCount++;
+            return client;
+        }
+    };
+
+    const res = await ensureDatasetPublishedSnapshot(
+        async () => ({ rows: [{ tbl: 'repo_files' }] }),
+        19,
+        { poolImpl, seedLegacyFn: seedLegacyBaselineSnapshotIfNeeded }
+    );
+    assert.deepEqual(res, { hasRepoFiles: true, snapshotId: 321 });
+    assert.equal(connectCount, 1, 'Must acquire exactly one DB client');
+    assert.equal(releaseCount, 1, 'Must release the DB client exactly once');
+    assert.equal(events.filter((e) => e === 'BEGIN').length, 1, 'Must execute exactly one BEGIN');
+    assert.equal(events.filter((e) => /pg_advisory_xact_lock/i.test(e)).length, 1, 'Must acquire advisory lock exactly once');
+    assert.equal(events.filter((e) => e === 'COMMIT').length, 1, 'Must execute exactly one COMMIT');
+    const lockIdx = events.findIndex((e) => /pg_advisory_xact_lock/i.test(e));
+    const seedInsertIdx = events.findIndex((e) => /INSERT INTO repo_snapshots[\s\S]*VALUES/i.test(e));
+    const readActiveIdx = events.findIndex((e) => /SELECT active_snapshot_id FROM repositories WHERE id = \$1 FOR UPDATE/i.test(e));
+    const commitIdx = events.findIndex((e) => e === 'COMMIT');
+    assert.ok(lockIdx < seedInsertIdx && seedInsertIdx < readActiveIdx && readActiveIdx < commitIdx);
+});
+
+test('R03 #5: snapshotDirectory and populateSymbolsAndEdges pass knownDocIds to syncFileAstToHydraDb so relative imports resolve to real doc IDs', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r03-hydra-'));
+    try {
+        await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+        await fs.writeFile(path.join(tmpDir, 'src/index.ts'), 'import { foo } from "./foo";\nexport const run = () => foo();\n');
+        await fs.writeFile(path.join(tmpDir, 'src/foo.ts'), 'export function foo() { return 1; }\n');
+
+        const ingestedItems = [];
+        const hydraClient = {
+            isConfigured: () => true,
+            async ingestAppKnowledge(items) {
+                ingestedItems.push(...items);
+                return { ok: true };
+            }
+        };
+        const queryFn = async (sql) => {
+            if (/INSERT INTO repositories/i.test(sql)) return { rows: [{ id: 5 }] };
+            if (/INSERT INTO repo_snapshots/i.test(sql)) return { rows: [{ id: 50 }] };
+            if (/UPDATE repo_snapshots/i.test(sql)) return { rows: [{ id: 50 }] };
+            if (/SELECT id, embedding/i.test(sql)) return { rows: [] };
+            return { rows: [], rowCount: 1 };
+        };
+        const poolImpl = {
+            async connect() {
+                return {
+                    async query(sql, params) {
+                        if (/FROM repositories WHERE id = \$1 AND active_snapshot_id IS NULL/i.test(sql)) return { rows: [] };
+                        if (/SELECT 1 FROM repo_snapshots WHERE id = \$1/i.test(sql)) return { rows: [{ '?column?': 1 }] };
+                        if (/SELECT commit_id FROM branches/i.test(sql)) return { rows: [] };
+                        if (/UPDATE repo_snapshots/i.test(sql)) return { rows: [{ id: params[0] }] };
+                        return { rows: [], rowCount: 1 };
+                    },
+                    release() {}
+                };
+            }
+        };
+
+        await snapshotDirectory(tmpDir, {
+            repoName: 'demo',
+            queryFn,
+            poolImpl,
+            hydraClient,
+            embedCentroidFn: async () => [0.1, 0.2],
+            embedSymbols: false,
+            extractFn: (_text, relPath) => (
+                relPath === 'src/index.ts'
+                    ? { symbols: [{ name: 'run', type: 'function', startLine: 1, endLine: 2, signature: 'run()', content: 'run' }], imports: [{ targetPath: './foo', relation: 'IMPORTS', symbols: 'foo' }] }
+                    : { symbols: [{ name: 'foo', type: 'function', startLine: 1, endLine: 1, signature: 'foo()', content: 'foo' }], imports: [] }
+            )
+        });
+
+        const indexDoc = ingestedItems.find((item) => item.id === 'demo::src/index.ts');
+        assert.ok(indexDoc, 'Expected HydraDB doc for demo::src/index.ts');
+        assert.deepEqual(
+            indexDoc.relations?.ids,
+            ['demo::src/foo.ts'],
+            'Relative import ./foo must resolve against knownDocIds to demo::src/foo.ts instead of dangling demo::src/foo'
+        );
+
+        // Also verify direct populateSymbolsAndEdges forwards options.knownDocIds
+        const directItems = [];
+        await syncPopulateSymbolsAndEdges(
+            'f'.repeat(40),
+            5,
+            Buffer.from('import { foo } from "./foo";\n'),
+            'src/index.ts',
+            '.ts',
+            {
+                repoName: 'demo',
+                poolImpl,
+                embedSymbols: false,
+                knownDocIds: new Set(['demo::src/index.ts', 'demo::src/foo.ts']),
+                hydraClient: {
+                    isConfigured: () => true,
+                    async ingestAppKnowledge(items) {
+                        directItems.push(...items);
+                        return { ok: true };
+                    }
+                },
+                extractFn: () => ({ symbols: [], imports: [{ targetPath: './foo', relation: 'IMPORTS', symbols: 'foo' }] })
+            }
+        );
+        assert.deepEqual(directItems[0]?.relations?.ids, ['demo::src/foo.ts']);
+    } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
     }
 });

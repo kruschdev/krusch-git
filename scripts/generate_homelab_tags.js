@@ -101,16 +101,21 @@ export function buildHomelabTagQuery({ repoFilter = null, limit = null, useRepoF
     const params = [];
     let repoClause = '';
     let orderClause = '';
+    let priorityRankExpr = '0';
+    let rowPriorityOrder = 'b.size ASC, b.repo_name ASC, b.file_path ASC';
 
     if (repoFilter) {
         params.push(repoFilter);
         repoClause = ` AND r.name = $${params.length}`;
-        orderClause = `ORDER BY b.size ASC`;
+        orderClause = `ORDER BY b.size ASC, b.id ASC, b.repo_name ASC, b.file_path ASC`;
     } else {
         params.push(EXCLUDED_ALL_REPOS);
         repoClause = ` AND r.name != ALL($${params.length})`;
         params.push(CORE_PRIORITY_REPOS);
-        orderClause = `ORDER BY CASE WHEN b.repo_name = ANY($${params.length}) THEN 0 ELSE 1 END, b.size ASC`;
+        const priorityIdx = params.length;
+        priorityRankExpr = `MIN(CASE WHEN b.repo_name = ANY($${priorityIdx}) THEN 0 ELSE 1 END)`;
+        rowPriorityOrder = `CASE WHEN b.repo_name = ANY($${priorityIdx}) THEN 0 ELSE 1 END, b.size ASC, b.repo_name ASC, b.file_path ASC`;
+        orderClause = `ORDER BY ${rowPriorityOrder}, b.id ASC`;
     }
 
     const latestCteBody = useRepoFiles
@@ -158,27 +163,63 @@ export function buildHomelabTagQuery({ repoFilter = null, limit = null, useRepoF
             ORDER BY b.repository_id, b.file_path, COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST, b.id DESC
         `;
 
-    let queryText = `
+    const parsedLimit = Number(limit);
+    const hasLimit = Number.isInteger(parsedLimit) && parsedLimit > 0;
+    let queryText;
+    if (hasLimit) {
+        params.push(parsedLimit);
+        const limitIdx = params.length;
+        queryText = `
         WITH latest_blobs AS (
             ${latestCteBody}
+        ),
+        eligible_blobs AS (
+            SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.repo_name
+            FROM latest_blobs b
+            WHERE b.size >= 40
+              AND b.size < 50000
+              AND (
+                b.summary IS NULL
+                OR b.summary LIKE E'%\\n%'
+                OR b.summary ~ '^(#!/|import |export |const |let |var |function |class |from |def |//|/\\*|#|\\{|\\[)'
+                OR b.summary !~ ' \\[[a-z0-9_.+-]+(,\\s*[a-z0-9_.+-]+)*\\]$'
+            )
+        ),
+        selected_blobs AS (
+            SELECT b.id,
+                   ${priorityRankExpr} AS priority_rank,
+                   MIN(b.size) AS sort_size
+            FROM eligible_blobs b
+            GROUP BY b.id
+            ORDER BY priority_rank ASC, sort_size ASC, b.id ASC
+            LIMIT $${limitIdx}
         )
         SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.repo_name
-        FROM latest_blobs b
-        WHERE b.size >= 40
-          AND b.size < 50000
-          AND (
-            b.summary IS NULL
-            OR b.summary LIKE E'%\\n%'
-            OR b.summary ~ '^(#!/|import |export |const |let |var |function |class |from |def |//|/\\*|#|\\{|\\[)'
-            OR b.summary !~ ' \\[[a-z0-9_.+-]+(,\\s*[a-z0-9_.+-]+)*\\]$'
+        FROM eligible_blobs b
+        JOIN selected_blobs sb ON sb.id = b.id
+        ORDER BY sb.priority_rank ASC, sb.sort_size ASC, b.id ASC, ${rowPriorityOrder}
+    `;
+    } else {
+        queryText = `
+        WITH latest_blobs AS (
+            ${latestCteBody}
+        ),
+        eligible_blobs AS (
+            SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.repo_name
+            FROM latest_blobs b
+            WHERE b.size >= 40
+              AND b.size < 50000
+              AND (
+                b.summary IS NULL
+                OR b.summary LIKE E'%\\n%'
+                OR b.summary ~ '^(#!/|import |export |const |let |var |function |class |from |def |//|/\\*|#|\\{|\\[)'
+                OR b.summary !~ ' \\[[a-z0-9_.+-]+(,\\s*[a-z0-9_.+-]+)*\\]$'
+            )
         )
+        SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.repo_name
+        FROM eligible_blobs b
         ${orderClause}
     `;
-
-    const parsedLimit = Number(limit);
-    if (Number.isInteger(parsedLimit) && parsedLimit > 0) {
-        params.push(parsedLimit);
-        queryText += ` LIMIT $${params.length}`;
     }
 
     return { queryText, params };
