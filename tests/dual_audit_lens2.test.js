@@ -37,6 +37,7 @@ import {
     generateVerifiedTags
 } from '../config/ollama.js';
 import { createMockDbPool } from '../db/db-mock.js';
+import { createBackendSelector } from '../db/pool.js';
 import { gcUnreferencedObjects, deleteRepositorySafely } from '../db/repository-service.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -628,4 +629,513 @@ test('L2-09: treesitter-chunker skips regex literals cleanly and handles optiona
 
     const ready = await initKruschGitTreeSitter({ wasmDir: '/nonexistent/path/for/test' });
     assert.equal(typeof ready, 'boolean');
+});
+
+test('R2-01: llm-queue re-queues retries with priority and keeps active count exact under concurrencyPerNode saturation', async () => {
+    const pq = new PriorityQueue({
+        endpoints: ['http://n1:11434', 'http://n2:11434'],
+        concurrencyPerNode: 1
+    });
+
+    const events = [];
+    let releaseN2;
+    let n2BlockedPromise = new Promise((r) => { releaseN2 = r; });
+
+    // Occupy n2 with a slow blocker task
+    let n1StartedFirst = false;
+    const tCrit = pq.enqueue(async (ep) => {
+        events.push(`crit:start:${ep}:active=${pq.active}`);
+        if (ep === 'http://n1:11434') {
+            n1StartedFirst = true;
+            // Let n2 blocker start before failing n1
+            await new Promise((r) => setTimeout(r, 20));
+            throw new Error('n1 failed');
+        }
+        return `crit-ok@${ep}`;
+    }, 0 /* CRITICAL */);
+
+    const tBlocker = pq.enqueue(async (ep) => {
+        events.push(`blocker:start:${ep}:active=${pq.active}`);
+        await n2BlockedPromise;
+        return `blocker-ok@${ep}`;
+    }, 2 /* MEDIUM */);
+
+    // Wait briefly so tCrit has failed on n1 and is re-queued waiting for n2
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(n1StartedFirst, true);
+    // CRITICAL retry must NOT hold active++ while waiting for n2
+    assert.equal(pq.active, 1);
+
+    // Queue a LOW waiter behind the CRITICAL retry
+    const tLow = pq.enqueue(async (ep) => {
+        events.push(`low:start:${ep}:active=${pq.active}`);
+        return `low-ok@${ep}`;
+    }, 3 /* LOW */);
+
+    // Wait for tLow to pick up free n1 if it does, then release n2
+    releaseN2();
+    const [critRes, blockerRes, lowRes] = await Promise.all([tCrit, tBlocker, tLow]);
+    assert.equal(critRes, 'crit-ok@http://n2:11434');
+    assert.equal(blockerRes, 'blocker-ok@http://n2:11434');
+    assert.equal(typeof lowRes, 'string');
+    assert.equal(pq.active, 0);
+    assert.equal(pq.queue.length, 0);
+
+    // Also verify CRITICAL retry beats an already-queued LOW task when n2 frees up (single-capacity pool with 2 nodes, concurrency=1)
+    const pq2 = new PriorityQueue({
+        endpoints: ['http://a:11434', 'http://b:11434'],
+        concurrencyPerNode: 1,
+        concurrency: 2
+    });
+    const order = [];
+    let releaseB;
+    const bGate = new Promise((r) => { releaseB = r; });
+
+    const p1 = pq2.enqueue(async (ep) => {
+        if (ep === 'http://a:11434') {
+            await new Promise((r) => setTimeout(r, 15));
+            throw new Error('a down');
+        }
+        order.push('crit-retry');
+        return 'crit';
+    }, 0 /* CRITICAL */);
+    const p2 = pq2.enqueue(async (ep) => {
+        await bGate;
+        order.push('b-blocker');
+        return 'b';
+    }, 2 /* MEDIUM */);
+
+    await new Promise((r) => setTimeout(r, 35));
+    // Fill a with a LOW waiter that will NOT block b, plus add a LOW task that wants b too
+    const p3 = pq2.enqueue(async (ep) => {
+        await new Promise((r) => setTimeout(r, 25));
+        return `a-busy@${ep}`;
+    }, 3 /* LOW */);
+    const p4 = pq2.enqueue(async (ep) => {
+        order.push(`low-after:${ep}`);
+        return `low@${ep}`;
+    }, 3 /* LOW */);
+
+    releaseB();
+    await Promise.all([p1, p2, p3, p4]);
+    const critIdx = order.indexOf('crit-retry');
+    const lowBIdx = order.indexOf('low-after:http://b:11434');
+    assert.ok(critIdx !== -1);
+    if (lowBIdx !== -1) {
+        assert.ok(critIdx < lowBIdx, `Expected CRITICAL retry before LOW waiter on b: ${order.join(', ')}`);
+    }
+    assert.equal(pq2.active, 0);
+});
+
+test('R2-02: db/pool.js backend selector serializes concurrent startup and never switches real -> mock', async () => {
+    let realQueryCalls = 0;
+    let mockQueryCalls = 0;
+    let releaseFirst;
+    const firstGate = new Promise((r) => { releaseFirst = r; });
+
+    const selector = createBackendSelector({
+        allowMockFallback: true,
+        startWithMock: false,
+        warn() {},
+        rawPool: {
+            async query(sql) {
+                realQueryCalls++;
+                if (realQueryCalls === 1) {
+                    await firstGate;
+                    return { rows: [{ ok: 1 }], rowCount: 1 };
+                }
+                if (sql === 'FAIL_CONN') {
+                    const err = new Error('connect ECONNREFUSED');
+                    err.code = 'ECONNREFUSED';
+                    throw err;
+                }
+                return { rows: [{ ok: realQueryCalls }], rowCount: 1 };
+            },
+            async connect() {
+                return { release() {} };
+            }
+        },
+        mockPool: {
+            async query() {
+                mockQueryCalls++;
+                return { rows: [{ mock: true }], rowCount: 1 };
+            },
+            async connect() {
+                return { release() {} };
+            }
+        }
+    });
+
+    // Two concurrent calls at startup: second MUST wait for first to resolve backend
+    const p1 = selector.query('FIRST');
+    const p2 = selector.query('FAIL_CONN');
+    assert.equal(realQueryCalls, 1);
+
+    releaseFirst();
+    const res1 = await p1;
+    assert.equal(res1.rows[0].ok, 1);
+    // p2 MUST fail against real DB instead of switching to mock
+    await assert.rejects(() => p2, /ECONNREFUSED/);
+    assert.equal(mockQueryCalls, 0);
+    assert.equal(selector.getBackend(), 'real');
+
+    // Separate selector where first probe fails with ECONNREFUSED: concurrent waiter MUST also use mock
+    let mockCalls2 = 0;
+    let realCalls2 = 0;
+    let failFirst;
+    const failGate = new Promise((r) => { failFirst = r; });
+    const selector2 = createBackendSelector({
+        allowMockFallback: true,
+        startWithMock: false,
+        warn() {},
+        rawPool: {
+            async query() {
+                realCalls2++;
+                await failGate;
+                const err = new Error('connect ECONNREFUSED');
+                err.code = 'ECONNREFUSED';
+                throw err;
+            },
+            async connect() {
+                realCalls2++;
+                throw new Error('should not hit real connect after mock lock');
+            }
+        },
+        mockPool: {
+            async query() {
+                mockCalls2++;
+                return { rows: [{ mock: mockCalls2 }], rowCount: 1 };
+            },
+            async connect() {
+                return { release() {} };
+            }
+        }
+    });
+    const q1 = selector2.query('A');
+    const q2 = selector2.query('B');
+    failFirst();
+    const [r1, r2] = await Promise.all([q1, q2]);
+    assert.equal(r1.rows[0].mock, 1);
+    assert.equal(r2.rows[0].mock, 2);
+    assert.equal(realCalls2, 1);
+    assert.equal(selector2.getBackend(), 'mock');
+});
+
+test('R2-03..06: db-mock blob file_path & legacy guards, getSymbolsForBlob scoping, file_symbols dispatch, and hybrid shared-SHA keying', async () => {
+    const mock = createMockDbPool();
+    const repoId = (await mock.query(`INSERT INTO repositories (name) VALUES ($1) RETURNING id`, ['r2-repo'])).rows[0].id;
+    const snapId = (await mock.query(`INSERT INTO repo_snapshots (repository_id, status) VALUES ($1, 'published') RETURNING id`, [repoId])).rows[0].id;
+    await mock.query(`UPDATE repositories SET active_snapshot_id = $2 WHERE id = $1`, [repoId, snapId]);
+
+    const sharedVec = JSON.stringify(makeUnitVec(7));
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, summary, embedding)
+         VALUES ($1, $2, 100, 'old.ts', 'src/old.ts', 'alphaSharedToken', $3::vector)`,
+        ['sha-shared', repoId, sharedVec]
+    );
+    await mock.query(
+        `INSERT INTO repo_files (repository_id, file_path, file_name, blob_id, snapshot_id)
+         VALUES ($1, 'src/a.ts', 'a.ts', 'sha-shared', $2),
+                ($1, 'src/b.ts', 'b.ts', 'sha-shared', $2)`,
+        [repoId, snapId]
+    );
+
+    // R2-03: Unscoped repo_files lookup with wrong file_path must return empty
+    const wrongPathRf = await mock.query(
+        `SELECT b.*, rf.repository_id, rf.file_path, rf.file_name, rf.last_seen_at, r.name AS project
+         FROM repo_files rf
+         JOIN blobs b ON b.id = rf.blob_id
+         JOIN repositories r ON r.id = rf.repository_id
+         WHERE rf.blob_id = $1 AND r.active_snapshot_id IS NOT NULL AND rf.snapshot_id = r.active_snapshot_id
+           AND (rf.file_path = $2 OR rf.file_path = $3)
+         LIMIT 1`,
+        ['sha-shared', 'src/old.ts', 'src/old.ts']
+    );
+    assert.equal(wrongPathRf.rows.length, 0);
+
+    // R2-03: Unscoped legacy fallback must NOT return blobs belonging to a snapshot-managed repo
+    const staleLegacy = await mock.query(
+        `SELECT b.*, r.name AS project
+         FROM blobs b
+         JOIN repositories r ON b.repository_id = r.id
+         WHERE b.id = $1
+           AND r.active_snapshot_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+         LIMIT 1`,
+        ['sha-shared']
+    );
+    assert.equal(staleLegacy.rows.length, 0);
+
+    // R2-04: getSymbolsForBlob enforces snapshot visibility and path/repo filters
+    await mock.query(
+        `INSERT INTO code_symbols (blob_id, repository_id, file_path, symbol_name, symbol_type, start_line, end_line)
+         VALUES ('sha-shared', $1, 'src/a.ts', 'symA', 'function', 1, 5),
+                ('sha-shared', $1, 'src/b.ts', 'symB', 'function', 1, 5),
+                ('sha-shared', $1, 'src/old.ts', 'symOld', 'function', 1, 5)`,
+        [repoId]
+    );
+    const blobSymsA = await mock.query(
+        `SELECT s.*, r.name AS project
+         FROM code_symbols s
+         JOIN repositories r ON r.id = s.repository_id
+         WHERE s.blob_id = $1 AND s.repository_id = $2 AND (s.file_path = $3 OR s.file_path = $4)
+         ORDER BY s.start_line ASC, s.symbol_name ASC, s.id DESC`,
+        ['sha-shared', repoId, 'src/a.ts', 'src/a.ts']
+    );
+    assert.deepEqual(blobSymsA.rows.map((r) => r.symbol_name), ['symA']);
+
+    const blobSymsOld = await mock.query(
+        `SELECT s.*, r.name AS project
+         FROM code_symbols s
+         JOIN repositories r ON r.id = s.repository_id
+         WHERE s.blob_id = $1
+         ORDER BY s.start_line ASC, s.symbol_name ASC, s.id DESC`,
+        ['sha-shared']
+    );
+    assert.deepEqual(blobSymsOld.rows.map((r) => r.symbol_name).sort(), ['symA', 'symB']);
+
+    // R2-05: krusch_git_file_symbols exact / suffix / declaration queries dispatch before lexical search
+    const exactMatch = await mock.query(
+        `SELECT DISTINCT s.repository_id, s.file_path
+         FROM code_symbols s
+         JOIN repositories r ON r.id = s.repository_id
+         WHERE (s.file_path = $1 OR s.file_path = $2) AND s.repository_id = $3
+         ORDER BY s.repository_id ASC, s.file_path ASC
+         LIMIT 2`,
+        ['src/a.ts', 'src/a.ts', repoId]
+    );
+    assert.deepEqual(exactMatch.rows, [{ repository_id: repoId, file_path: 'src/a.ts' }]);
+
+    const suffixMatch = await mock.query(
+        `SELECT DISTINCT s.repository_id, s.file_path
+         FROM code_symbols s
+         JOIN repositories r ON r.id = s.repository_id
+         WHERE s.file_path ILIKE '%/' || $1 ESCAPE '\\' AND s.repository_id = $2
+         ORDER BY s.repository_id ASC, s.file_path ASC
+         LIMIT 2`,
+        ['b.ts', repoId]
+    );
+    assert.deepEqual(suffixMatch.rows, [{ repository_id: repoId, file_path: 'src/b.ts' }]);
+
+    const decls = await mock.query(
+        `SELECT DISTINCT ON (s.repository_id, s.file_path, s.start_line, s.symbol_name, s.symbol_type)
+                s.*, r.name AS project
+         FROM code_symbols s
+         JOIN repositories r ON r.id = s.repository_id
+         WHERE s.repository_id = $1 AND s.file_path = $2
+         ORDER BY s.repository_id ASC, s.file_path ASC, s.start_line ASC, s.symbol_name ASC, s.symbol_type ASC, s.id DESC`,
+        [repoId, 'src/a.ts']
+    );
+    assert.deepEqual(decls.rows.map((r) => r.symbol_name), ['symA']);
+
+    // R2-06: Hybrid mock search preserves BOTH distinct active paths sharing a single SHA
+    const hybridRes = await mock.query(
+        `WITH dense_matches AS (SELECT 1), lexical_raw AS (SELECT 1) SELECT * FROM blobs`,
+        [sharedVec, repoId, 10, 'alphaSharedToken', '', 'snowflake-arctic-embed2']
+    );
+    assert.deepEqual(hybridRes.rows.map((r) => r.file_path).sort(), ['src/a.ts', 'src/b.ts']);
+});
+
+test('R2-07..09: dotted TS stems, Hydra file-before-directory precedence & knownDocIds, and empty HTTP 200 rejection', async () => {
+    // R2-07: SQL & JS recognize explicit extensions without mistaking .service for one
+    assert.doesNotMatch(BRIDGE_NEIGHBORS_SQL, /!\~\s*'\[\^\/\.\]/);
+    assert.match(BRIDGE_NEIGHBORS_SQL, /!\~\*\s*'\[\^\/\]/);
+
+    const hop1 = [
+        {
+            id: 'entry-sha',
+            repository_id: 1,
+            project: 'demo',
+            file_name: 'app.ts',
+            file_path: 'src/app.ts',
+            summary: 'app entry',
+            similarity: 0.9
+        }
+    ];
+    const dottedBridged = await expandCodeGraphBridges(hop1, 'app userServiceToken', {
+        repositoryId: 1,
+        limit: 5,
+        queryFn: async () => ({
+            rows: [
+                {
+                    id: 'svc-sha',
+                    repository_id: 1,
+                    project: 'demo',
+                    file_name: 'user.service.ts',
+                    file_path: 'src/user.service.ts',
+                    summary: 'userServiceToken',
+                    seed_path: 'src/app.ts',
+                    edge_source_path: 'src/app.ts',
+                    target_path: './user.service',
+                    relation: 'imports',
+                    edge_symbols: ['userServiceToken']
+                },
+                {
+                    id: 'map-sha',
+                    repository_id: 1,
+                    project: 'demo',
+                    file_name: 'helper.js.map',
+                    file_path: 'src/helper.js.map',
+                    summary: 'userServiceToken',
+                    seed_path: 'src/app.ts',
+                    edge_source_path: 'src/app.ts',
+                    target_path: './helper.js',
+                    relation: 'imports',
+                    edge_symbols: ['userServiceToken']
+                }
+            ]
+        })
+    });
+    assert.ok(dottedBridged.some((r) => r.file_path === 'src/user.service.ts'));
+    assert.ok(!dottedBridged.some((r) => r.file_path === 'src/helper.js.map'));
+
+    // R2-07: HydraDB resolves dotted module stems too
+    const knownWithDotted = new Set(['demo::src/user.service.ts', 'demo::src/exact.js.map']);
+    assert.equal(
+        resolveImportTargetDocId('demo', 'src/app.ts', './user.service', { knownDocIds: knownWithDotted }),
+        'demo::src/user.service.ts'
+    );
+    assert.equal(
+        resolveImportTargetDocId('demo', 'src/app.ts', './exact.js', { knownDocIds: knownWithDotted }),
+        'demo::src/exact.js'
+    );
+
+    // R2-08: syncFileAstToHydraDb honors knownDocIds & getHydraSymbolGraph uses file-before-directory precedence
+    let ingestedRelations = null;
+    await syncFileAstToHydraDb({
+        repoName: 'demo',
+        relativePath: 'src/caller.ts',
+        imports: [{ targetPath: './foo', relation: 'IMPORTS', symbols: ['x'] }],
+        knownDocIds: new Set(['demo::src/foo.ts', 'demo::src/foo/index.ts']),
+        hydraClient: {
+            isConfigured: () => true,
+            async ingestAppKnowledge(items) {
+                ingestedRelations = items[0].relations?.ids || [];
+                return { success: true, accepted: true };
+            }
+        }
+    });
+    assert.deepEqual(ingestedRelations, ['demo::src/foo.ts']);
+
+    const makePrecedenceClient = () => ({
+        isConfigured: () => true,
+        async queryContext() {
+            return {
+                chunks: [
+                    { source_id: 'demo::src/foo.ts', metadata: { repo: 'demo', file_path: 'src/foo.ts' } },
+                    { source_id: 'demo::src/foo/index.ts', metadata: { repo: 'demo', file_path: 'src/foo/index.ts' } }
+                ],
+                graph_context: {
+                    chunk_relations: [
+                        { source: 'demo::src/rel.ts', target: 'demo::src/foo', relation: 'IMPORTS' }
+                    ]
+                }
+            };
+        }
+    });
+    const fooFileGraph = await getHydraSymbolGraph('src/foo.ts', 'demo', { repoName: 'demo', hydraClient: makePrecedenceClient() });
+    const fooDirGraph = await getHydraSymbolGraph('src/foo/index.ts', 'demo', { repoName: 'demo', hydraClient: makePrecedenceClient() });
+    assert.deepEqual(fooFileGraph.dependents.map((d) => d.source_path), ['src/rel.ts']);
+    assert.deepEqual(fooDirGraph.dependents.map((d) => d.source_path), []);
+
+    // R2-09: Empty/whitespace HTTP 200 rejected
+    const emptyServer = await startHttpServer((req, res) => {
+        res.statusCode = 200;
+        res.end('   \n  ');
+    });
+    try {
+        const client = createStandaloneHydraFallbackClient({
+            apiKey: 'test-key',
+            baseUrl: emptyServer.baseUrl,
+            database: 'krusch_git',
+            collection: 'demo'
+        });
+        await assert.rejects(
+            () => client.queryContext({ query: 'hello' }),
+            /empty response body|malformed JSON/i
+        );
+    } finally {
+        await emptyServer.close();
+    }
+});
+
+test('R2-10..11: lib/embedding.js isolates failed bisected sibling and throws when all legacy /api/embeddings fail', async () => {
+    const prevFetch = globalThis.fetch;
+    const prevNodeEnv = process.env.NODE_ENV;
+    const prevCi = process.env.CI;
+    const prevMock = process.env.MOCK_EMBEDDINGS;
+    process.env.NODE_ENV = 'production';
+    delete process.env.CI;
+    delete process.env.MOCK_EMBEDDINGS;
+
+    try {
+        // R2-10: After context-length split, sibling 0 succeeds while sibling 1 returns HTTP 500
+        globalThis.fetch = async (url, init) => {
+            const body = JSON.parse(init.body);
+            if (Array.isArray(body.input) && body.input.length === 2) {
+                return jsonResponse({ error: 'input exceeds the context length' }, 400);
+            }
+            if (Array.isArray(body.input) && body.input[0] === 'good-sibling') {
+                return jsonResponse({ embeddings: [makeUnitVec(3)] });
+            }
+            return jsonResponse({ error: 'boom 500' }, 500);
+        };
+        const bisectedPartial = await getEmbeddingsBatch(['good-sibling', 'bad-sibling'], undefined, { bypassMock: true });
+        assert.ok(Array.isArray(bisectedPartial[0]));
+        assert.equal(bisectedPartial[0].length, EMBEDDING_DIM);
+        assert.equal(bisectedPartial[1], null);
+
+        // R2-11: Complete legacy /api/embeddings failure must throw out of embedBatchAdaptive
+        // so ollamaQueue records endpoint failure and fails over to the next healthy node
+        const { ollamaQueue } = await import('../lib/llm-queue.js');
+        const origEndpoints = [...ollamaQueue.endpoints];
+        const origStats = new Map(ollamaQueue.stats);
+        const origRr = ollamaQueue.rrIndex;
+        const origActive = new Map(ollamaQueue.endpointActive);
+        const hitUrls = [];
+        try {
+            ollamaQueue.endpoints = ['http://legacy-bad:11434', 'http://healthy:11434'];
+            ollamaQueue.rrIndex = 0;
+            ollamaQueue.stats = new Map([
+                ['http://legacy-bad:11434', { successes: 0, failures: 0, lastFailAt: 0 }],
+                ['http://healthy:11434', { successes: 0, failures: 0, lastFailAt: 0 }]
+            ]);
+            ollamaQueue.endpointActive = new Map([
+                ['http://legacy-bad:11434', 0],
+                ['http://healthy:11434', 0]
+            ]);
+
+            globalThis.fetch = async (url, init) => {
+                hitUrls.push(url);
+                if (url.startsWith('http://legacy-bad:11434')) {
+                    if (url.endsWith('/api/embed')) {
+                        return jsonResponse({ error: 'not found' }, 404);
+                    }
+                    return jsonResponse({ error: 'legacy 500' }, 500);
+                }
+                const body = JSON.parse(init.body);
+                return jsonResponse({ embeddings: body.input.map((_, i) => makeUnitVec(i + 5)) });
+            };
+            const failoverRes = await getEmbeddingsBatch(['x', 'y'], undefined, { bypassMock: true });
+            assert.ok(Array.isArray(failoverRes[0]));
+            assert.ok(Array.isArray(failoverRes[1]));
+            assert.ok(hitUrls.some((u) => u.startsWith('http://legacy-bad:11434/api/embeddings')));
+            assert.ok(hitUrls.some((u) => u.startsWith('http://healthy:11434/api/embed')));
+            assert.equal(ollamaQueue.stats.get('http://legacy-bad:11434').failures, 1);
+            assert.equal(ollamaQueue.stats.get('http://healthy:11434').successes, 1);
+        } finally {
+            ollamaQueue.endpoints = origEndpoints;
+            ollamaQueue.stats = origStats;
+            ollamaQueue.rrIndex = origRr;
+            ollamaQueue.endpointActive = origActive;
+        }
+    } finally {
+        globalThis.fetch = prevFetch;
+        if (prevNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = prevNodeEnv;
+        if (prevCi === undefined) delete process.env.CI;
+        else process.env.CI = prevCi;
+        if (prevMock === undefined) delete process.env.MOCK_EMBEDDINGS;
+        else process.env.MOCK_EMBEDDINGS = prevMock;
+    }
 });

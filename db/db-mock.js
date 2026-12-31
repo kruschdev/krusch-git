@@ -193,6 +193,19 @@ function normalizePosixRelPath(p) {
     return String(p || '').trim().replace(/^[/\\]+/, '');
 }
 
+const RECOGNIZED_EXT_SET = new Set([
+    '.js', '.mjs', '.cjs', '.jsx',
+    '.ts', '.mts', '.cts', '.tsx',
+    '.py', '.go', '.rs', '.java',
+    '.c', '.h', '.cc', '.cpp', '.hpp',
+    '.cs', '.php', '.rb', '.kt', '.kts',
+    '.json', '.md', '.sql', '.yaml', '.yml', '.map'
+]);
+
+function unescapeIlike(str) {
+    return String(str || '').replace(/\\([%_\\])/g, '$1');
+}
+
 function edgeResolvesToPath(sourcePath, targetPath, candidateFilePath) {
     const src = normalizePosixRelPath(sourcePath);
     const tgt = String(targetPath || '').trim();
@@ -200,7 +213,7 @@ function edgeResolvesToPath(sourcePath, targetPath, candidateFilePath) {
     if (!src || !tgt || !cand || src === cand) return false;
     if (tgt.startsWith('node:')) return false;
 
-    const hasExplicitExt = (target) => path.posix.extname(path.posix.basename(target)) !== '';
+    const hasExplicitExt = (target) => RECOGNIZED_EXT_SET.has(path.posix.extname(path.posix.basename(target)).toLowerCase());
 
     const matchTarget = (resolved) => {
         const clean = resolved.replace(/^\.\//, '').replace(/\/+$/, '');
@@ -871,7 +884,14 @@ export function createMockDbPool() {
         // Unscoped getBlob lookup through active repo_files membership (WHERE rf.blob_id = $1)
         if (!norm.startsWith('WITH ') && norm.includes('FROM REPO_FILES RF') && norm.includes('WHERE RF.BLOB_ID = $1')) {
             const blobId = String(params[0] || '');
-            const matches = getActiveSnapshotBlobs(null).filter((b) => b.id === blobId);
+            const hasFilePathFilter = norm.includes('RF.FILE_PATH = $2') && params.length >= 2;
+            const cleanFilePath = hasFilePathFilter ? String(params[1] || '') : null;
+            const rawFilePath = hasFilePathFilter ? String(params[2] ?? cleanFilePath) : null;
+            const matches = getActiveSnapshotBlobs(null).filter((b) => {
+                if (b.id !== blobId) return false;
+                if (hasFilePathFilter && b.file_path !== cleanFilePath && b.file_path !== rawFilePath) return false;
+                return true;
+            });
             matches.sort((a, b) => {
                 const dt = new Date(b.last_seen_at || 0).getTime() - new Date(a.last_seen_at || 0).getTime();
                 if (dt !== 0) return dt;
@@ -1520,22 +1540,65 @@ export function createMockDbPool() {
 
         // getBlob / read_blob query on blobs JOIN repositories (uses centralized active-snapshot + legacy helper)
         if (norm.includes('FROM BLOBS B JOIN REPOSITORIES R') && (norm.includes('WHERE B.ID = $1') || norm.includes('B.ID = $1'))) {
-            const b = blobs.get(String(params[0]));
+            const blobId = String(params[0]);
+            const b = blobs.get(blobId);
             if (!b) return { rows: [], rowCount: 0 };
-            if (params.length >= 2) {
+
+            const hasRepoParam = norm.includes('R.ID = $2') || norm.includes('B.REPOSITORY_ID = $2');
+            const isLegacyOnly = norm.includes('NOT EXISTS (SELECT 1 FROM REPO_SNAPSHOTS') && !norm.includes('LEFT JOIN REPO_FILES');
+
+            if (hasRepoParam) {
                 const targetRepoId = Number(params[1]);
                 const repo = repositories.get(targetRepoId);
                 if (!repo) return { rows: [], rowCount: 0 };
-                if (repo.active_snapshot_id != null) {
-                    const match = getActiveSnapshotBlobs(targetRepoId).find((row) => row.id === b.id);
-                    return { rows: match ? [match] : [], rowCount: match ? 1 : 0 };
+                const hasPathParam = (norm.includes('RF.FILE_PATH = $3') || norm.includes('B.FILE_PATH = $3')) && params.length >= 3;
+                const cleanPath = hasPathParam ? String(params[2] || '') : null;
+                const rawPath = hasPathParam ? String(params[3] ?? cleanPath) : null;
+
+                if (repo.active_snapshot_id != null && !isLegacyOnly) {
+                    const matches = getActiveSnapshotBlobs(targetRepoId).filter((row) => {
+                        if (row.id !== b.id) return false;
+                        if (hasPathParam && row.file_path !== cleanPath && row.file_path !== rawPath) return false;
+                        return true;
+                    });
+                    matches.sort((a, c) => {
+                        const dt = new Date(c.last_seen_at || 0).getTime() - new Date(a.last_seen_at || 0).getTime();
+                        if (dt !== 0) return dt;
+                        return String(a.file_path || '').localeCompare(String(c.file_path || ''));
+                    });
+                    return { rows: matches.slice(0, 1), rowCount: Math.min(1, matches.length) };
                 }
-                if (!hasAnySnapshot(targetRepoId) && Number(b.repository_id) === targetRepoId) {
+                if (repo.active_snapshot_id == null && !hasAnySnapshot(targetRepoId) && Number(b.repository_id) === targetRepoId) {
+                    if (hasPathParam && b.file_path !== cleanPath && b.file_path !== rawPath) {
+                        return { rows: [], rowCount: 0 };
+                    }
                     return { rows: [{ ...b, project: repo.name }], rowCount: 1 };
                 }
                 return { rows: [], rowCount: 0 };
             }
+
+            // Unscoped query: params = [blobId] or [blobId, cleanFilePath, rawFilePath]
+            const hasPathParam = norm.includes('B.FILE_PATH = $2') && params.length >= 2;
+            const cleanPath = hasPathParam ? String(params[1] || '') : null;
+            const rawPath = hasPathParam ? String(params[2] ?? cleanPath) : null;
             const repo = repositories.get(Number(b.repository_id));
+            if (isLegacyOnly) {
+                if (!repo || repo.active_snapshot_id != null || hasAnySnapshot(Number(b.repository_id))) {
+                    return { rows: [], rowCount: 0 };
+                }
+            } else if (repo && repo.active_snapshot_id != null) {
+                const matches = getActiveSnapshotBlobs(Number(b.repository_id)).filter((row) => {
+                    if (row.id !== b.id) return false;
+                    if (hasPathParam && row.file_path !== cleanPath && row.file_path !== rawPath) return false;
+                    return true;
+                });
+                return { rows: matches.slice(0, 1), rowCount: Math.min(1, matches.length) };
+            } else if (repo && hasAnySnapshot(Number(b.repository_id))) {
+                return { rows: [], rowCount: 0 };
+            }
+            if (hasPathParam && b.file_path !== cleanPath && b.file_path !== rawPath) {
+                return { rows: [], rowCount: 0 };
+            }
             return { rows: [{ ...b, project: repo?.name || 'krusch-git' }], rowCount: 1 };
         }
 
@@ -1583,17 +1646,18 @@ export function createMockDbPool() {
                     .sort((a, b) => b.lex.score - a.lex.score)
                     .slice(0, candidatePoolSize);
 
+                const rowKey = (b) => `${b.repository_id ?? ''}::${b.file_path ?? b.id}`;
                 const denseRankMap = new Map();
-                denseScored.forEach((entry, idx) => denseRankMap.set(entry.blob.id, { rank: idx + 1, sim: entry.dense_sim, blob: entry.blob }));
+                denseScored.forEach((entry, idx) => denseRankMap.set(rowKey(entry.blob), { rank: idx + 1, sim: entry.dense_sim, blob: entry.blob }));
 
                 const lexRankMap = new Map();
-                lexicalScored.forEach((entry, idx) => lexRankMap.set(entry.blob.id, { rank: idx + 1, score: entry.lex.score, blob: entry.blob }));
+                lexicalScored.forEach((entry, idx) => lexRankMap.set(rowKey(entry.blob), { rank: idx + 1, score: entry.lex.score, blob: entry.blob }));
 
-                const allIds = new Set([...denseRankMap.keys(), ...lexRankMap.keys()]);
+                const allKeys = new Set([...denseRankMap.keys(), ...lexRankMap.keys()]);
                 const fusedRows = [];
-                for (const id of allIds) {
-                    const d = denseRankMap.get(id);
-                    const l = lexRankMap.get(id);
+                for (const key of allKeys) {
+                    const d = denseRankMap.get(key);
+                    const l = lexRankMap.get(key);
                     const b = (d?.blob || l?.blob);
                     const rrf = (d ? 1.0 / (60.0 + d.rank) : 0.0) + (l ? 1.0 / (60.0 + l.rank) : 0.0);
                     const decay = computeDecayFactor(b);
@@ -1694,10 +1758,21 @@ export function createMockDbPool() {
         // getSymbolsForBlob
         if (norm.includes('FROM CODE_SYMBOLS S') && norm.includes('WHERE S.BLOB_ID = $1')) {
             const blobId = String(params[0]);
+            const repoMatch = norm.match(/S\.REPOSITORY_ID = \$(\d+)/);
+            const pathMatch = norm.match(/S\.FILE_PATH = \$(\d+)(?:\s+OR\s+S\.FILE_PATH = \$(\d+))?/);
+            const repoId = repoMatch ? Number(params[Number(repoMatch[1]) - 1]) : null;
+            const path1 = pathMatch ? String(params[Number(pathMatch[1]) - 1] || '') : null;
+            const path2 = pathMatch && pathMatch[2] ? String(params[Number(pathMatch[2]) - 1] || '') : path1;
+
             const rows = codeSymbols
-                .filter(s => s.blob_id === blobId)
-                .sort((a, b) => a.start_line - b.start_line)
-                .map(s => ({
+                .filter((s) => {
+                    if (s.blob_id !== blobId) return false;
+                    if (!isSymbolVisible(s, repoId)) return false;
+                    if (pathMatch && s.file_path !== path1 && s.file_path !== path2) return false;
+                    return true;
+                })
+                .sort((a, b) => (a.start_line - b.start_line) || String(a.symbol_name || '').localeCompare(String(b.symbol_name || '')) || (b.id - a.id))
+                .map((s) => ({
                     ...s,
                     project: repositories.get(Number(s.repository_id))?.name || 'krusch-git'
                 }));
@@ -1731,6 +1806,79 @@ export function createMockDbPool() {
                 }))
                 .sort((a, b) => b.similarity - a.similarity)
                 .slice(0, limitVal);
+            return { rows, rowCount: rows.length };
+        }
+
+        // krusch_git_file_symbols: exact path lookup
+        if (norm.includes('FROM CODE_SYMBOLS S JOIN REPOSITORIES R') && norm.includes('S.FILE_PATH = $1 OR S.FILE_PATH = $2')) {
+            const p1 = String(params[0] || '');
+            const p2 = String(params[1] || '');
+            const repoMatch = norm.match(/S\.REPOSITORY_ID = \$(\d+)/);
+            const repoId = repoMatch ? Number(params[Number(repoMatch[1]) - 1]) : null;
+            const limitMatch = norm.match(/LIMIT (\d+)/);
+            const limitVal = limitMatch ? Number(limitMatch[1]) : Infinity;
+            const seen = new Set();
+            const rows = [];
+            const sorted = codeSymbols
+                .filter((s) => isSymbolVisible(s, repoId) && (s.file_path === p1 || s.file_path === p2))
+                .sort((a, b) => (Number(a.repository_id) - Number(b.repository_id)) || String(a.file_path || '').localeCompare(String(b.file_path || '')));
+            for (const s of sorted) {
+                const k = `${s.repository_id}::${s.file_path}`;
+                if (seen.has(k)) continue;
+                seen.add(k);
+                rows.push({ repository_id: s.repository_id, file_path: s.file_path });
+                if (rows.length >= limitVal) break;
+            }
+            return { rows, rowCount: rows.length };
+        }
+
+        // krusch_git_file_symbols: suffix path lookup
+        if (norm.includes('FROM CODE_SYMBOLS S JOIN REPOSITORIES R') && norm.includes("S.FILE_PATH ILIKE '%/' || $1")) {
+            const suffix = unescapeIlike(params[0]).toLowerCase();
+            const repoMatch = norm.match(/S\.REPOSITORY_ID = \$(\d+)/);
+            const repoId = repoMatch ? Number(params[Number(repoMatch[1]) - 1]) : null;
+            const limitMatch = norm.match(/LIMIT (\d+)/);
+            const limitVal = limitMatch ? Number(limitMatch[1]) : Infinity;
+            const seen = new Set();
+            const rows = [];
+            const sorted = codeSymbols
+                .filter((s) => isSymbolVisible(s, repoId) && String(s.file_path || '').toLowerCase().endsWith(`/${suffix}`))
+                .sort((a, b) => (Number(a.repository_id) - Number(b.repository_id)) || String(a.file_path || '').localeCompare(String(b.file_path || '')));
+            for (const s of sorted) {
+                const k = `${s.repository_id}::${s.file_path}`;
+                if (seen.has(k)) continue;
+                seen.add(k);
+                rows.push({ repository_id: s.repository_id, file_path: s.file_path });
+                if (rows.length >= limitVal) break;
+            }
+            return { rows, rowCount: rows.length };
+        }
+
+        // krusch_git_file_symbols: file declaration query
+        if (norm.includes('FROM CODE_SYMBOLS S JOIN REPOSITORIES R') && norm.includes('WHERE S.REPOSITORY_ID = $1') && norm.includes('AND S.FILE_PATH = $2')) {
+            const repoId = Number(params[0]);
+            const targetPath = String(params[1] || '');
+            const seen = new Set();
+            const rows = [];
+            const sorted = codeSymbols
+                .filter((s) => Number(s.repository_id) === repoId && s.file_path === targetPath && isSymbolVisible(s, repoId))
+                .sort((a, b) => (
+                    (Number(a.repository_id) - Number(b.repository_id)) ||
+                    String(a.file_path || '').localeCompare(String(b.file_path || '')) ||
+                    (a.start_line - b.start_line) ||
+                    String(a.symbol_name || '').localeCompare(String(b.symbol_name || '')) ||
+                    String(a.symbol_type || '').localeCompare(String(b.symbol_type || '')) ||
+                    (b.id - a.id)
+                ));
+            for (const s of sorted) {
+                const dedupKey = `${s.repository_id}::${s.file_path}::${s.start_line}::${s.symbol_name}::${s.symbol_type}`;
+                if (seen.has(dedupKey)) continue;
+                seen.add(dedupKey);
+                rows.push({
+                    ...s,
+                    project: repositories.get(Number(s.repository_id))?.name || 'krusch-git'
+                });
+            }
             return { rows, rowCount: rows.length };
         }
 

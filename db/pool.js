@@ -90,11 +90,10 @@ const { pool: rawPool } = createPgPool(
 
 const mockPool = createMockDbPool();
 const isTestOrCi = process.env.NODE_ENV === 'test' || process.env.CI === 'true' || process.env.KRUSCH_EPHEMERAL === '1';
-let useMockFallback = process.env.KRUSCH_EPHEMERAL === '1' || process.env.KRUSCH_GIT_MOCK_DB === '1';
-let hasSucceededOnRealDb = false;
+const initialMock = process.env.KRUSCH_EPHEMERAL === '1' || process.env.KRUSCH_GIT_MOCK_DB === '1';
 
-function shouldFallbackToMock(err) {
-    if (!isTestOrCi || hasSucceededOnRealDb || !err) return false;
+function shouldFallbackToMockError(err, allowFallback, hasSucceededOnRealDb) {
+    if (!allowFallback || hasSucceededOnRealDb || !err) return false;
     const code = String(err.code || '');
     const msg = String(err.message || '');
     return (
@@ -109,41 +108,88 @@ function shouldFallbackToMock(err) {
     );
 }
 
-export async function query(text, params) {
-    if (useMockFallback) {
-        return mockPool.query(text, params);
-    }
-    try {
-        const res = await rawPool.query(text, params);
-        hasSucceededOnRealDb = true;
-        return res;
-    } catch (err) {
-        if (shouldFallbackToMock(err)) {
-            useMockFallback = true;
-            console.warn('[krusch-git] Falling back to in-memory mock DB at startup:', err?.code || err?.message || err);
-            return mockPool.query(text, params);
+/**
+ * Create a serialized startup backend selector that locks onto either `'real'` or `'mock'`
+ * once the first startup probe resolves, preventing concurrent real -> mock races.
+ */
+export function createBackendSelector({
+    rawPool: targetRawPool,
+    mockPool: targetMockPool,
+    allowMockFallback = isTestOrCi,
+    startWithMock = false,
+    warn = console.warn
+}) {
+    let resolvedBackend = startWithMock ? 'mock' : null;
+    let backendInitPromise = null;
+    let hasSucceededOnRealDb = false;
+
+    async function runWithStartupLock(realOp, mockOp) {
+        if (resolvedBackend === 'mock') {
+            return mockOp();
         }
-        throw err;
+        if (resolvedBackend === 'real') {
+            return realOp();
+        }
+        if (!backendInitPromise) {
+            let resolveInit;
+            backendInitPromise = new Promise((resolve) => {
+                resolveInit = resolve;
+            });
+            try {
+                const res = await realOp();
+                hasSucceededOnRealDb = true;
+                resolvedBackend = 'real';
+                resolveInit('real');
+                return res;
+            } catch (err) {
+                if (shouldFallbackToMockError(err, allowMockFallback, hasSucceededOnRealDb)) {
+                    resolvedBackend = 'mock';
+                    warn('[krusch-git] Falling back to in-memory mock DB at startup:', err?.code || err?.message || err);
+                    resolveInit('mock');
+                    return mockOp();
+                }
+                backendInitPromise = null;
+                resolveInit(null);
+                throw err;
+            }
+        }
+        const backend = await backendInitPromise;
+        if (backend === 'mock') {
+            return mockOp();
+        }
+        if (backend === 'real') {
+            return realOp();
+        }
+        return runWithStartupLock(realOp, mockOp);
     }
+
+    return {
+        query: (text, params) => runWithStartupLock(
+            () => targetRawPool.query(text, params),
+            () => targetMockPool.query(text, params)
+        ),
+        connect: () => runWithStartupLock(
+            () => targetRawPool.connect(),
+            () => targetMockPool.connect()
+        ),
+        getBackend: () => resolvedBackend
+    };
+}
+
+const backendSelector = createBackendSelector({
+    rawPool,
+    mockPool,
+    allowMockFallback: isTestOrCi,
+    startWithMock: initialMock
+});
+
+export async function query(text, params) {
+    return backendSelector.query(text, params);
 }
 
 export const pool = {
-    query: (text, params) => query(text, params),
-    connect: async () => {
-        if (useMockFallback) return mockPool.connect();
-        try {
-            const client = await rawPool.connect();
-            hasSucceededOnRealDb = true;
-            return client;
-        } catch (err) {
-            if (shouldFallbackToMock(err)) {
-                useMockFallback = true;
-                console.warn('[krusch-git] Falling back to in-memory mock DB at startup:', err?.code || err?.message || err);
-                return mockPool.connect();
-            }
-            throw err;
-        }
-    },
+    query: (text, params) => backendSelector.query(text, params),
+    connect: () => backendSelector.connect(),
     on: (...args) => rawPool.on(...args),
     end: async () => {
         await rawPool.end().catch(() => {});
