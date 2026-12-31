@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { config, updateConfig } from '../config.js';
 import {
     hashContent,
+    MAX_BLOB_READ_BYTES,
     getBlob,
     getSymbolsForBlob,
     getSymbolGraph,
@@ -645,6 +646,275 @@ test('Finding 9: updateConfig is atomic on rename failure and shutdown enforces 
         process.exit = origExit;
         pool.end = origPoolEnd;
         console.error = origError;
+    }
+});
+
+test('Round 2 [P0/P1]: client initial repo selection uses selectRepository and unchanged mode/filter clicks are guarded', () => {
+    const appSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'client', 'src', 'App.jsx'), 'utf8');
+    assert.match(appSrc, /const selectRepository = useCallback\(/);
+    assert.match(appSrc, /if \(list\.length > 0\) \{\s*selectRepository\(list\[0\]\);\s*\}/);
+    assert.doesNotMatch(appSrc, /setIsLoadingTree\(true\);\s*setActiveRepo\(list\[0\]\);/);
+    assert.match(appSrc, /if \(sidebarMode === 'tree'\) return;/);
+    assert.match(appSrc, /if \(sidebarMode === 'symbols'\) return;/);
+    assert.match(appSrc, /if \(sidebarMode === 'search'\) return;/);
+    assert.match(appSrc, /if \(symbolTypeFilter === t\) return;/);
+});
+
+test('Round 2 [P1]: exact symbol-free file in repo_files/blobs never falls through to suffix matches', async () => {
+    let suffixCalled = false;
+    await withStubbedPoolQuery(async (sql, params) => {
+        if (/FROM repo_files rf/i.test(sql) && /UNION/i.test(sql)) {
+            assert.deepEqual(params.slice(0, 2), ['index.js', 'index.js']);
+            return { rows: [{ repository_id: 4, file_path: 'index.js' }] };
+        }
+        if (/ILIKE '%\/' \|\|/i.test(sql)) {
+            suffixCalled = true;
+            return { rows: [{ repository_id: 4, file_path: 'pkg/index.js' }] };
+        }
+        if (/SELECT DISTINCT ON/i.test(sql)) {
+            assert.deepEqual(params, [4, 'index.js']);
+            return { rows: [] };
+        }
+        return { rows: [] };
+    }, async () => {
+        const res = await dispatchGitTool('krusch_git_file_symbols', { file_path: 'index.js' });
+        assert.match(res.content[0].text, /No symbols found for index\.js\./);
+    });
+    assert.equal(suffixCalled, false);
+});
+
+test('Round 2 [P1]: alias matching preserves directories and generic SQL admits relative subpaths & dir imports', async () => {
+    const aliasGraph = await getSymbolGraph('src/admin/auth.js', 5, {
+        queryFn: async (sql) => {
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'src/a.js', target_path: '@/billing/auth.js', relation: 'imports', symbols: ['billAuth'] },
+                        { source_path: 'src/b.js', target_path: '~/billing/auth.js', relation: 'imports', symbols: ['billAuth2'] },
+                        { source_path: 'src/c.js', target_path: '@/auth.js', relation: 'imports', symbols: ['rootAuth'] },
+                        { source_path: 'src/d.js', target_path: '@/admin/auth.js', relation: 'imports', symbols: ['okAlias'] },
+                        { source_path: 'src/e.js', target_path: '~/admin/auth', relation: 'imports', symbols: ['okTilde'] },
+                        { source_path: 'src/f.js', target_path: '@/src/admin/auth.js', relation: 'imports', symbols: ['okSrcAlias'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    assert.deepEqual(
+        aliasGraph.dependents.map(d => d.source_path).sort(),
+        ['src/d.js', 'src/e.js', 'src/f.js']
+    );
+
+    const widgetConfigQueries = [];
+    const widgetConfigGraph = await getSymbolGraph('src/widgets/config.js', 5, {
+        queryFn: async (sql, params) => {
+            widgetConfigQueries.push({ sql, params });
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'src/app.js', target_path: './widgets/config.js', relation: 'imports', symbols: ['cfg'] },
+                        { source_path: 'src/other/app.js', target_path: './widgets/config.js', relation: 'imports', symbols: ['wrong'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    const wcSql = widgetConfigQueries.find(q => /SELECT source_path, target_path/i.test(q.sql));
+    assert.match(wcSql.sql, /target_path LIKE '\.\/%\/%'/i);
+    assert.deepEqual(widgetConfigGraph.dependents.map(d => d.source_path), ['src/app.js']);
+
+    const widgetIndexQueries = [];
+    const widgetIndexGraph = await getSymbolGraph('src/widgets/index.js', 5, {
+        queryFn: async (sql, params) => {
+            widgetIndexQueries.push({ sql, params });
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'src/app.js', target_path: './widgets', relation: 'imports', symbols: ['Widget'] },
+                        { source_path: 'src/other/app.js', target_path: './widgets', relation: 'imports', symbols: ['wrongWidget'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    const wiSql = widgetIndexQueries.find(q => /SELECT source_path, target_path/i.test(q.sql));
+    assert.match(wiSql.sql, /target_path ILIKE '%\/' \|\| \$10/i);
+    assert.equal(wiSql.params[9], 'widgets');
+    assert.deepEqual(widgetIndexGraph.dependents.map(d => d.source_path), ['src/app.js']);
+});
+
+test('Round 2 [P1]: truncated pointer reads (>10MB) fail closed under verifyHash and mark contentUnverified', async () => {
+    const oversized = Buffer.alloc(MAX_BLOB_READ_BYTES + 64, 0x61);
+    const fakeSha = hashContent(Buffer.from('original-indexed-content'));
+    const tmp = makeTempProjectFile('src/huge.js', oversized);
+
+    try {
+        const blob = {
+            id: fakeSha,
+            repository_id: 99,
+            project: tmp.tempRepoName,
+            file_name: 'huge.js',
+            file_path: 'src/huge.js',
+            storage_mode: 'pointer',
+            size: oversized.length
+        };
+
+        const verifiedMeta = await resolveBlobContentWithMeta(blob, { verifyHash: true });
+        assert.equal(verifiedMeta.buffer, null);
+        assert.equal(verifiedMeta.contentDrifted, false);
+        assert.equal(verifiedMeta.contentUnverified, true);
+
+        const verifiedBuf = await resolveBlobContent(blob, { verifyHash: true });
+        assert.equal(verifiedBuf, null);
+
+        const nonVerifyingMeta = await resolveBlobContentWithMeta(blob);
+        assert.equal(nonVerifyingMeta.buffer.length, MAX_BLOB_READ_BYTES);
+        assert.equal(nonVerifyingMeta.contentDrifted, false);
+        assert.equal(nonVerifyingMeta.contentUnverified, true);
+
+        const snippet = await resolveSymbolSnippet({
+            blob_id: fakeSha,
+            repository_id: 99,
+            project: tmp.tempRepoName,
+            file_path: 'src/huge.js',
+            start_line: 1,
+            end_line: 1,
+            signature: 'function hugeFn()',
+            content: '[POINTER_TOKENS]\nhugeFn'
+        });
+        assert.equal(snippet, 'function hugeFn()');
+    } finally {
+        tmp.cleanup();
+    }
+});
+
+test('Round 2 [P1]: HydraDB symbol failover works without ReferenceError and search failover honors mode', async () => {
+    await withMockHttpServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({
+                success: true,
+                data: {
+                    chunks: [
+                        {
+                            id: 'chk-hit',
+                            source_id: 'demo-repo::src/auth.js',
+                            title: 'demo-repo/src/auth.js',
+                            score: 0.92,
+                            text: 'export function verifyToken() {}',
+                            metadata: { repo: 'demo-repo', file_path: 'src/auth.js', blob_id: 'hit1' }
+                        },
+                        {
+                            id: 'chk-miss',
+                            source_id: 'demo-repo::src/invoice.js',
+                            title: 'demo-repo/src/invoice.js',
+                            score: 0.71,
+                            text: 'export function calcTax() {}',
+                            metadata: { repo: 'demo-repo', file_path: 'src/invoice.js', blob_id: 'miss1' }
+                        }
+                    ],
+                    graph_context: { query_paths: [], chunk_relations: [] }
+                }
+            }));
+        });
+    }, async (hydraUrl) => {
+        const prevEnv = {
+            HYDRADB_GIT_SYNC: process.env.HYDRADB_GIT_SYNC,
+            HYDRADB_BASE_URL: process.env.HYDRADB_BASE_URL,
+            HYDRADB_API_KEY: process.env.HYDRADB_API_KEY
+        };
+        process.env.HYDRADB_GIT_SYNC = 'true';
+        process.env.HYDRADB_BASE_URL = hydraUrl;
+        process.env.HYDRADB_API_KEY = 'test-hydra-key';
+        try {
+            await withStubbedPoolQuery(async () => {
+                throw new Error('connect ECONNREFUSED 127.0.0.1:5432');
+            }, async () => {
+                // Symbol search failover must not throw ReferenceError and must note symbol_type limitation
+                const symRes = await dispatchGitTool('krusch_git_search_symbols', {
+                    query: 'verifyToken',
+                    repo: 'demo-repo',
+                    symbol_type: 'function'
+                });
+                assert.equal(symRes.isError, undefined);
+                assert.match(symRes.content[0].text, /SYMBOL Search Results \(HydraDB file fallback\)/);
+                assert.match(symRes.content[0].text, /cannot filter by symbol_type 'function'/);
+
+                // Keyword failover filters out rows missing query tokens
+                const kwDirect = await searchBlobs('verifyToken', 5, 1, { search_type: 'keyword' });
+                assert.deepEqual(kwDirect.map(r => r.file_path), ['src/auth.js']);
+
+                const kwMcp = await dispatchGitTool('krusch_git_semantic_search', {
+                    query: 'verifyToken',
+                    repo: 'demo-repo',
+                    search_type: 'keyword'
+                });
+                assert.match(kwMcp.content[0].text, /src\/auth\.js/);
+                assert.doesNotMatch(kwMcp.content[0].text, /src\/invoice\.js/);
+                assert.match(kwMcp.content[0].text, /HydraDB fallback — keyword requested/);
+
+                // Semantic failover labels fallback honestly
+                const semMcp = await dispatchGitTool('krusch_git_semantic_search', {
+                    query: 'authentication flow',
+                    repo: 'demo-repo',
+                    search_type: 'semantic'
+                });
+                assert.match(semMcp.content[0].text, /HydraDB fallback — semantic requested/);
+
+                await withMockHttpServer(app, async (base) => {
+                    const httpRes = await fetch(`${base}/api/search?q=verifyToken&repo=demo-repo&type=keyword`);
+                    assert.equal(httpRes.status, 200);
+                    const rows = await httpRes.json();
+                    assert.deepEqual(rows.map(r => r.file_path), ['src/auth.js']);
+                });
+            });
+        } finally {
+            for (const [k, v] of Object.entries(prevEnv)) {
+                if (v === undefined) delete process.env[k];
+                else process.env[k] = v;
+            }
+        }
+    });
+});
+
+test('Round 2 [P1]: nonexistent numeric repository_id is rejected even when HydraDB failover is enabled', async () => {
+    const prevSync = process.env.HYDRADB_GIT_SYNC;
+    process.env.HYDRADB_GIT_SYNC = 'true';
+    try {
+        await withStubbedPoolQuery(async (sql) => {
+            if (/SELECT id FROM repositories WHERE id = \$1/i.test(sql)) {
+                return { rows: [] };
+            }
+            return { rows: [] };
+        }, async () => {
+            await assert.rejects(
+                () => dispatchGitTool('krusch_git_read_blob', { repository_id: 99999, file_path: 'README.md' }),
+                /Repository '99999' not found/
+            );
+            await assert.rejects(
+                () => dispatchGitTool('krusch_git_semantic_search', { repository_id: 99999, query: 'auth', search_type: 'keyword' }),
+                /Repository '99999' not found/
+            );
+            await assert.rejects(
+                () => dispatchGitTool('krusch_git_search_symbols', { repository_id: 99999, query: 'auth' }),
+                /Repository '99999' not found/
+            );
+            await assert.rejects(
+                () => dispatchGitTool('krusch_git_file_symbols', { repository_id: 99999, file_path: 'index.js' }),
+                /Repository '99999' not found/
+            );
+        });
+    } finally {
+        if (prevSync === undefined) delete process.env.HYDRADB_GIT_SYNC;
+        else process.env.HYDRADB_GIT_SYNC = prevSync;
     }
 });
 

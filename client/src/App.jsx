@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import './index.css';
 
 const API_BASE = '';  // Use relative URLs — works with Vite proxy in dev and express.static in prod
@@ -55,12 +55,12 @@ export default function App() {
     };
   }, []);
 
-  const clearSearchResults = () => {
+  const clearSearchResults = useCallback(() => {
     setSearchResults([]);
     setSymbolResults([]);
-  };
+  }, []);
 
-  const selectRepository = (nextRepo) => {
+  const selectRepository = useCallback((nextRepo) => {
     treeAbortRef.current?.abort();
     blobAbortRef.current?.abort();
     symbolsAbortRef.current?.abort();
@@ -77,7 +77,7 @@ export default function App() {
     setTreePath([]);
     setIsLoadingTree(Boolean(nextRepo));
     setActiveRepo(nextRepo);
-  };
+  }, [clearSearchResults]);
 
   // Initial load: config + repositories
   useEffect(() => {
@@ -99,8 +99,7 @@ export default function App() {
         const list = Array.isArray(d) ? d : [];
         setRepos(list);
         if (list.length > 0) {
-          setIsLoadingTree(true);
-          setActiveRepo(list[0]);
+          selectRepository(list[0]);
         }
       })
       .catch(err => {
@@ -109,7 +108,7 @@ export default function App() {
       });
 
     return () => controller.abort();
-  }, []);
+  }, [selectRepository]);
 
   // Load root tree when activeRepo changes
   useEffect(() => {
@@ -421,6 +420,7 @@ export default function App() {
             <button 
               className={`mode-tab ${sidebarMode === 'tree' ? 'active' : ''}`}
               onClick={() => {
+                if (sidebarMode === 'tree') return;
                 clearSearchResults();
                 setIsSearching(false);
                 setSidebarMode('tree');
@@ -432,6 +432,7 @@ export default function App() {
             <button 
               className={`mode-tab ${sidebarMode === 'symbols' ? 'active' : ''}`}
               onClick={() => {
+                if (sidebarMode === 'symbols') return;
                 clearSearchResults();
                 setIsSearching(false);
                 setSidebarMode('symbols');
@@ -443,6 +444,7 @@ export default function App() {
             <button 
               className={`mode-tab ${sidebarMode === 'search' ? 'active' : ''}`}
               onClick={() => {
+                if (sidebarMode === 'search') return;
                 clearSearchResults();
                 setIsSearching(false);
                 setSidebarMode('search');
@@ -490,6 +492,7 @@ export default function App() {
                       key={t}
                       className={`type-pill ${symbolTypeFilter === t ? 'active' : ''}`}
                       onClick={() => {
+                        if (symbolTypeFilter === t) return;
                         clearSearchResults();
                         setIsSearching(false);
                         setSymbolTypeFilter(t);

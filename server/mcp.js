@@ -18,7 +18,8 @@ import {
     getSymbolsForBlob,
     getSymbolGraph,
     resolveBlobContentWithMeta,
-    isSensitiveRepoPath
+    isSensitiveRepoPath,
+    filterHydraRowsForSearchType
 } from './git-engine.js';
 
 import { getEmbedding, PRIORITY } from '../lib/embedding.js';
@@ -230,18 +231,23 @@ const { defineMcpTool, registerMcpHandlers, createMcpServer } = await loadMcpToo
 // Helper to resolve repository name/alias to integer ID
 async function resolveRepoId(repoParam, repoIdParam) {
     if (repoIdParam !== undefined && repoIdParam !== null) {
+        let parsed = null;
         if (typeof repoIdParam === 'number') {
-            return (Number.isInteger(repoIdParam) && repoIdParam >= 1 && repoIdParam <= MAX_INT4)
-                ? repoIdParam
-                : null;
+            if (Number.isInteger(repoIdParam) && repoIdParam >= 1 && repoIdParam <= MAX_INT4) {
+                parsed = repoIdParam;
+            }
+        } else if (typeof repoIdParam === 'string' && /^\d+$/.test(repoIdParam.trim())) {
+            const candidate = Number(repoIdParam.trim());
+            if (Number.isSafeInteger(candidate) && candidate >= 1 && candidate <= MAX_INT4) {
+                parsed = candidate;
+            }
         }
-        if (typeof repoIdParam === 'string' && /^\d+$/.test(repoIdParam.trim())) {
-            const parsed = Number(repoIdParam.trim());
-            return (Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= MAX_INT4)
-                ? parsed
-                : null;
+        if (parsed === null) return null;
+        const idRes = await pool.query(`SELECT id FROM repositories WHERE id = $1 LIMIT 1`, [parsed]);
+        if (idRes.rows.length > 0) {
+            return idRes.rows[0].id;
         }
-        return null;
+        throw new McpError(ErrorCode.InvalidParams, `Repository '${repoIdParam}' not found.`);
     }
     if (!repoParam) return null;
     const name = String(repoParam).trim();
@@ -722,13 +728,19 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             try {
                 resolvedRepoId = await resolveRepoId(repoParam, repository_id);
             } catch (pgErr) {
+                if (pgErr instanceof McpError || pgErr?.name === 'McpError') throw pgErr;
                 if (isHydraGitEnabled()) {
-                    const hydraResults = (await searchHydraCodeBlobs(searchQuery, limit, preservedRepoName || (repository_id != null ? String(repository_id) : null)))
-                        .filter(r => !isSensitiveRow(r));
+                    const rawHydraResults = (await searchHydraCodeBlobs(
+                        searchQuery,
+                        limit,
+                        preservedRepoName || (repository_id != null ? String(repository_id) : null),
+                        { search_type }
+                    )).filter(r => !isSensitiveRow(r));
+                    const hydraResults = filterHydraRowsForSearchType(rawHydraResults, searchQuery, search_type);
                     if (hydraResults.length === 0) {
                         return { content: [{ type: "text", text: "No relevant files found." }] };
                     }
-                    let output = `=== 🔍 ${search_type.toUpperCase()} Search Results (HydraDB fallback) ===\n`;
+                    let output = `=== 🔍 ${search_type.toUpperCase()} Search Results (HydraDB fallback — ${search_type} requested) ===\n`;
                     for (const r of hydraResults) {
                         const dateStr = r.last_seen_at ? new Date(r.last_seen_at).toISOString().split('T')[0] : 'unknown';
                         const projectTag = r.project ? `[${r.project}]` : '';
@@ -798,13 +810,17 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             try {
                 resolvedRepoId = await resolveRepoId(repoParam, repository_id);
             } catch (pgErr) {
+                if (pgErr instanceof McpError || pgErr?.name === 'McpError') throw pgErr;
                 if (isHydraGitEnabled()) {
                     const hydraResults = (await searchHydraCodeBlobs(searchQuery, limit, preservedRepoName || (repository_id != null ? String(repository_id) : null)))
                         .filter(r => !isSensitiveRow(r));
                     if (hydraResults.length === 0) {
-                        return { content: [{ type: "text", text: "No relevant files found." }] };
+                        return { content: [{ type: "text", text: `No symbols matching '${searchQuery}' found (HydraDB fallback).` }] };
                     }
-                    let output = `=== 🔍 ${search_type.toUpperCase()} Search Results (HydraDB fallback) ===\n`;
+                    let output = `=== 🔍 SYMBOL Search Results (HydraDB file fallback) ===\n`;
+                    if (symbol_type) {
+                        output += `Note: HydraDB file fallback cannot filter by symbol_type '${symbol_type}'.\n`;
+                    }
                     for (const r of hydraResults) {
                         const dateStr = r.last_seen_at ? new Date(r.last_seen_at).toISOString().split('T')[0] : 'unknown';
                         const projectTag = r.project ? `[${r.project}]` : '';
@@ -880,28 +896,64 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                 const escapedSuffix = escapeIlike(cleanFilePath);
 
                 let matchRes;
+                // Resolve exact file identity first against active repo_files (or legacy never-managed blobs)
+                // so a real symbol-free file (e.g., index.js) never falls through to suffix matches (e.g., pkg/index.js).
                 try {
                     matchRes = await pool.query(`
-                        SELECT DISTINCT s.repository_id, s.file_path
-                        FROM code_symbols s
-                        JOIN repositories r ON r.id = s.repository_id
-                        WHERE (s.file_path = $1 OR s.file_path = $2)
-                          AND ${SYMBOL_SNAPSHOT_MEMBERSHIP_SQL}
-                          ${resolvedRepoId ? 'AND s.repository_id = $3' : ''}
-                        ORDER BY s.repository_id ASC, s.file_path ASC
+                        SELECT DISTINCT rf.repository_id, rf.file_path
+                        FROM repo_files rf
+                        JOIN repositories r ON r.id = rf.repository_id
+                        WHERE r.active_snapshot_id IS NOT NULL
+                          AND rf.snapshot_id = r.active_snapshot_id
+                          AND (rf.file_path = $1 OR rf.file_path = $2)
+                          ${resolvedRepoId ? 'AND rf.repository_id = $3' : ''}
+                        UNION
+                        SELECT DISTINCT b.repository_id, b.file_path
+                        FROM blobs b
+                        JOIN repositories r ON r.id = b.repository_id
+                        WHERE r.active_snapshot_id IS NULL
+                          AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                          AND (b.file_path = $1 OR b.file_path = $2)
+                          ${resolvedRepoId ? 'AND b.repository_id = $3' : ''}
+                        ORDER BY repository_id ASC, file_path ASC
                         LIMIT 2
                     `, resolvedRepoId ? [cleanFilePath, rawFilePath, resolvedRepoId] : [cleanFilePath, rawFilePath]);
                 } catch (schemaErr) {
                     if (!isMissingSchemaError(schemaErr)) throw schemaErr;
                     matchRes = await pool.query(`
-                        SELECT DISTINCT s.repository_id, s.file_path
-                        FROM code_symbols s
-                        JOIN repositories r ON r.id = s.repository_id
-                        WHERE (s.file_path = $1 OR s.file_path = $2)
-                          ${resolvedRepoId ? 'AND s.repository_id = $3' : ''}
-                        ORDER BY s.repository_id ASC, s.file_path ASC
+                        SELECT DISTINCT b.repository_id, b.file_path
+                        FROM blobs b
+                        WHERE (b.file_path = $1 OR b.file_path = $2)
+                          ${resolvedRepoId ? 'AND b.repository_id = $3' : ''}
+                        ORDER BY b.repository_id ASC, b.file_path ASC
                         LIMIT 2
                     `, resolvedRepoId ? [cleanFilePath, rawFilePath, resolvedRepoId] : [cleanFilePath, rawFilePath]);
+                }
+
+                if (matchRes.rows.length === 0) {
+                    try {
+                        matchRes = await pool.query(`
+                            SELECT DISTINCT s.repository_id, s.file_path
+                            FROM code_symbols s
+                            JOIN repositories r ON r.id = s.repository_id
+                            WHERE (s.file_path = $1 OR s.file_path = $2)
+                              AND ${SYMBOL_SNAPSHOT_MEMBERSHIP_SQL}
+                              ${resolvedRepoId ? 'AND s.repository_id = $3' : ''}
+                            ORDER BY s.repository_id ASC, s.file_path ASC
+                            LIMIT 2
+                        `, resolvedRepoId ? [cleanFilePath, rawFilePath, resolvedRepoId] : [cleanFilePath, rawFilePath]);
+                    } catch (schemaErr) {
+                        if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+                        matchRes = await pool.query(`
+                            SELECT DISTINCT s.repository_id, s.file_path
+                            FROM code_symbols s
+                            JOIN repositories r ON r.id = s.repository_id
+                            WHERE (s.file_path = $1 OR s.file_path = $2)
+                              ${resolvedRepoId ? 'AND s.repository_id = $3' : ''}
+                            ORDER BY s.repository_id ASC, s.file_path ASC
+                            LIMIT 2
+                        `, resolvedRepoId ? [cleanFilePath, rawFilePath, resolvedRepoId] : [cleanFilePath, rawFilePath]);
+                    }
                 }
 
                 if (matchRes.rows.length === 0) {

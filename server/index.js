@@ -376,8 +376,8 @@ app.get('/api/search', async (req, res, next) => {
                 repoId = await resolveRepoParam(preservedRepoName);
             } catch (pgErr) {
                 if (isHydraGitEnabled()) {
-                    const hydraResults = await searchHydraCodeBlobs(queryText, limit, preservedRepoName);
-                    return res.json(hydraResults.filter(r => !isSensitiveRow(r)));
+                    const hydraResults = await searchHydraCodeBlobs(queryText, limit, preservedRepoName, { search_type: searchType });
+                    return res.json(git.filterHydraRowsForSearchType(hydraResults.filter(r => !isSensitiveRow(r)), queryText, searchType));
                 }
                 throw pgErr;
             }
