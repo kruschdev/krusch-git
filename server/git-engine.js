@@ -603,8 +603,8 @@ function isSensitiveRow(row) {
     );
 }
 
-const NON_SPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
-const NON_SPACED_SCRIPT_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]+|[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]+/gu;
+const NON_SPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script_Extensions=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
+const NON_SPACED_SCRIPT_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script_Extensions=Katakana}\p{Script=Hangul}\p{Script=Thai}]+|[^\p{Script=Han}\p{Script=Hiragana}\p{Script_Extensions=Katakana}\p{Script=Hangul}\p{Script=Thai}]+/gu;
 const UNICODE_TOKEN_RE = /[\p{L}\p{N}\p{M}_-]+/gu;
 const UNICODE_ALNUM_RE = /[\p{L}\p{N}]/u;
 
@@ -2343,12 +2343,13 @@ function doesEdgeTargetMatchFile(sourcePath, targetPath, targetFilePath) {
         const aliasClean = aliasNorm.replace(/^\.\//, '').replace(/\/+$/, '');
         if (matchesExactResolved(aliasClean)) return true;
         if (matchesExactResolved(`src/${aliasClean}`)) return true;
-        const srcIdx = cleanTargetFile.indexOf('/src/');
-        if (srcIdx > 0) {
+        let srcIdx = cleanTargetFile.lastIndexOf('/src/');
+        while (srcIdx > 0) {
             const pkgPrefix = cleanTargetFile.slice(0, srcIdx);
             if (cleanSource.startsWith(`${pkgPrefix}/`) && matchesExactResolved(`${pkgPrefix}/src/${aliasClean}`)) {
                 return true;
             }
+            srcIdx = cleanTargetFile.lastIndexOf('/src/', srcIdx - 1);
         }
         if (aliasClean.includes('/')) {
             if (cleanTargetFile.endsWith(`/${aliasClean}`)) return true;
@@ -2433,7 +2434,7 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                 const dirPlusBase = escapeIlike(`${dirName}/${baseName}`);
                 const dirBase = path.posix.basename(dirName);
                 const escapedDirBase = escapeIlike(dirBase);
-                const srcPrefixMatch = cleanFilePath.match(/(?:^|\/)src\/(.+)$/);
+                const srcPrefixMatch = cleanFilePath.match(/^(?:.*\/)?src\/(.+)$/);
                 const aliasCandidatesSet = new Set();
                 if (srcPrefixMatch) {
                     const srcRelPath = srcPrefixMatch[1];

@@ -1402,6 +1402,121 @@ test('Round 4 [P1]: filterHydraRowsForSearchType enforces Latin boundaries in mi
     );
 });
 
+test('Round 5 [P1]: nested src/ aliases resolve against the package-local last src/ ancestor', async () => {
+    const cfgQueries = [];
+    const cfgGraph = await getSymbolGraph('services/src/Web/ClientApp/src/config.ts', 5, {
+        queryFn: async (sql, params) => {
+            cfgQueries.push({ sql, params });
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'services/src/Web/ClientApp/src/app.ts', target_path: '@/config', relation: 'imports', symbols: ['cfg'] },
+                        { source_path: 'services/src/Web/OtherApp/src/app.ts', target_path: '@/config', relation: 'imports', symbols: ['siblingCfg'] },
+                        { source_path: 'services/src/app.ts', target_path: '@/config', relation: 'imports', symbols: ['outerCfg'] },
+                        { source_path: 'services/src/app.ts', target_path: '@/Web/ClientApp/src/config', relation: 'imports', symbols: ['outerExplicitCfg'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    const cfgDepSql = cfgQueries.find(q => /SELECT source_path, target_path/i.test(q.sql));
+    assert.ok(cfgDepSql);
+    assert.deepEqual(
+        [...cfgDepSql.params[9]].sort(),
+        ['@/config', '@/config.ts', '~/config', '~/config.ts']
+    );
+    assert.deepEqual(
+        cfgGraph.dependents.map(d => d.source_path).sort(),
+        ['services/src/Web/ClientApp/src/app.ts', 'services/src/app.ts']
+    );
+    assert.deepEqual(
+        cfgGraph.dependents.find(d => d.source_path === 'services/src/app.ts').symbols,
+        ['outerExplicitCfg']
+    );
+
+    const widgetQueries = [];
+    const widgetsGraph = await getSymbolGraph('services/src/Web/ClientApp/src/widgets/index.ts', 5, {
+        queryFn: async (sql, params) => {
+            widgetQueries.push({ sql, params });
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'services/src/Web/ClientApp/src/app.ts', target_path: '~/widgets', relation: 'imports', symbols: ['Widgets'] },
+                        { source_path: 'services/src/Web/OtherApp/src/app.ts', target_path: '~/widgets', relation: 'imports', symbols: ['siblingWidgets'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    const widgetDepSql = widgetQueries.find(q => /SELECT source_path, target_path/i.test(q.sql));
+    assert.ok(widgetDepSql);
+    assert.ok(widgetDepSql.params[10].includes('~/widgets'));
+    assert.ok(widgetDepSql.params[10].includes('@/widgets/index.ts'));
+    assert.ok(!widgetDepSql.params[10].some(p => p.includes('Web/ClientApp')));
+    assert.deepEqual(
+        widgetsGraph.dependents.map(d => d.source_path),
+        ['services/src/Web/ClientApp/src/app.ts']
+    );
+
+    const rootIndexGraph = await getSymbolGraph('services/src/Web/ClientApp/src/index.ts', 5, {
+        queryFn: async (sql) => {
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'services/src/Web/ClientApp/src/app.ts', target_path: '@/', relation: 'imports', symbols: ['Root'] },
+                        { source_path: 'services/src/Web/OtherApp/src/app.ts', target_path: '@/', relation: 'imports', symbols: ['siblingRoot'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    assert.deepEqual(
+        rootIndexGraph.dependents.map(d => d.source_path),
+        ['services/src/Web/ClientApp/src/app.ts']
+    );
+});
+
+test('Round 5 [P1]: filterHydraRowsForSearchType matches Japanese Katakana prolonged sound mark substrings while preserving Latin boundaries', () => {
+    const rows = [
+        { file_path: 'jp-user.js', file_name: 'jp-user.js', summary: 'ユーザー登録処理' },
+        { file_path: 'jp-user-short.js', file_name: 'jp-user-short.js', summary: 'ユーザ登録処理' },
+        { file_path: 'jp-server.js', file_name: 'jp-server.js', summary: 'サーバー設定' },
+        { file_path: 'jp-api-exact.js', file_name: 'jp-api-exact.js', summary: 'ユーザーAPI' },
+        { file_path: 'jp-api-long.js', file_name: 'jp-api-long.js', summary: 'ユーザーAPIClient' },
+        { file_path: 'zh-cafe.js', file_name: 'zh-cafe.js', summary: '用户café' },
+        { file_path: 'zh-cafeteria.js', file_name: 'zh-cafeteria.js', summary: '用户caféteria' },
+        { file_path: 'zh-api-exact.js', file_name: 'zh-api-exact.js', summary: '登录API' },
+        { file_path: 'zh-api-long.js', file_name: 'zh-api-long.js', summary: '登录APIClient' }
+    ];
+
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, 'ユーザー', 'keyword').map(r => r.file_path).sort(),
+        ['jp-api-exact.js', 'jp-api-long.js', 'jp-user.js']
+    );
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, 'サーバー', 'keyword').map(r => r.file_path),
+        ['jp-server.js']
+    );
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, 'ユーザーAPI', 'keyword').map(r => r.file_path),
+        ['jp-api-exact.js']
+    );
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, '用户café', 'keyword').map(r => r.file_path),
+        ['zh-cafe.js']
+    );
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, '登录API', 'keyword').map(r => r.file_path),
+        ['zh-api-exact.js']
+    );
+});
+
 after(async () => {
     await pool.end();
 });
