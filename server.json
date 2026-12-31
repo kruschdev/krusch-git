@@ -7,12 +7,12 @@
     "url": "https://github.com/kruschdev/krusch-git",
     "source": "github"
   },
-  "version": "1.2.4",
+  "version": "1.2.5",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "krusch-git",
-      "version": "1.2.4",
+      "version": "1.2.5",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"

@@ -1208,7 +1208,7 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
 }
 
 const server = new Server(
-    { name: "krusch-git", version: "1.2.4" },
+    { name: "krusch-git", version: "1.2.5" },
     { capabilities: { tools: {} } }
 );
 

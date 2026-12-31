@@ -1,4 +1,4 @@
-# Krusch-Git MCP Tool Reference (v1.2.4)
+# Krusch-Git MCP Tool Reference (v1.2.5)
 
 > Authoritative specification for all Model Context Protocol (MCP) tools provided by `krusch-git`.
 

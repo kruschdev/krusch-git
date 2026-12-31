@@ -1,5 +1,6 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -313,8 +314,9 @@ test('Audit Batch 3: bin/cli.js supports --help and --version cleanly', async ()
     const helpRes = await execFileAsync(process.execPath, [cliPath, '--help'], { timeout: 5000 });
     assert.match(helpRes.stdout, /Usage: krusch-git/i);
 
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
     const verRes = await execFileAsync(process.execPath, [cliPath, '--version'], { timeout: 5000 });
-    assert.strictEqual(verRes.stdout.trim(), '1.2.4');
+    assert.strictEqual(verRes.stdout.trim(), pkg.version);
 });
 
 test('Audit Delta: sensitive blob guards, DB file_name bypass, boolean repo_id, HydraDB metadata fallback, and invalid DATABASE_URL', async () => {
