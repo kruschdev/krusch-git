@@ -48,21 +48,28 @@ test('MCP Server: exposes canonical krusch_git_* tools and aliases pg_git_*', as
         ];
         assert.deepStrictEqual(toolNames, expected, 'All advertised tools must use krusch_git_* prefix');
 
-        // 2. Call canonical tool
-        const resCanonical = await client.callTool({
-            name: 'krusch_git_list_repos',
-            arguments: {}
-        });
-        assert.ok(resCanonical.content && resCanonical.content.length > 0);
-        assert.ok(!resCanonical.isError, 'Canonical tool call should succeed');
+        // 2 & 3. Call canonical tool and legacy aliased tool (pg_git_list_repos).
+        // Retry briefly if concurrent test suites create/delete temporary repos in shared PG between calls.
+        let resCanonical;
+        let resLegacy;
+        for (let attempt = 0; attempt < 4; attempt++) {
+            resCanonical = await client.callTool({
+                name: 'krusch_git_list_repos',
+                arguments: {}
+            });
+            assert.ok(resCanonical.content && resCanonical.content.length > 0);
+            assert.ok(!resCanonical.isError, 'Canonical tool call should succeed');
 
-        // 3. Call legacy aliased tool (pg_git_list_repos)
-        const resLegacy = await client.callTool({
-            name: 'pg_git_list_repos',
-            arguments: {}
-        });
-        assert.ok(resLegacy.content && resLegacy.content.length > 0);
-        assert.ok(!resLegacy.isError, 'Legacy aliased tool call should succeed');
+            resLegacy = await client.callTool({
+                name: 'pg_git_list_repos',
+                arguments: {}
+            });
+            assert.ok(resLegacy.content && resLegacy.content.length > 0);
+            assert.ok(!resLegacy.isError, 'Legacy aliased tool call should succeed');
+
+            if (resLegacy.content[0]?.text === resCanonical.content[0]?.text) break;
+            if (attempt < 3) await new Promise(r => setTimeout(r, 25));
+        }
         assert.deepStrictEqual(resLegacy.content, resCanonical.content, 'Alias should produce identical output');
 
         // 4. Test AGENTS.md calling convention with { repo, query } on search_symbols

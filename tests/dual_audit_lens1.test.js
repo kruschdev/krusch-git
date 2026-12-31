@@ -1564,6 +1564,24 @@ test('Round 5 [P1]: filterHydraRowsForSearchType matches Japanese Katakana prolo
     );
 });
 
+test('CI regression: read_blob rejects path traversal before repo lookup even on unseeded DB', async () => {
+    await assert.rejects(
+        () => dispatchGitTool('krusch_git_read_blob', {
+            repo: 'unseeded-ci-repo-xyz',
+            file_path: '../krusch-context-mcp/package.json'
+        }),
+        /escapes repository root/
+    );
+
+    await assert.rejects(
+        () => dispatchGitTool('krusch_git_read_blob', {
+            repo: 'unseeded-ci-repo-xyz',
+            file_path: '..\\secret.txt'
+        }),
+        /escapes repository root/
+    );
+});
+
 after(async () => {
     await pool.end();
 });

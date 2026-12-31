@@ -489,6 +489,14 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             if (cleanFilePath && isSensitiveRepoPath(cleanFilePath)) {
                 throw new McpError(ErrorCode.InvalidParams, `Access denied: sensitive file path '${cleanFilePath}' is blocked.`);
             }
+            if (cleanFilePath) {
+                const virtualRoot = path.resolve(PROJECTS_ROOT, '__repo__');
+                const normalizedTarget = path.resolve(virtualRoot, cleanFilePath.replace(/\\/g, '/'));
+                const relToVirtual = path.relative(virtualRoot, normalizedTarget);
+                if (escapesRoot(relToVirtual) || relToVirtual === '') {
+                    throw new McpError(ErrorCode.InvalidParams, `Access denied: '${cleanFilePath}' escapes repository root.`);
+                }
+            }
 
             let blob = null;
             let resolvedRepoId = null;
@@ -1246,7 +1254,6 @@ async function shutdown(timeoutMs = SHUTDOWN_TIMEOUT_MS) {
                     console.error(`[krusch-git] Shutdown timed out after ${effectiveTimeout}ms; forcing exit.`);
                     resolve();
                 }, effectiveTimeout);
-                timer.unref?.();
             })
         ]);
     } finally {

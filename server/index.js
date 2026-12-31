@@ -559,7 +559,6 @@ async function shutdown(timeoutMs = SHUTDOWN_TIMEOUT_MS) {
                     console.error(`[pg-git] Shutdown timed out after ${effectiveTimeout}ms; forcing exit.`);
                     resolve();
                 }, effectiveTimeout);
-                timer.unref?.();
             })
         ]);
     } finally {
