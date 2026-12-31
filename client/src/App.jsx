@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef } from 'react';
 import './index.css';
 
 const API_BASE = '';  // Use relative URLs — works with Vite proxy in dev and express.static in prod
@@ -32,6 +32,8 @@ export default function App() {
   // Graph & Symbols state
   const [graphData, setGraphData] = useState(null);
   const [fileSymbols, setFileSymbols] = useState([]);
+  const [symbolsError, setSymbolsError] = useState(null);
+  const [graphError, setGraphError] = useState(null);
   const [activeTab, setActiveTab] = useState('code'); // 'code' | 'graph' | 'symbols'
   const [highlightLine, setHighlightLine] = useState(null);
 
@@ -41,13 +43,41 @@ export default function App() {
 
   const treeAbortRef = useRef(null);
   const blobAbortRef = useRef(null);
+  const symbolsAbortRef = useRef(null);
+  const graphAbortRef = useRef(null);
 
   useEffect(() => {
     return () => {
       treeAbortRef.current?.abort();
       blobAbortRef.current?.abort();
+      symbolsAbortRef.current?.abort();
+      graphAbortRef.current?.abort();
     };
   }, []);
+
+  const clearSearchResults = () => {
+    setSearchResults([]);
+    setSymbolResults([]);
+  };
+
+  const selectRepository = (nextRepo) => {
+    treeAbortRef.current?.abort();
+    blobAbortRef.current?.abort();
+    symbolsAbortRef.current?.abort();
+    graphAbortRef.current?.abort();
+    setActiveBlob(null);
+    setFileSymbols([]);
+    setGraphData(null);
+    setSymbolsError(null);
+    setGraphError(null);
+    clearSearchResults();
+    setIsSearching(false);
+    setHighlightLine(null);
+    setTree([]);
+    setTreePath([]);
+    setIsLoadingTree(Boolean(nextRepo));
+    setActiveRepo(nextRepo);
+  };
 
   // Initial load: config + repositories
   useEffect(() => {
@@ -69,6 +99,7 @@ export default function App() {
         const list = Array.isArray(d) ? d : [];
         setRepos(list);
         if (list.length > 0) {
+          setIsLoadingTree(true);
           setActiveRepo(list[0]);
         }
       })
@@ -80,27 +111,19 @@ export default function App() {
     return () => controller.abort();
   }, []);
 
-  // Load root tree and reset viewer state when activeRepo changes
+  // Load root tree when activeRepo changes
   useEffect(() => {
     treeAbortRef.current?.abort();
     blobAbortRef.current?.abort();
-    setActiveBlob(null);
-    setFileSymbols([]);
-    setGraphData(null);
-    setHighlightLine(null);
+    symbolsAbortRef.current?.abort();
+    graphAbortRef.current?.abort();
 
     if (!activeRepo) {
-      setTree([]);
-      setTreePath([]);
-      setIsLoadingTree(false);
       return undefined;
     }
 
     const controller = new AbortController();
     treeAbortRef.current = controller;
-    setTree([]);
-    setTreePath([]);
-    setIsLoadingTree(true);
 
     fetchJson(`${API_BASE}/api/repos/${encodeURIComponent(activeRepo.id)}/tree`, controller.signal)
       .then(d => {
@@ -175,60 +198,97 @@ export default function App() {
     }
   };
 
+  const fetchBlobSymbols = (blobId, effectiveRepoId, filePath) => {
+    symbolsAbortRef.current?.abort();
+    const controller = new AbortController();
+    symbolsAbortRef.current = controller;
+    setSymbolsError(null);
+    const encodedBlobId = encodeURIComponent(blobId);
+    const qsParams = new URLSearchParams();
+    if (effectiveRepoId) qsParams.set('repo', String(effectiveRepoId));
+    if (filePath) qsParams.set('path', String(filePath));
+    const qs = qsParams.toString() ? `?${qsParams.toString()}` : '';
+    fetchJson(`${API_BASE}/api/blobs/${encodedBlobId}/symbols${qs}`, controller.signal)
+      .then(syms => {
+        if (controller.signal.aborted) return;
+        setFileSymbols(Array.isArray(syms) ? syms : []);
+        setSymbolsError(null);
+      })
+      .catch(err => {
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        setFileSymbols([]);
+        setSymbolsError(err?.message || 'Failed to load symbols');
+      });
+  };
+
+  const fetchBlobGraph = (effectiveRepoId, resolvedPath) => {
+    graphAbortRef.current?.abort();
+    if (!effectiveRepoId || !resolvedPath) {
+      setGraphData(null);
+      setGraphError(null);
+      return;
+    }
+    const controller = new AbortController();
+    graphAbortRef.current = controller;
+    setGraphError(null);
+    const pathParam = encodeURIComponent(resolvedPath);
+    const repoParam = encodeURIComponent(effectiveRepoId);
+    fetchJson(`${API_BASE}/api/graph?file=${pathParam}&repo=${repoParam}`, controller.signal)
+      .then(g => {
+        if (controller.signal.aborted) return;
+        if (g && Array.isArray(g.imports) && Array.isArray(g.dependents)) {
+          setGraphData(g);
+          setGraphError(null);
+        } else {
+          setGraphData(null);
+          setGraphError('Invalid graph response');
+        }
+      })
+      .catch(err => {
+        if (err?.name === 'AbortError' || controller.signal.aborted) return;
+        setGraphData(null);
+        setGraphError(err?.message || 'Failed to load dependency graph');
+      });
+  };
+
   // Load blob content and related graph/symbols
   const loadBlob = async (blobId, fileName, filePath, targetRepoId = null) => {
     blobAbortRef.current?.abort();
+    symbolsAbortRef.current?.abort();
+    graphAbortRef.current?.abort();
     const controller = new AbortController();
     blobAbortRef.current = controller;
     const encodedBlobId = encodeURIComponent(blobId);
+    const effectiveRepoId = targetRepoId || activeRepo?.id || null;
+    const qsParams = new URLSearchParams();
+    if (effectiveRepoId) qsParams.set('repo', String(effectiveRepoId));
+    if (filePath) qsParams.set('path', String(filePath));
+    const qs = qsParams.toString() ? `?${qsParams.toString()}` : '';
+
+    setHighlightLine(null);
     setFileSymbols([]);
     setGraphData(null);
+    setSymbolsError(null);
+    setGraphError(null);
 
     try {
-      const data = await fetchJson(`${API_BASE}/api/blobs/${encodedBlobId}`, controller.signal);
+      const data = await fetchJson(`${API_BASE}/api/blobs/${encodedBlobId}${qs}`, controller.signal);
       if (controller.signal.aborted) return false;
       const resolvedPath = filePath || data.file_path || '';
       setActiveBlob({
         id: data.id,
         name: fileName || data.file_name || data.id,
         path: resolvedPath,
+        repoId: effectiveRepoId,
         content: data.content || '',
         size: data.size,
-        is_binary: data.is_binary
+        is_binary: data.is_binary,
+        content_source: data.content_source || 'inline',
+        content_drifted: Boolean(data.content_drifted)
       });
 
-      // Fetch symbols for this blob
-      fetchJson(`${API_BASE}/api/blobs/${encodedBlobId}/symbols`, controller.signal)
-        .then(syms => {
-          if (controller.signal.aborted) return;
-          setFileSymbols(Array.isArray(syms) ? syms : []);
-        })
-        .catch(err => {
-          if (err?.name === 'AbortError' || controller.signal.aborted) return;
-          setFileSymbols([]);
-        });
-
-      // Fetch dependency graph for this file
-      const effectiveRepoId = targetRepoId || activeRepo?.id;
-      if (effectiveRepoId && resolvedPath) {
-        const pathParam = encodeURIComponent(resolvedPath);
-        const repoParam = encodeURIComponent(effectiveRepoId);
-        fetchJson(`${API_BASE}/api/graph?file=${pathParam}&repo=${repoParam}`, controller.signal)
-          .then(g => {
-            if (controller.signal.aborted) return;
-            if (g && Array.isArray(g.imports) && Array.isArray(g.dependents)) {
-              setGraphData(g);
-            } else {
-              setGraphData(null);
-            }
-          })
-          .catch(err => {
-            if (err?.name === 'AbortError' || controller.signal.aborted) return;
-            setGraphData(null);
-          });
-      } else {
-        setGraphData(null);
-      }
+      fetchBlobSymbols(blobId, effectiveRepoId, resolvedPath);
+      fetchBlobGraph(effectiveRepoId, resolvedPath);
       return true;
     } catch (err) {
       if (err?.name === 'AbortError' || controller.signal.aborted) return false;
@@ -240,9 +300,6 @@ export default function App() {
   // Debounced search for symbols & hybrid vector search
   useEffect(() => {
     if (!searchQuery.trim()) {
-      setSearchResults([]);
-      setSymbolResults([]);
-      setIsSearching(false);
       return undefined;
     }
 
@@ -344,7 +401,7 @@ export default function App() {
               value={activeRepo ? activeRepo.id : ''} 
               onChange={(e) => {
                 const found = repos.find(r => r.id === parseInt(e.target.value, 10));
-                setActiveRepo(found || null);
+                selectRepository(found || null);
               }}
               className="repo-dropdown"
             >
@@ -363,21 +420,33 @@ export default function App() {
           <div className="mode-tabs">
             <button 
               className={`mode-tab ${sidebarMode === 'tree' ? 'active' : ''}`}
-              onClick={() => setSidebarMode('tree')}
+              onClick={() => {
+                clearSearchResults();
+                setIsSearching(false);
+                setSidebarMode('tree');
+              }}
               title="File Tree Explorer"
             >
               📂 Tree
             </button>
             <button 
               className={`mode-tab ${sidebarMode === 'symbols' ? 'active' : ''}`}
-              onClick={() => setSidebarMode('symbols')}
+              onClick={() => {
+                clearSearchResults();
+                setIsSearching(false);
+                setSidebarMode('symbols');
+              }}
               title="AST Symbol Search"
             >
               🧩 Symbols
             </button>
             <button 
               className={`mode-tab ${sidebarMode === 'search' ? 'active' : ''}`}
-              onClick={() => setSidebarMode('search')}
+              onClick={() => {
+                clearSearchResults();
+                setIsSearching(false);
+                setSidebarMode('search');
+              }}
               title="Hybrid Semantic Search"
             >
               🔍 Semantic
@@ -392,12 +461,25 @@ export default function App() {
                   type="text"
                   placeholder={sidebarMode === 'symbols' ? "Find functions, classes, routes..." : "Semantic code search (BM25 + vectors)..."}
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => {
+                    clearSearchResults();
+                    setIsSearching(false);
+                    setSearchQuery(e.target.value);
+                  }}
                   className="search-input"
                   autoFocus
                 />
                 {searchQuery && (
-                  <button className="clear-btn" onClick={() => setSearchQuery('')}>×</button>
+                  <button
+                    className="clear-btn"
+                    onClick={() => {
+                      clearSearchResults();
+                      setIsSearching(false);
+                      setSearchQuery('');
+                    }}
+                  >
+                    ×
+                  </button>
                 )}
               </div>
 
@@ -407,7 +489,11 @@ export default function App() {
                     <button 
                       key={t}
                       className={`type-pill ${symbolTypeFilter === t ? 'active' : ''}`}
-                      onClick={() => setSymbolTypeFilter(t)}
+                      onClick={() => {
+                        clearSearchResults();
+                        setIsSearching(false);
+                        setSymbolTypeFilter(t);
+                      }}
                     >
                       {t || 'all'}
                     </button>
@@ -450,6 +536,8 @@ export default function App() {
                             if (item.type === 'tree') {
                               navigateIntoSubtree(item.name, item.object_id);
                             } else if (item.type === 'blob') {
+                              setHighlightLine(null);
+                              setActiveTab('code');
                               loadBlob(item.object_id, item.name, relPath);
                             }
                           }}
@@ -545,13 +633,13 @@ export default function App() {
               className={`main-tab ${activeTab === 'graph' ? 'active' : ''}`}
               onClick={() => setActiveTab('graph')}
             >
-              🕸️ Dependency Graph {graphData ? `(${(graphData.dependents?.length || 0) + (graphData.imports?.length || 0)})` : ''}
+              🕸️ Dependency Graph {graphError ? '⚠️' : (graphData ? `(${(graphData.dependents?.length || 0) + (graphData.imports?.length || 0)})` : '')}
             </button>
             <button 
               className={`main-tab ${activeTab === 'symbols' ? 'active' : ''}`}
               onClick={() => setActiveTab('symbols')}
             >
-              🧩 File Symbols ({fileSymbols.length})
+              🧩 File Symbols {symbolsError ? '⚠️' : `(${fileSymbols.length})`}
             </button>
           </div>
 
@@ -567,6 +655,22 @@ export default function App() {
                       <span className="bc-path">{activeBlob.path || activeBlob.name}</span>
                       <span className="bc-meta">{activeBlob.size} bytes • SHA: {activeBlob.id.substring(0, 8)}</span>
                     </div>
+                    {(activeBlob.content_drifted || activeBlob.content_source === 'summary') && (
+                      <div
+                        role="alert"
+                        style={{
+                          padding: '8px 16px',
+                          fontSize: '0.78rem',
+                          backgroundColor: activeBlob.content_drifted ? 'rgba(245, 158, 11, 0.14)' : 'rgba(59, 130, 246, 0.12)',
+                          borderBottom: `1px solid ${activeBlob.content_drifted ? 'rgba(245, 158, 11, 0.4)' : 'rgba(59, 130, 246, 0.35)'}`,
+                          color: activeBlob.content_drifted ? '#fcd34d' : '#93c5fd'
+                        }}
+                      >
+                        {activeBlob.content_drifted
+                          ? '⚠️ Content drift detected: the file on disk no longer matches the indexed SHA-1. Line numbers and extracted symbols may be stale until re-indexed.'
+                          : 'ℹ️ Summary fallback: full source bytes are unavailable on disk; showing the indexed summary only.'}
+                      </div>
+                    )}
                     {activeBlob.is_binary ? (
                       <div className="binary-notice">{activeBlob.content}</div>
                     ) : (
@@ -598,7 +702,22 @@ export default function App() {
 
             {activeTab === 'graph' && (
               <div className="graph-viewer-container">
-                {!graphData ? (
+                {graphError ? (
+                  <div className="placeholder-state">
+                    <div className="placeholder-icon">⚠️</div>
+                    <div className="placeholder-title">Failed to Load Dependency Graph</div>
+                    <div className="placeholder-desc">{graphError}</div>
+                    {activeBlob && (
+                      <button
+                        className="type-pill active"
+                        style={{ marginTop: '12px', padding: '6px 14px' }}
+                        onClick={() => fetchBlobGraph(activeBlob.repoId || activeRepo?.id, activeBlob.path)}
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                ) : !graphData ? (
                   <div className="placeholder-state">
                     <div className="placeholder-icon">🕸️</div>
                     <div className="placeholder-title">No Dependency Graph Loaded</div>
@@ -660,7 +779,22 @@ export default function App() {
 
             {activeTab === 'symbols' && (
               <div className="file-symbols-container">
-                {fileSymbols.length === 0 ? (
+                {symbolsError ? (
+                  <div className="placeholder-state">
+                    <div className="placeholder-icon">⚠️</div>
+                    <div className="placeholder-title">Failed to Load File Symbols</div>
+                    <div className="placeholder-desc">{symbolsError}</div>
+                    {activeBlob && (
+                      <button
+                        className="type-pill active"
+                        style={{ marginTop: '12px', padding: '6px 14px' }}
+                        onClick={() => fetchBlobSymbols(activeBlob.id, activeBlob.repoId || activeRepo?.id, activeBlob.path)}
+                      >
+                        Retry
+                      </button>
+                    )}
+                  </div>
+                ) : fileSymbols.length === 0 ? (
                   <div className="placeholder-state">
                     <div className="placeholder-icon">🧩</div>
                     <div className="placeholder-title">No Symbols Extracted</div>

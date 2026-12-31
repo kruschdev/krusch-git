@@ -9,6 +9,7 @@ import { pool } from '../db/pool.js';
 import dotenv from 'dotenv';
 
 import { ollamaQueue, getEmbeddingCacheStats } from '../lib/embedding.js';
+import { isHydraGitEnabled, searchHydraCodeBlobs } from '../lib/hydradb-bridge.js';
 
 dotenv.config({ quiet: true });
 
@@ -23,6 +24,32 @@ const explicitOrigins = allowedOriginsEnv
 
 const MAX_INT4 = 2147483647;
 const VALID_SEARCH_TYPES = new Set(['hybrid', 'semantic', 'keyword']);
+const SYMBOL_SNAPSHOT_MEMBERSHIP_SQL = `(
+    (
+        r.active_snapshot_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+    )
+    OR EXISTS (
+        SELECT 1 FROM repo_files rf
+        WHERE rf.repository_id = s.repository_id
+          AND rf.file_path = s.file_path
+          AND rf.blob_id = s.blob_id
+          AND r.active_snapshot_id IS NOT NULL
+          AND rf.snapshot_id = r.active_snapshot_id
+    )
+)`;
+
+function isMissingSchemaError(err) {
+    return Boolean(err && (err.code === '42P01' || err.code === '42703'));
+}
+
+function isSensitiveRow(row) {
+    if (!row || typeof row !== 'object') return false;
+    return (
+        (row.file_path && git.isSensitiveRepoPath(row.file_path)) ||
+        (row.file_name && git.isSensitiveRepoPath(row.file_name))
+    );
+}
 
 function firstQueryScalar(value) {
     if (Array.isArray(value)) return value[0];
@@ -229,17 +256,39 @@ app.get('/api/blobs/:id', async (req, res, next) => {
         if (!blobId || blobId.includes('\0')) {
             return res.status(400).json({ error: 'Invalid blob ID' });
         }
-        const blob = await git.getBlob(blobId);
+        let repoId = null;
+        const rawRepo = firstQueryScalar(req.query.repo ?? req.query.repository_id);
+        if (rawRepo !== undefined && String(rawRepo).trim() !== '') {
+            repoId = await resolveRepoParam(rawRepo);
+            if (!repoId) {
+                const safeRepoLabel = String(rawRepo).replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
+                return res.status(404).json({ error: `Repository '${safeRepoLabel}' not found` });
+            }
+        }
+        const rawPath = firstQueryScalar(req.query.path ?? req.query.file_path);
+        if (typeof rawPath === 'string' && rawPath.includes('\0')) {
+            return res.status(400).json({ error: 'Invalid file path' });
+        }
+        const filePath = (rawPath !== undefined && String(rawPath).trim() !== '')
+            ? String(rawPath).trim().replace(/^[/\\]+/, '').slice(0, 512)
+            : null;
+        if (filePath && git.isSensitiveRepoPath(filePath)) {
+            return res.status(403).json({ error: 'Forbidden: sensitive file path' });
+        }
+
+        const blob = await git.getBlob(blobId, undefined, repoId, filePath);
         if (!blob) {
             return res.status(404).json({ error: 'Blob not found' });
         }
         if ((blob.file_path && git.isSensitiveRepoPath(blob.file_path)) || (blob.file_name && git.isSensitiveRepoPath(blob.file_name))) {
             return res.status(403).json({ error: 'Forbidden: sensitive file path' });
         }
-        const buffer = await git.resolveBlobContent(blob);
+        const { buffer, contentSource, contentDrifted } = await git.resolveBlobContentWithMeta(blob);
         let isBinary = false;
         let content = '';
+        let resolvedSource = 'inline';
         if (buffer) {
+            resolvedSource = contentSource || (blob.storage_mode === 'pointer' ? 'pointer' : 'inline');
             isBinary = buffer.subarray(0, 1024).includes(0);
             if (isBinary) {
                 content = `[Binary file: ${blob.file_name || blob.id} (${buffer.length} bytes)]`;
@@ -251,6 +300,7 @@ app.get('/api/blobs/:id', async (req, res, next) => {
             }
         } else if (blob.summary) {
             content = blob.summary;
+            resolvedSource = 'summary';
         } else {
             return res.status(404).json({ error: 'Blob content unavailable on disk' });
         }
@@ -260,7 +310,9 @@ app.get('/api/blobs/:id', async (req, res, next) => {
             file_name: blob.file_name,
             file_path: blob.file_path,
             is_binary: isBinary,
-            content
+            content,
+            content_source: resolvedSource,
+            content_drifted: Boolean(contentDrifted)
         });
     } catch (err) {
         next(err);
@@ -273,7 +325,26 @@ app.get('/api/blobs/:id/symbols', async (req, res, next) => {
         if (!blobId || blobId.includes('\0')) {
             return res.status(400).json({ error: 'Invalid blob ID' });
         }
-        const symbols = await git.getSymbolsForBlob(blobId);
+        let repoId = null;
+        const rawRepo = firstQueryScalar(req.query.repo ?? req.query.repository_id);
+        if (rawRepo !== undefined && String(rawRepo).trim() !== '') {
+            repoId = await resolveRepoParam(rawRepo);
+            if (!repoId) {
+                const safeRepoLabel = String(rawRepo).replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
+                return res.status(404).json({ error: `Repository '${safeRepoLabel}' not found` });
+            }
+        }
+        const rawPath = firstQueryScalar(req.query.path ?? req.query.file_path);
+        if (typeof rawPath === 'string' && rawPath.includes('\0')) {
+            return res.status(400).json({ error: 'Invalid file path' });
+        }
+        const filePath = (rawPath !== undefined && String(rawPath).trim() !== '')
+            ? String(rawPath).trim().replace(/^[/\\]+/, '').slice(0, 512)
+            : null;
+        if (filePath && git.isSensitiveRepoPath(filePath)) {
+            return res.status(403).json({ error: 'Forbidden: sensitive file path' });
+        }
+        const symbols = await git.getSymbolsForBlob(blobId, repoId, filePath);
         res.json(symbols || []);
     } catch (err) {
         next(err);
@@ -297,10 +368,21 @@ app.get('/api/search', async (req, res, next) => {
 
         let repoId = null;
         const rawRepo = firstQueryScalar(req.query.repo ?? req.query.project);
-        if (rawRepo !== undefined && String(rawRepo).trim() !== '') {
-            repoId = await resolveRepoParam(rawRepo);
+        const preservedRepoName = (rawRepo !== undefined && String(rawRepo).trim() !== '')
+            ? String(rawRepo).trim()
+            : null;
+        if (preservedRepoName !== null) {
+            try {
+                repoId = await resolveRepoParam(preservedRepoName);
+            } catch (pgErr) {
+                if (isHydraGitEnabled()) {
+                    const hydraResults = await searchHydraCodeBlobs(queryText, limit, preservedRepoName);
+                    return res.json(hydraResults.filter(r => !isSensitiveRow(r)));
+                }
+                throw pgErr;
+            }
             if (!repoId) {
-                const safeRepoLabel = String(rawRepo).replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
+                const safeRepoLabel = preservedRepoName.replace(/[^a-zA-Z0-9._-]/g, '').slice(0, 64);
                 return res.status(404).json({ error: `Repository '${safeRepoLabel}' not found` });
             }
         }
@@ -364,12 +446,26 @@ app.get('/api/graph', async (req, res, next) => {
 
         let targetFilePath = fileParam;
         if (!targetFilePath && symbolParam) {
-            const symRes = await pool.query(
-                `SELECT file_path, repository_id FROM code_symbols 
-                 WHERE symbol_name = $1 ${repoId ? 'AND repository_id = $2' : ''} 
-                 ORDER BY id DESC LIMIT 1`,
-                repoId ? [symbolParam, repoId] : [symbolParam]
-            );
+            let symRes;
+            try {
+                symRes = await pool.query(
+                    `SELECT file_path, repository_id FROM code_symbols s
+                     JOIN repositories r ON r.id = s.repository_id
+                     WHERE LOWER(s.symbol_name) = LOWER($1)
+                       AND ${SYMBOL_SNAPSHOT_MEMBERSHIP_SQL}
+                       ${repoId ? 'AND s.repository_id = $2' : ''}
+                     ORDER BY (s.symbol_name = $1) DESC, s.id DESC LIMIT 1`,
+                    repoId ? [symbolParam, repoId] : [symbolParam]
+                );
+            } catch (schemaErr) {
+                if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+                symRes = await pool.query(
+                    `SELECT file_path, repository_id FROM code_symbols s
+                     WHERE LOWER(s.symbol_name) = LOWER($1) ${repoId ? 'AND s.repository_id = $2' : ''}
+                     ORDER BY (s.symbol_name = $1) DESC, s.id DESC LIMIT 1`,
+                    repoId ? [symbolParam, repoId] : [symbolParam]
+                );
+            }
             if (symRes.rows.length > 0) {
                 targetFilePath = symRes.rows[0].file_path;
                 if (!repoId) repoId = symRes.rows[0].repository_id;
@@ -429,39 +525,59 @@ async function verifyDatabase(retries = 3, delayMs = 1000) {
 
 let httpServer;
 let shuttingDown = false;
+const SHUTDOWN_TIMEOUT_MS = 5000;
 
-async function shutdown() {
+async function shutdown(timeoutMs = SHUTDOWN_TIMEOUT_MS) {
     if (shuttingDown) return;
     shuttingDown = true;
+    const effectiveTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : SHUTDOWN_TIMEOUT_MS;
     console.log('[pg-git] Shutting down...');
-    if (httpServer) {
-        await new Promise((resolve) => {
-            const timer = setTimeout(resolve, 5000);
-            timer.unref?.();
-            httpServer.close(() => {
-                clearTimeout(timer);
-                resolve();
+    let timedOut = false;
+    let timer;
+
+    const closeAll = async () => {
+        if (httpServer) {
+            await new Promise((resolve) => {
+                httpServer.close(() => resolve());
             });
-        });
-    }
+        }
+        try {
+            await pool.end();
+        } catch (endErr) {
+            console.error('[pg-git] Error closing DB pool:', endErr?.message || endErr);
+        }
+    };
+
     try {
-        await pool.end();
-    } catch (endErr) {
-        console.error('[pg-git] Error closing DB pool:', endErr?.message || endErr);
+        await Promise.race([
+            closeAll(),
+            new Promise((resolve) => {
+                timer = setTimeout(() => {
+                    timedOut = true;
+                    console.error(`[pg-git] Shutdown timed out after ${effectiveTimeout}ms; forcing exit.`);
+                    resolve();
+                }, effectiveTimeout);
+                timer.unref?.();
+            })
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
     }
-    process.exit(0);
+    process.exit(timedOut ? 1 : 0);
 }
 
 async function main() {
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', () => { void shutdown(); });
+    process.on('SIGTERM', () => { void shutdown(); });
     await verifyDatabase();
     httpServer = app.listen(config.server.port, config.server.host, () => {
         console.log(`PG-Git API running on http://${config.server.host}:${config.server.port}`);
     });
 }
 
-export { app };
+export { app, shutdown };
 
 const isMain = process.argv[1] && (path.resolve(process.argv[1]) === fileURLToPath(import.meta.url));
 if (isMain) {

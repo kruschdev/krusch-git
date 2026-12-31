@@ -1,0 +1,653 @@
+import test, { after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { config, updateConfig } from '../config.js';
+import {
+    hashContent,
+    getBlob,
+    getSymbolsForBlob,
+    getSymbolGraph,
+    resolveBlobContent,
+    resolveBlobContentWithMeta,
+    resolveSymbolSnippet,
+    searchBlobs
+} from '../server/git-engine.js';
+import { app, shutdown as httpShutdown } from '../server/index.js';
+import { dispatchGitTool, shutdown as mcpShutdown } from '../server/mcp.js';
+import { pool } from '../db/pool.js';
+import { EMBEDDING_DIM } from '../lib/embedding.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+const PROJECTS_ROOT = path.resolve(PROJECT_ROOT, '..');
+
+function makeUnitVec(val = 0.01) {
+    return new Array(EMBEDDING_DIM).fill(val);
+}
+
+async function withMockHttpServer(handler, fn) {
+    const server = http.createServer(handler);
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+        return await fn(baseUrl, server);
+    } finally {
+        await new Promise((resolve) => server.close(resolve));
+    }
+}
+
+async function withStubbedPoolQuery(stubFn, fn) {
+    const origQuery = pool.query;
+    pool.query = stubFn;
+    try {
+        return await fn();
+    } finally {
+        pool.query = origQuery;
+    }
+}
+
+function makeTempProjectFile(relName, content) {
+    const tempRepoName = `krusch-git-lens1-tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const repoDir = path.join(PROJECTS_ROOT, tempRepoName);
+    const fullPath = path.join(repoDir, relName);
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, content, 'utf8');
+    return {
+        tempRepoName,
+        repoDir,
+        fullPath,
+        cleanup: () => fs.rmSync(repoDir, { recursive: true, force: true })
+    };
+}
+
+test('Finding 1: getBlob, getSymbolsForBlob, HTTP routes, and MCP file_symbols enforce (repository_id, file_path) + snapshot identity', async () => {
+    const captured = [];
+    const mockQuery = async (sql, params) => {
+        captured.push({ sql, params });
+        return { rows: [{ id: params[0], repository_id: 7, file_path: 'src/shared.js', project: 'repo-a' }] };
+    };
+
+    // Scoped getBlob with repositoryId + filePath
+    const scopedBlob = await getBlob('a'.repeat(40), mockQuery, 7, '/src/shared.js');
+    assert.equal(scopedBlob.file_path, 'src/shared.js');
+    assert.match(captured[0].sql, /rf\.snapshot_id\s*=\s*r\.active_snapshot_id/i);
+    assert.match(captured[0].sql, /rf\.file_path\s*=\s*\$3\s*OR\s*rf\.file_path\s*=\s*\$4/i);
+    assert.deepEqual(captured[0].params, ['a'.repeat(40), 7, 'src/shared.js', '/src/shared.js']);
+
+    // Unscoped getBlob preserves backward compatibility
+    captured.length = 0;
+    await getBlob('b'.repeat(40), mockQuery);
+    assert.deepEqual(captured[0].params, ['b'.repeat(40)]);
+    assert.match(captured[0].sql, /FROM repo_files rf/i);
+
+    // getSymbolsForBlob constrains snapshot membership + repository_id + file_path
+    captured.length = 0;
+    await withStubbedPoolQuery(async (sql, params) => {
+        captured.push({ sql, params });
+        return { rows: [] };
+    }, async () => {
+        await getSymbolsForBlob('c'.repeat(40), 9, '/src/dup.js');
+    });
+    assert.match(captured[0].sql, /rf\.snapshot_id\s*=\s*r\.active_snapshot_id/i);
+    assert.match(captured[0].sql, /s\.repository_id\s*=\s*\$2/i);
+    assert.match(captured[0].sql, /s\.file_path\s*=\s*\$3\s*OR\s*s\.file_path\s*=\s*\$4/i);
+    assert.deepEqual(captured[0].params, ['c'.repeat(40), 9, 'src/dup.js', '/src/dup.js']);
+
+    // HTTP GET /api/blobs/:id & /api/blobs/:id/symbols forward ?repo= and ?path=
+    const inlineBuf = Buffer.from('export const x = 1;');
+    const inlineSha = hashContent(inlineBuf);
+    const httpCalls = [];
+    await withStubbedPoolQuery(async (sql, params) => {
+        httpCalls.push({ sql, params });
+        if (/SELECT id FROM repositories/i.test(sql)) {
+            return { rows: params[0] === 'repo-a' ? [{ id: 12 }] : [] };
+        }
+        if (/FROM blobs b/i.test(sql)) {
+            return {
+                rows: [{
+                    id: inlineSha,
+                    repository_id: 12,
+                    project: 'repo-a',
+                    file_name: 'shared.js',
+                    file_path: 'src/shared.js',
+                    storage_mode: 'direct',
+                    content: inlineBuf,
+                    size: inlineBuf.length
+                }]
+            };
+        }
+        if (/FROM code_symbols s/i.test(sql)) {
+            return { rows: [] };
+        }
+        return { rows: [] };
+    }, async () => {
+        await withMockHttpServer(app, async (base) => {
+            const res1 = await fetch(`${base}/api/blobs/${inlineSha}?repo=repo-a&path=src%2Fshared.js`);
+            assert.equal(res1.status, 200);
+            const body1 = await res1.json();
+            assert.equal(body1.content_source, 'inline');
+            assert.equal(body1.content_drifted, false);
+
+            const res2 = await fetch(`${base}/api/blobs/${inlineSha}/symbols?repo=repo-a&path=src%2Fshared.js`);
+            assert.equal(res2.status, 200);
+
+            const badRepo = await fetch(`${base}/api/blobs/${inlineSha}?repo=no-such-repo`);
+            assert.equal(badRepo.status, 404);
+
+            const nullPath = await fetch(`${base}/api/blobs/${inlineSha}/symbols?path=src%2Fa%00b.js`);
+            assert.equal(nullPath.status, 400);
+        });
+    });
+
+    const blobQueryCall = httpCalls.find(c => /FROM blobs b/i.test(c.sql));
+    assert.deepEqual(blobQueryCall.params, [inlineSha, 12, 'src/shared.js', 'src/shared.js']);
+    const symQueryCall = httpCalls.find(c => /FROM code_symbols s/i.test(c.sql));
+    assert.deepEqual(symQueryCall.params, [inlineSha, 12, 'src/shared.js', 'src/shared.js']);
+
+    // MCP krusch_git_file_symbols passes resolvedRepoId and cleanFilePath when blob_id supplied
+    const mcpCalls = [];
+    await withStubbedPoolQuery(async (sql, params) => {
+        mcpCalls.push({ sql, params });
+        if (/SELECT id FROM repositories/i.test(sql)) return { rows: [{ id: 15 }] };
+        return { rows: [] };
+    }, async () => {
+        await dispatchGitTool('krusch_git_file_symbols', {
+            blob_id: 'e'.repeat(40),
+            repo: 'repo-x',
+            file_path: 'src/x.js'
+        });
+    });
+    const mcpSymCall = mcpCalls.find(c => /FROM code_symbols s/i.test(c.sql));
+    assert.ok(mcpSymCall);
+    assert.deepEqual(mcpSymCall.params, ['e'.repeat(40), 15, 'src/x.js', 'src/x.js']);
+});
+
+test('Finding 2: krusch_git_file_symbols file_path branch scopes snapshot, uses segment suffix, rejects ambiguity', async () => {
+    const queries = [];
+
+    // 1. Ambiguous suffix throws InvalidParams
+    await withStubbedPoolQuery(async (sql, params) => {
+        queries.push({ sql, params });
+        if (/SELECT DISTINCT s\.repository_id, s\.file_path/i.test(sql)) {
+            if (/ILIKE '%\/' \|\|/i.test(sql)) {
+                return {
+                    rows: [
+                        { repository_id: 1, file_path: 'a/utils.js' },
+                        { repository_id: 2, file_path: 'b/utils.js' }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+        return { rows: [] };
+    }, async () => {
+        await assert.rejects(
+            () => dispatchGitTool('krusch_git_file_symbols', { file_path: 'utils.js' }),
+            /Ambiguous file_path/
+        );
+    });
+    const suffixQuery = queries.find(q => /ILIKE/i.test(q.sql));
+    assert.ok(suffixQuery, 'Expected path-segment suffix lookup query');
+    assert.match(suffixQuery.sql, /ILIKE '%\/' \|\| \$1 ESCAPE '\\'/i);
+    assert.match(suffixQuery.sql, /rf\.snapshot_id\s*=\s*r\.active_snapshot_id/i);
+
+    // 2. Unambiguous match constrains final SELECT strictly to (repository_id, file_path)
+    queries.length = 0;
+    await withStubbedPoolQuery(async (sql, params) => {
+        queries.push({ sql, params });
+        if (/SELECT DISTINCT s\.repository_id, s\.file_path/i.test(sql)) {
+            return { rows: [{ repository_id: 3, file_path: 'pkg/target.js' }] };
+        }
+        if (/SELECT DISTINCT ON/i.test(sql)) {
+            return {
+                rows: [{
+                    id: 1,
+                    repository_id: 3,
+                    file_path: 'pkg/target.js',
+                    symbol_name: 'runTarget',
+                    symbol_type: 'function',
+                    start_line: 1,
+                    end_line: 3,
+                    signature: 'function runTarget()'
+                }]
+            };
+        }
+        return { rows: [] };
+    }, async () => {
+        const res = await dispatchGitTool('krusch_git_file_symbols', { file_path: 'pkg/target.js' });
+        assert.match(res.content[0].text, /runTarget/);
+    });
+    const finalSymQuery = queries.find(q => /SELECT DISTINCT ON/i.test(q.sql));
+    assert.ok(finalSymQuery);
+    assert.match(finalSymQuery.sql, /DISTINCT ON \(s\.repository_id, s\.file_path,/i);
+    assert.match(finalSymQuery.sql, /s\.repository_id = \$1/i);
+    assert.match(finalSymQuery.sql, /s\.file_path = \$2/i);
+    assert.match(finalSymQuery.sql, /rf\.snapshot_id\s*=\s*r\.active_snapshot_id/i);
+    assert.deepEqual(finalSymQuery.params, [3, 'pkg/target.js']);
+});
+
+test('Finding 3: graph symbol-to-file lookup enforces snapshot membership and case-insensitive exact-first ordering', async () => {
+    const mcpSqls = [];
+    await withStubbedPoolQuery(async (sql, params) => {
+        mcpSqls.push({ sql, params });
+        if (/SELECT file_path, repository_id FROM code_symbols/i.test(sql)) {
+            return { rows: [{ file_path: 'src/engine.js', repository_id: 1 }] };
+        }
+        if (/has_snapshots/i.test(sql)) {
+            return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+        }
+        return { rows: [] };
+    }, async () => {
+        await dispatchGitTool('krusch_git_dependency_graph', { symbol: 'myFunc' });
+    });
+    const symLookup = mcpSqls.find(q => /SELECT file_path, repository_id FROM code_symbols/i.test(q.sql));
+    assert.ok(symLookup);
+    assert.match(symLookup.sql, /rf\.snapshot_id\s*=\s*r\.active_snapshot_id/i);
+    assert.match(symLookup.sql, /LOWER\(s\.symbol_name\)\s*=\s*LOWER\(\$1\)/i);
+    assert.match(symLookup.sql, /ORDER BY \(s\.symbol_name = \$1\) DESC/i);
+
+    const httpSqls = [];
+    await withStubbedPoolQuery(async (sql, params) => {
+        httpSqls.push({ sql, params });
+        if (/SELECT file_path, repository_id FROM code_symbols/i.test(sql)) {
+            return { rows: [{ file_path: 'src/engine.js', repository_id: 1 }] };
+        }
+        if (/has_snapshots/i.test(sql)) {
+            return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+        }
+        return { rows: [] };
+    }, async () => {
+        await withMockHttpServer(app, async (base) => {
+            const res = await fetch(`${base}/api/graph?symbol=myfunc`);
+            assert.equal(res.status, 200);
+        });
+    });
+    const httpSymLookup = httpSqls.find(q => /SELECT file_path, repository_id FROM code_symbols/i.test(q.sql));
+    assert.ok(httpSymLookup);
+    assert.match(httpSymLookup.sql, /rf\.snapshot_id\s*=\s*r\.active_snapshot_id/i);
+    assert.match(httpSymLookup.sql, /LOWER\(s\.symbol_name\)\s*=\s*LOWER\(\$1\)/i);
+    assert.match(httpSymLookup.sql, /ORDER BY \(s\.symbol_name = \$1\) DESC/i);
+});
+
+test('Finding 4: getSymbolGraph enforces directory bounds, segment boundaries, and merges distinct imported symbols', async () => {
+    const queries = [];
+
+    // Non-generic basename: rejects ./oauth-client.js and ./auth-utils.js, merges distinct symbols
+    const graphAuth = await getSymbolGraph('src/auth.js', 5, {
+        queryFn: async (sql, params) => {
+            queries.push({ sql, params });
+            if (/has_snapshots/i.test(sql)) {
+                return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            }
+            if (/SELECT target_path, relation, symbols/i.test(sql)) {
+                return {
+                    rows: [
+                        { target_path: './jwt.js', relation: 'imports', symbols: ['verify'] },
+                        { target_path: './jwt.js', relation: 'imports', symbols: ['sign', 'verify'] }
+                    ]
+                };
+            }
+            if (/SELECT source_path, target_path, relation, symbols/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'src/routes.js', target_path: './auth.js', relation: 'imports', symbols: ['login'] },
+                        { source_path: 'src/routes.js', target_path: './auth', relation: 'imports', symbols: ['logout', 'login'] },
+                        { source_path: 'src/oauth.js', target_path: './oauth-client.js', relation: 'imports', symbols: ['OAuthClient'] },
+                        { source_path: 'src/helper.js', target_path: './auth-utils.js', relation: 'imports', symbols: ['hashPw'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+
+    const nonGenericDepSql = queries.find(q => /SELECT source_path, target_path/i.test(q.sql));
+    assert.ok(nonGenericDepSql);
+    assert.doesNotMatch(nonGenericDepSql.sql, /target_path ILIKE '%' \|\| \$4 \|\| '%'/i);
+    assert.deepEqual(graphAuth.imports, [
+        { target_path: './jwt.js', relation: 'imports', symbols: ['verify', 'sign'] }
+    ]);
+    assert.deepEqual(graphAuth.dependents, [
+        { source_path: 'src/routes.js', relation: 'imports', symbols: ['login', 'logout'] }
+    ]);
+
+    // Generic basename in subdirectory: SQL restricts ./index to exact dir (NOT LIKE $dir/%/%)
+    const subGenericQueries = [];
+    const subGraph = await getSymbolGraph('src/index.js', 5, {
+        queryFn: async (sql, params) => {
+            subGenericQueries.push({ sql, params });
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'src/a.js', target_path: './index.js', relation: 'imports', symbols: ['foo'] },
+                        { source_path: 'src/nested/b.js', target_path: './index.js', relation: 'imports', symbols: ['bar'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    const subDepSql = subGenericQueries.find(q => /SELECT source_path, target_path/i.test(q.sql));
+    assert.match(subDepSql.sql, /source_path NOT LIKE \$6/i);
+    assert.equal(subDepSql.params[5], 'src/%/%');
+    assert.deepEqual(subGraph.dependents.map(d => d.source_path), ['src/a.js']);
+
+    // Generic basename at root: SQL restricts ./index with source_path NOT LIKE '%/%'
+    const rootGenericQueries = [];
+    await getSymbolGraph('index.js', 5, {
+        queryFn: async (sql, params) => {
+            rootGenericQueries.push({ sql, params });
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            return { rows: [] };
+        }
+    });
+    const rootDepSql = rootGenericQueries.find(q => /SELECT source_path, target_path/i.test(q.sql));
+    assert.match(rootDepSql.sql, /source_path NOT LIKE '%\/%'/i);
+});
+
+test('Finding 5: pointer drift detection, fail-closed verifyHash, snippet fallback, HTTP discriminator, and MCP warning', async () => {
+    const origBuf = Buffer.from('line1\nline2\nfunction indexedFn() { return 1; }\n');
+    const indexedSha = hashContent(origBuf);
+    const driftedContent = 'totally\ndifferent\ncontent\non\ndisk\n';
+    const tmp = makeTempProjectFile('src/drifted.js', driftedContent);
+
+    try {
+        const blob = {
+            id: indexedSha,
+            repository_id: 99,
+            project: tmp.tempRepoName,
+            file_name: 'drifted.js',
+            file_path: 'src/drifted.js',
+            storage_mode: 'pointer',
+            size: origBuf.length,
+            summary: 'Indexed summary text'
+        };
+
+        // verifyHash: true stays fail-closed
+        const verifiedBuf = await resolveBlobContent(blob, { verifyHash: true });
+        assert.equal(verifiedBuf, null);
+
+        // resolveBlobContentWithMeta reports contentDrifted: true
+        const meta = await resolveBlobContentWithMeta(blob);
+        assert.equal(meta.contentSource, 'pointer');
+        assert.equal(meta.contentDrifted, true);
+        assert.equal(meta.buffer.toString('utf8'), driftedContent);
+
+        // resolveSymbolSnippet falls back to signature instead of slicing drifted lines
+        const snippet = await resolveSymbolSnippet({
+            blob_id: indexedSha,
+            repository_id: 99,
+            project: tmp.tempRepoName,
+            file_path: 'src/drifted.js',
+            start_line: 1,
+            end_line: 3,
+            signature: 'function indexedFn()',
+            content: '[POINTER_TOKENS]\nindexedFn'
+        });
+        assert.equal(snippet, 'function indexedFn()');
+
+        // HTTP GET /api/blobs/:id surfaces content_source='pointer' + content_drifted=true
+        await withStubbedPoolQuery(async (sql) => {
+            if (/FROM blobs b/i.test(sql)) return { rows: [blob] };
+            return { rows: [] };
+        }, async () => {
+            await withMockHttpServer(app, async (base) => {
+                const res = await fetch(`${base}/api/blobs/${indexedSha}`);
+                assert.equal(res.status, 200);
+                const data = await res.json();
+                assert.equal(data.content_source, 'pointer');
+                assert.equal(data.content_drifted, true);
+                assert.equal(data.content, driftedContent);
+            });
+        });
+
+        // HTTP GET /api/blobs/:id surfaces content_source='summary' when disk file is missing
+        const missingBlob = { ...blob, file_path: 'src/missing.js' };
+        await withStubbedPoolQuery(async (sql) => {
+            if (/FROM blobs b/i.test(sql)) return { rows: [missingBlob] };
+            return { rows: [] };
+        }, async () => {
+            await withMockHttpServer(app, async (base) => {
+                const res = await fetch(`${base}/api/blobs/${indexedSha}`);
+                assert.equal(res.status, 200);
+                const data = await res.json();
+                assert.equal(data.content_source, 'summary');
+                assert.equal(data.content, 'Indexed summary text');
+            });
+        });
+
+        // MCP krusch_git_read_blob appends drift warning note
+        await withStubbedPoolQuery(async (sql) => {
+            if (/FROM blobs b/i.test(sql)) return { rows: [blob] };
+            return { rows: [] };
+        }, async () => {
+            const res = await dispatchGitTool('krusch_git_read_blob', { blob_id: indexedSha });
+            assert.match(res.content[0].text, /drifted from indexed SHA-1/i);
+        });
+    } finally {
+        tmp.cleanup();
+    }
+});
+
+test('Finding 6: searchBlobs HydraDB failover boundary, dense calibration re-sort, semantic no-fallback, and legacy dedup-before-LIMIT', async () => {
+    // 1. Explicit search_type: 'semantic' returns [] when vector missing (no lexical fallback)
+    let queriedDb = false;
+    await withStubbedPoolQuery(async () => {
+        queriedDb = true;
+        return { rows: [] };
+    }, async () => {
+        const res = await searchBlobs('auth token', 5, null, {
+            search_type: 'semantic',
+            vector: null,
+            embeddingAttempted: true
+        });
+        assert.deepEqual(res, []);
+    });
+    assert.equal(queriedDb, false);
+
+    // 2. Dense search oversamples Math.max(20, safeLimit * 4), calibrates + re-sorts descending + slices
+    let capturedDenseLimit = null;
+    const denseVec = makeUnitVec(0.03);
+    const calibratedRows = await withStubbedPoolQuery(async (sql, params) => {
+        if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+        if (/ann_candidates AS \(/i.test(sql)) {
+            capturedDenseLimit = params[2];
+            // Check legacy dedup BEFORE LIMIT in ann_raw
+            const rawIdx = sql.indexOf('ann_raw AS MATERIALIZED');
+            const notExistsIdx = sql.indexOf('NOT EXISTS (', rawIdx);
+            const rawLimitIdx = sql.indexOf('LIMIT GREATEST(150', rawIdx);
+            assert.ok(notExistsIdx > rawIdx && notExistsIdx < rawLimitIdx, 'Dense legacySql must dedup before LIMIT');
+            return {
+                rows: [
+                    { id: 'old-high', repository_id: 1, file_path: 'a.js', raw_dense_sim: 0.9, decay_factor: 0.2, similarity: 0.18 },
+                    { id: 'new-best', repository_id: 1, file_path: 'b.js', raw_dense_sim: 0.6, decay_factor: 1.0, similarity: 0.60 },
+                    { id: 'third', repository_id: 1, file_path: 'c.js', raw_dense_sim: 0.5, decay_factor: 1.0, similarity: 0.50 }
+                ]
+            };
+        }
+        return { rows: [] };
+    }, async () => {
+        return searchBlobs('dense query', 2, 1, { search_type: 'semantic', vector: denseVec });
+    });
+    assert.equal(capturedDenseLimit, 20);
+    assert.equal(calibratedRows.length, 2);
+    assert.equal(calibratedRows[0].id, 'new-best');
+
+    // 3. Hybrid and keyword legacy SQL branches dedup BEFORE LIMIT
+    const legacySqls = [];
+    await withStubbedPoolQuery(async (sql) => {
+        legacySqls.push(sql);
+        if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+        return { rows: [] };
+    }, async () => {
+        await searchBlobs('dedup check', 5, 1, { search_type: 'hybrid', vector: denseVec });
+        await searchBlobs('dedup check', 5, 1, { search_type: 'keyword' });
+    });
+    const hybridSql = legacySqls.find(s => /dense_matches AS \(/i.test(s));
+    assert.ok(hybridSql);
+    assert.ok(hybridSql.indexOf('NOT EXISTS (', hybridSql.indexOf('dense_raw')) < hybridSql.indexOf('LIMIT GREATEST(150', hybridSql.indexOf('dense_raw')));
+    assert.ok(hybridSql.indexOf('NOT EXISTS (', hybridSql.indexOf('lexical_raw')) < hybridSql.indexOf('LIMIT GREATEST(150', hybridSql.indexOf('lexical_raw')));
+
+    const keywordSql = legacySqls.find(s => /lexical_raw AS MATERIALIZED/i.test(s) && !/dense_matches/i.test(s));
+    assert.ok(keywordSql);
+    assert.ok(keywordSql.indexOf('NOT EXISTS (', keywordSql.indexOf('lexical_raw')) < keywordSql.indexOf('LIMIT GREATEST(150', keywordSql.indexOf('lexical_raw')));
+
+    // 4. HydraDB failover catches getRepoSnapshotState PG outage AND HTTP/MCP repo-lookup PG outage preserving repo name
+    const seenHydraBodies = [];
+    await withMockHttpServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+            const body = Buffer.concat(chunks).toString('utf8');
+            seenHydraBodies.push(body);
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({
+                success: true,
+                data: {
+                    chunks: [{
+                        id: 'chk-1',
+                        source_id: 'preserved-repo::src/fallback.js',
+                        title: 'preserved-repo/src/fallback.js',
+                        score: 0.91,
+                        text: 'fallback match',
+                        metadata: { repo: 'preserved-repo', file_path: 'src/fallback.js', blob_id: 'hydra123' }
+                    }],
+                    graph_context: { query_paths: [], chunk_relations: [] }
+                }
+            }));
+        });
+    }, async (hydraUrl) => {
+        const prevEnv = {
+            HYDRADB_GIT_SYNC: process.env.HYDRADB_GIT_SYNC,
+            HYDRADB_BASE_URL: process.env.HYDRADB_BASE_URL,
+            HYDRADB_API_KEY: process.env.HYDRADB_API_KEY
+        };
+        process.env.HYDRADB_GIT_SYNC = 'true';
+        process.env.HYDRADB_BASE_URL = hydraUrl;
+        process.env.HYDRADB_API_KEY = 'test-hydra-key';
+        try {
+            await withStubbedPoolQuery(async () => {
+                throw new Error('connect ECONNREFUSED 127.0.0.1:5432');
+            }, async () => {
+                const directRes = await searchBlobs('fallback', 3, 42, { search_type: 'keyword' });
+                assert.equal(directRes.length, 1);
+                assert.equal(directRes[0].file_path, 'src/fallback.js');
+
+                const mcpRes = await dispatchGitTool('krusch_git_semantic_search', {
+                    query: 'fallback',
+                    repo: 'preserved-repo',
+                    search_type: 'keyword'
+                });
+                assert.match(mcpRes.content[0].text, /preserved-repo/);
+                assert.match(mcpRes.content[0].text, /fallback\.js/);
+
+                await withMockHttpServer(app, async (base) => {
+                    const httpRes = await fetch(`${base}/api/search?q=fallback&repo=preserved-repo&type=keyword`);
+                    assert.equal(httpRes.status, 200);
+                    const rows = await httpRes.json();
+                    assert.equal(rows.length, 1);
+                    assert.equal(rows[0].file_path, 'src/fallback.js');
+                });
+            });
+            assert.ok(seenHydraBodies.some(b => b.includes('preserved-repo')));
+        } finally {
+            for (const [k, v] of Object.entries(prevEnv)) {
+                if (v === undefined) delete process.env[k];
+                else process.env[k] = v;
+            }
+        }
+    });
+});
+
+test('Finding 7: krusch_git_read_blob rejects unknown explicit repo while allowing allowlisted monorepo dirs', async () => {
+    await withStubbedPoolQuery(async () => ({ rows: [] }), async () => {
+        await assert.rejects(
+            () => dispatchGitTool('krusch_git_read_blob', {
+                repo: 'definitely-unknown-repo-xyz',
+                file_path: 'README.md'
+            }),
+            /Repository 'definitely-unknown-repo-xyz' not found/
+        );
+
+        await assert.rejects(
+            () => dispatchGitTool('krusch_git_read_blob', {
+                repo: 'lib',
+                file_path: 'nonexistent-file-for-test-xyz.js'
+            }),
+            /Blob or file .* not found/
+        );
+    });
+});
+
+test('Finding 8: client/src/App.jsx clears stale search results, resets tree highlight/tab, and tracks symbol/graph errors', () => {
+    const appSrc = fs.readFileSync(path.join(PROJECT_ROOT, 'client', 'src', 'App.jsx'), 'utf8');
+    assert.match(appSrc, /setSearchResults\(\[\]\);\s*setSymbolResults\(\[\]\);/);
+    assert.match(appSrc, /else if \(item\.type === 'blob'\) \{\s*setHighlightLine\(null\);\s*setActiveTab\('code'\);/);
+    assert.match(appSrc, /const \[symbolsError, setSymbolsError\] = useState\(null\)/);
+    assert.match(appSrc, /const \[graphError, setGraphError\] = useState\(null\)/);
+    assert.match(appSrc, /Retry/);
+    assert.match(appSrc, /content_source === 'summary'/);
+    assert.match(appSrc, /content_drifted/);
+    assert.match(appSrc, /api\/blobs\/\$\{encodedBlobId\}\/symbols\$\{qs\}/);
+});
+
+test('Finding 9: updateConfig is atomic on rename failure and shutdown enforces a single overall deadline', async () => {
+    const origEmbed = config.ai.embedModel;
+    const origEnvEmbed = process.env.EMBED_MODEL;
+    delete process.env.EMBED_MODEL;
+    const origRename = fs.renameSync;
+    const configDir = PROJECT_ROOT;
+    const beforeTmpFiles = fs.readdirSync(configDir).filter(f => f.startsWith('config.json.') && f.endsWith('.tmp'));
+
+    fs.renameSync = () => {
+        throw new Error('EXDEV: simulated rename failure');
+    };
+    try {
+        assert.throws(
+            () => updateConfig({ ai: { embedModel: 'should-not-stick-model' } }),
+            /EXDEV: simulated rename failure/
+        );
+        assert.equal(config.ai.embedModel, origEmbed, 'In-memory config must not mutate on failed rename');
+        const afterTmpFiles = fs.readdirSync(configDir).filter(f => f.startsWith('config.json.') && f.endsWith('.tmp'));
+        assert.deepEqual(afterTmpFiles, beforeTmpFiles, 'Temp file must be unlinked on failed rename');
+    } finally {
+        fs.renameSync = origRename;
+        if (origEnvEmbed !== undefined) process.env.EMBED_MODEL = origEnvEmbed;
+    }
+
+    // Verify bounded shutdown timeout logs explicitly and exits with code 1 when pool.end hangs
+    const origExit = process.exit;
+    const origPoolEnd = pool.end;
+    const origError = console.error;
+    const logged = [];
+    let exitCode = null;
+    try {
+        process.exit = (code) => { exitCode = code; };
+        pool.end = () => new Promise(() => {}); // intentionally hang
+        console.error = (...args) => logged.push(args.join(' '));
+
+        await httpShutdown(25);
+        assert.equal(exitCode, 1);
+        assert.ok(logged.some(m => /Shutdown timed out after 25ms/i.test(m)));
+
+        exitCode = null;
+        logged.length = 0;
+        await mcpShutdown(25);
+        assert.equal(exitCode, 1);
+        assert.ok(logged.some(m => /Shutdown timed out after 25ms/i.test(m)));
+    } finally {
+        process.exit = origExit;
+        pool.end = origPoolEnd;
+        console.error = origError;
+    }
+});
+
+after(async () => {
+    await pool.end();
+});

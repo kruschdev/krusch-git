@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { query } from '../db/pool.js';
+import { pool } from '../db/pool.js';
 import { getEmbedding, getActiveEmbedModel, calibrateQuerySimilarity, PRIORITY, EMBEDDING_DIM } from '../lib/embedding.js';
 import { computeSymbolHash } from '../lib/ast-chunker.js';
 import { hashContent as _hashContent } from '../lib/hash.js';
@@ -18,6 +18,7 @@ export async function createRepository(name, description) {
     return _createRepository(name, description);
 }
 export { getRepositories, getRepository };
+const query = (text, params) => pool.query(text, params);
 import { buildExpandedEnglishQuery, expandCodeGraphBridges } from '../lib/graph-bridge.js';
 import {
     isHydraGitEnabled,
@@ -195,18 +196,22 @@ function escapeIlike(value) {
     return String(value).replace(/[\\%_]/g, '\\$&');
 }
 
-async function readFileBounded(realTarget, maxBytes = MAX_BLOB_READ_BYTES) {
+async function readFileBoundedWithMeta(realTarget, maxBytes = MAX_BLOB_READ_BYTES) {
     const stat = await fs.stat(realTarget);
     if (!stat.isFile()) {
-        return null;
+        return { buffer: null, truncated: false };
     }
+    const truncated = stat.size > maxBytes;
     const bytesToRead = Math.min(stat.size, maxBytes);
     const handle = await fs.open(realTarget, 'r');
     try {
         const buffer = Buffer.allocUnsafe(bytesToRead);
-        if (bytesToRead === 0) return buffer;
+        if (bytesToRead === 0) return { buffer, truncated };
         const { bytesRead } = await handle.read(buffer, 0, bytesToRead, 0);
-        return bytesRead < bytesToRead ? buffer.subarray(0, bytesRead) : buffer;
+        return {
+            buffer: bytesRead < bytesToRead ? buffer.subarray(0, bytesRead) : buffer,
+            truncated
+        };
     } finally {
         await handle.close();
     }
@@ -261,48 +266,88 @@ export async function getTreeEntries(treeId, repositoryId = null) {
     return res.rows;
 }
 
-export async function getBlob(blobId, queryFn = query, repositoryId = null) {
+export async function getBlob(blobId, queryFn = query, repositoryId = null, filePath = null) {
+    const rawFilePath = typeof filePath === 'string' && filePath.trim() ? filePath.trim() : null;
+    const cleanFilePath = rawFilePath ? rawFilePath.replace(/^[/\\]+/, '') : null;
     try {
         if (repositoryId !== undefined && repositoryId !== null) {
             try {
-                const res = await queryFn(`
-                    SELECT b.*,
-                           COALESCE(rf.repository_id, b.repository_id) AS repository_id,
-                           COALESCE(rf.file_path, b.file_path) AS file_path,
-                           COALESCE(rf.file_name, b.file_name) AS file_name,
-                           COALESCE(rf.last_seen_at, b.last_seen_at) AS last_seen_at,
-                           r.name AS project
-                    FROM blobs b
-                    JOIN repositories r ON r.id = $2
-                    LEFT JOIN repo_files rf
-                      ON rf.blob_id = b.id
-                     AND rf.repository_id = $2
-                     AND r.active_snapshot_id IS NOT NULL
-                     AND rf.snapshot_id = r.active_snapshot_id
-                    WHERE b.id = $1
-                      AND (
-                          rf.blob_id IS NOT NULL
-                          OR (
-                              r.active_snapshot_id IS NULL
-                              AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
-                              AND b.repository_id = $2
+                const res = cleanFilePath
+                    ? await queryFn(`
+                        SELECT b.*,
+                               COALESCE(rf.repository_id, b.repository_id) AS repository_id,
+                               COALESCE(rf.file_path, b.file_path) AS file_path,
+                               COALESCE(rf.file_name, b.file_name) AS file_name,
+                               COALESCE(rf.last_seen_at, b.last_seen_at) AS last_seen_at,
+                               r.name AS project
+                        FROM blobs b
+                        JOIN repositories r ON r.id = $2
+                        LEFT JOIN repo_files rf
+                          ON rf.blob_id = b.id
+                         AND rf.repository_id = $2
+                         AND r.active_snapshot_id IS NOT NULL
+                         AND rf.snapshot_id = r.active_snapshot_id
+                         AND (rf.file_path = $3 OR rf.file_path = $4)
+                        WHERE b.id = $1
+                          AND (
+                              rf.blob_id IS NOT NULL
+                              OR (
+                                  r.active_snapshot_id IS NULL
+                                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                                  AND b.repository_id = $2
+                                  AND (b.file_path = $3 OR b.file_path = $4)
+                              )
                           )
-                      )
-                    LIMIT 1
-                `, [blobId, repositoryId]);
+                        ORDER BY rf.last_seen_at DESC NULLS LAST, rf.file_path ASC
+                        LIMIT 1
+                    `, [blobId, repositoryId, cleanFilePath, rawFilePath])
+                    : await queryFn(`
+                        SELECT b.*,
+                               COALESCE(rf.repository_id, b.repository_id) AS repository_id,
+                               COALESCE(rf.file_path, b.file_path) AS file_path,
+                               COALESCE(rf.file_name, b.file_name) AS file_name,
+                               COALESCE(rf.last_seen_at, b.last_seen_at) AS last_seen_at,
+                               r.name AS project
+                        FROM blobs b
+                        JOIN repositories r ON r.id = $2
+                        LEFT JOIN repo_files rf
+                          ON rf.blob_id = b.id
+                         AND rf.repository_id = $2
+                         AND r.active_snapshot_id IS NOT NULL
+                         AND rf.snapshot_id = r.active_snapshot_id
+                        WHERE b.id = $1
+                          AND (
+                              rf.blob_id IS NOT NULL
+                              OR (
+                                  r.active_snapshot_id IS NULL
+                                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                                  AND b.repository_id = $2
+                              )
+                          )
+                        ORDER BY rf.last_seen_at DESC NULLS LAST, rf.file_path ASC
+                        LIMIT 1
+                    `, [blobId, repositoryId]);
                 if (!res || !Array.isArray(res.rows) || !res.rows.length) {
                     return null;
                 }
                 return res.rows[0];
             } catch (schemaErr) {
                 if (!isMissingSchemaError(schemaErr)) throw schemaErr;
-                const legacyRes = await queryFn(`
-                    SELECT b.*, r.name AS project
-                    FROM blobs b
-                    JOIN repositories r ON b.repository_id = r.id
-                    WHERE b.id = $1 AND b.repository_id = $2
-                    LIMIT 1
-                `, [blobId, repositoryId]);
+                const legacyRes = cleanFilePath
+                    ? await queryFn(`
+                        SELECT b.*, r.name AS project
+                        FROM blobs b
+                        JOIN repositories r ON b.repository_id = r.id
+                        WHERE b.id = $1 AND b.repository_id = $2 AND (b.file_path = $3 OR b.file_path = $4)
+                        LIMIT 1
+                    `, [blobId, repositoryId, cleanFilePath, rawFilePath])
+                    : await queryFn(`
+                        SELECT b.*, r.name AS project
+                        FROM blobs b
+                        JOIN repositories r ON b.repository_id = r.id
+                        WHERE b.id = $1 AND b.repository_id = $2
+                        LIMIT 1
+                    `, [blobId, repositoryId]);
                 if (!legacyRes || !Array.isArray(legacyRes.rows) || !legacyRes.rows.length) {
                     return null;
                 }
@@ -310,46 +355,82 @@ export async function getBlob(blobId, queryFn = query, repositoryId = null) {
             }
         }
         try {
-            const rfRes = await queryFn(`
-                SELECT b.*,
-                       rf.repository_id,
-                       rf.file_path,
-                       rf.file_name,
-                       rf.last_seen_at,
-                       r.name AS project
-                FROM repo_files rf
-                JOIN blobs b ON b.id = rf.blob_id
-                JOIN repositories r ON r.id = rf.repository_id
-                WHERE rf.blob_id = $1
-                  AND r.active_snapshot_id IS NOT NULL
-                  AND rf.snapshot_id = r.active_snapshot_id
-                ORDER BY rf.last_seen_at DESC, rf.repository_id ASC, rf.file_path ASC
-                LIMIT 1
-            `, [blobId]);
+            const rfRes = cleanFilePath
+                ? await queryFn(`
+                    SELECT b.*,
+                           rf.repository_id,
+                           rf.file_path,
+                           rf.file_name,
+                           rf.last_seen_at,
+                           r.name AS project
+                    FROM repo_files rf
+                    JOIN blobs b ON b.id = rf.blob_id
+                    JOIN repositories r ON r.id = rf.repository_id
+                    WHERE rf.blob_id = $1
+                      AND r.active_snapshot_id IS NOT NULL
+                      AND rf.snapshot_id = r.active_snapshot_id
+                      AND (rf.file_path = $2 OR rf.file_path = $3)
+                    ORDER BY rf.last_seen_at DESC, rf.repository_id ASC, rf.file_path ASC
+                    LIMIT 1
+                `, [blobId, cleanFilePath, rawFilePath])
+                : await queryFn(`
+                    SELECT b.*,
+                           rf.repository_id,
+                           rf.file_path,
+                           rf.file_name,
+                           rf.last_seen_at,
+                           r.name AS project
+                    FROM repo_files rf
+                    JOIN blobs b ON b.id = rf.blob_id
+                    JOIN repositories r ON r.id = rf.repository_id
+                    WHERE rf.blob_id = $1
+                      AND r.active_snapshot_id IS NOT NULL
+                      AND rf.snapshot_id = r.active_snapshot_id
+                    ORDER BY rf.last_seen_at DESC, rf.repository_id ASC, rf.file_path ASC
+                    LIMIT 1
+                `, [blobId]);
             if (rfRes && Array.isArray(rfRes.rows) && rfRes.rows.length > 0) {
                 return rfRes.rows[0];
             }
-            const legacyScopedRes = await queryFn(`
-                SELECT b.*, r.name AS project
-                FROM blobs b
-                JOIN repositories r ON b.repository_id = r.id
-                WHERE b.id = $1
-                  AND r.active_snapshot_id IS NULL
-                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
-                LIMIT 1
-            `, [blobId]);
+            const legacyScopedRes = cleanFilePath
+                ? await queryFn(`
+                    SELECT b.*, r.name AS project
+                    FROM blobs b
+                    JOIN repositories r ON b.repository_id = r.id
+                    WHERE b.id = $1
+                      AND r.active_snapshot_id IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                      AND (b.file_path = $2 OR b.file_path = $3)
+                    LIMIT 1
+                `, [blobId, cleanFilePath, rawFilePath])
+                : await queryFn(`
+                    SELECT b.*, r.name AS project
+                    FROM blobs b
+                    JOIN repositories r ON b.repository_id = r.id
+                    WHERE b.id = $1
+                      AND r.active_snapshot_id IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                    LIMIT 1
+                `, [blobId]);
             if (!legacyScopedRes || !Array.isArray(legacyScopedRes.rows) || !legacyScopedRes.rows.length) {
                 return null;
             }
             return legacyScopedRes.rows[0];
         } catch (schemaErr) {
             if (!isMissingSchemaError(schemaErr)) throw schemaErr;
-            const res = await queryFn(`
-                SELECT b.*, r.name AS project 
-                FROM blobs b
-                JOIN repositories r ON b.repository_id = r.id
-                WHERE b.id = $1
-            `, [blobId]);
+            const res = cleanFilePath
+                ? await queryFn(`
+                    SELECT b.*, r.name AS project
+                    FROM blobs b
+                    JOIN repositories r ON b.repository_id = r.id
+                    WHERE b.id = $1 AND (b.file_path = $2 OR b.file_path = $3)
+                `, [blobId, cleanFilePath, rawFilePath])
+                : await queryFn(`
+                    SELECT b.*, r.name AS project
+                    FROM blobs b
+                    JOIN repositories r ON b.repository_id = r.id
+                    WHERE b.id = $1
+                `, [blobId]);
             if (!res || !Array.isArray(res.rows) || !res.rows.length) {
                 return null;
             }
@@ -361,28 +442,33 @@ export async function getBlob(blobId, queryFn = query, repositoryId = null) {
     }
 }
 
-export async function resolveBlobContent(blob, options = {}) {
-    if (!blob) return null;
+export async function resolveBlobContentWithMeta(blob, options = {}) {
+    if (!blob) return { buffer: null, contentSource: null, contentDrifted: false };
 
     if (
         (blob.file_path && isSensitiveRepoPath(blob.file_path)) ||
         (blob.file_name && isSensitiveRepoPath(blob.file_name))
     ) {
         console.error(`[resolveBlobContent] Blocked sensitive file path for blob ${blob.id}`);
-        return null;
+        return { buffer: null, contentSource: null, contentDrifted: false };
     }
 
+    const isSha1Id = /^[0-9a-f]{40}$/i.test(String(blob.id || ''));
+
     if (blob.storage_mode !== 'pointer') {
-        if (options?.verifyHash === true && blob.content && /^[0-9a-f]{40}$/i.test(String(blob.id || ''))) {
+        if (blob.content != null) {
             const buf = Buffer.isBuffer(blob.content) ? blob.content : Buffer.from(blob.content);
-            if (hashContent(buf) !== String(blob.id).toLowerCase()) {
+            const contentDrifted = isSha1Id && hashContent(buf) !== String(blob.id).toLowerCase();
+            if (options?.verifyHash === true && contentDrifted) {
                 console.error(`[resolveBlobContent] Hash mismatch for inline blob ${blob.id}`);
-                return null;
+                return { buffer: null, contentSource: 'inline', contentDrifted: true };
             }
+            return { buffer: blob.content, contentSource: 'inline', contentDrifted };
         }
-        return blob.content;
+        return { buffer: blob.content ?? null, contentSource: null, contentDrifted: false };
     }
-    
+
+    let hashMismatchDetected = false;
     try {
         let projectName = blob.project;
         if (!projectName) {
@@ -394,12 +480,12 @@ export async function resolveBlobContent(blob, options = {}) {
         
         const rawProject = String(projectName || '').trim();
         if (!rawProject || rawProject.includes('/') || rawProject.includes('\\') || rawProject === '.' || rawProject === '..') {
-            return null;
+            return { buffer: null, contentSource: 'pointer', contentDrifted: false };
         }
         const safeProject = path.basename(rawProject);
         const cleanFilePath = String(blob.file_path || '').trim().replace(/^[/\\]+/, '');
         if (!safeProject || safeProject === '.' || safeProject === '..' || !cleanFilePath) {
-            return null;
+            return { buffer: null, contentSource: 'pointer', contentDrifted: false };
         }
 
         if (cleanFilePath.includes('\0') || safeProject.includes('\0')) {
@@ -443,7 +529,7 @@ export async function resolveBlobContent(blob, options = {}) {
         }
 
         if (!stat || !stat.isFile()) {
-            return null;
+            return { buffer: null, contentSource: 'pointer', contentDrifted: false };
         }
 
         // Symlink dereference verification: realpath must also remain strictly inside realBaseDir and non-sensitive
@@ -457,17 +543,25 @@ export async function resolveBlobContent(blob, options = {}) {
             throw new Error(`Symlink resolves to sensitive file path: ${relReal}`);
         }
 
-        const diskBuf = await readFileBounded(realTarget, MAX_BLOB_READ_BYTES);
-        if (diskBuf && options?.verifyHash === true && /^[0-9a-f]{40}$/i.test(String(blob.id || ''))) {
-            if (hashContent(diskBuf) !== String(blob.id).toLowerCase()) {
-                throw new Error(`Content hash mismatch for blob ${blob.id}`);
-            }
+        const { buffer: diskBuf, truncated } = await readFileBoundedWithMeta(realTarget, MAX_BLOB_READ_BYTES);
+        if (!diskBuf) {
+            return { buffer: null, contentSource: 'pointer', contentDrifted: false };
         }
-        return diskBuf;
+        const contentDrifted = !truncated && isSha1Id && hashContent(diskBuf) !== String(blob.id).toLowerCase();
+        if (contentDrifted && options?.verifyHash === true) {
+            hashMismatchDetected = true;
+            throw new Error(`Content hash mismatch for blob ${blob.id}`);
+        }
+        return { buffer: diskBuf, contentSource: 'pointer', contentDrifted };
     } catch (e) {
         console.error(`[resolveBlobContent] Failed to read pointer file for blob ${blob.id}: ${e.message}`);
-        return null;
+        return { buffer: null, contentSource: 'pointer', contentDrifted: hashMismatchDetected };
     }
+}
+
+export async function resolveBlobContent(blob, options = {}) {
+    const { buffer } = await resolveBlobContentWithMeta(blob, options);
+    return buffer;
 }
 
 
@@ -590,9 +684,13 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
         }
     }
 
-    // Fallback: If vector could not be generated, fall back to keyword BM25 search
-    if (!vector && searchType !== 'keyword') {
+    // Fallback: If vector could not be generated in hybrid mode, fall back to keyword BM25 search.
+    // Explicit semantic mode must NOT silently fall back to lexical search.
+    if (!vector && searchType === 'hybrid') {
         searchType = 'keyword';
+    }
+    if (!vector && searchType === 'semantic') {
+        return [];
     }
 
     if (vector !== null) {
@@ -624,7 +722,17 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
 
     const repoFilterParam2 = scopedRepoId !== null ? 'AND b.repository_id = $2' : 'AND ($2::integer IS NULL)';
     const repoFilterParam4 = scopedRepoId !== null ? 'AND b.repository_id = $4' : 'AND ($4::integer IS NULL)';
-    const snapshotState = scopedRepoId !== null ? await getRepoSnapshotState(scopedRepoId) : 'legacy';
+
+    let snapshotState;
+    try {
+        snapshotState = scopedRepoId !== null ? await getRepoSnapshotState(scopedRepoId) : 'legacy';
+    } catch (pgErr) {
+        if (isHydraGitEnabled() && textQuery) {
+            const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
+            return (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo)).filter(r => !isSensitiveRow(r));
+        }
+        throw pgErr;
+    }
     if (snapshotState === 'managed_empty') {
         return [];
     }
@@ -653,6 +761,18 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 WHERE b.embedding IS NOT NULL
                   AND (b.embed_model IS NULL OR b.embed_model = $6)
                   ${repoFilterParam2}
+                  AND (b.file_path IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM blobs b2
+                      WHERE b2.repository_id = b.repository_id
+                        AND b2.file_path = b.file_path
+                        AND (
+                            COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                            OR (
+                                COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                AND b2.id > b.id
+                            )
+                        )
+                  ))
                 ORDER BY b.embedding <=> $1::vector ASC
                 LIMIT GREATEST(150, $3 * 20)
             ),
@@ -662,18 +782,6 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                     d.dense_sim,
                     ROW_NUMBER() OVER (ORDER BY d.dense_sim DESC) AS dense_rank
                 FROM dense_raw d
-                WHERE d.file_path IS NULL OR NOT EXISTS (
-                    SELECT 1 FROM blobs b2
-                    WHERE b2.repository_id = d.repository_id
-                      AND b2.file_path = d.file_path
-                      AND (
-                          COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(d.last_seen_at, d.created_at, '-infinity'::timestamptz)
-                          OR (
-                              COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(d.last_seen_at, d.created_at, '-infinity'::timestamptz)
-                              AND b2.id > d.id
-                          )
-                      )
-                )
                 ORDER BY d.dense_sim DESC
                 LIMIT GREATEST(60, $3 * 10)
             ),
@@ -696,6 +804,18 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 WHERE tsq.q <> ''::tsquery
                   AND b.tsv @@ tsq.q
                   ${repoFilterParam2}
+                  AND (b.file_path IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM blobs b2
+                      WHERE b2.repository_id = b.repository_id
+                        AND b2.file_path = b.file_path
+                        AND (
+                            COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                            OR (
+                                COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                AND b2.id > b.id
+                            )
+                        )
+                  ))
                 ORDER BY bm25_score DESC
                 LIMIT GREATEST(150, $3 * 20)
             ),
@@ -705,18 +825,6 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                     l.bm25_score,
                     ROW_NUMBER() OVER (ORDER BY l.bm25_score DESC) AS bm25_rank
                 FROM lexical_raw l
-                WHERE l.file_path IS NULL OR NOT EXISTS (
-                    SELECT 1 FROM blobs b2
-                    WHERE b2.repository_id = l.repository_id
-                      AND b2.file_path = l.file_path
-                      AND (
-                          COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(l.last_seen_at, l.created_at, '-infinity'::timestamptz)
-                          OR (
-                              COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(l.last_seen_at, l.created_at, '-infinity'::timestamptz)
-                              AND b2.id > l.id
-                          )
-                      )
-                )
                 ORDER BY l.bm25_score DESC
                 LIMIT GREATEST(60, $3 * 10)
             ),
@@ -884,11 +992,25 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                             AND r.active_snapshot_id IS NOT NULL
                             AND rf.snapshot_id = r.active_snapshot_id
                       )
-                      OR EXISTS (
-                          SELECT 1 FROM repositories r
-                          WHERE r.id = b.repository_id
-                            AND r.active_snapshot_id IS NULL
-                            AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                      OR (
+                          EXISTS (
+                              SELECT 1 FROM repositories r
+                              WHERE r.id = b.repository_id
+                                AND r.active_snapshot_id IS NULL
+                                AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                          )
+                          AND (b.file_path IS NULL OR NOT EXISTS (
+                              SELECT 1 FROM blobs b2
+                              WHERE b2.repository_id = b.repository_id
+                                AND b2.file_path = b.file_path
+                                AND (
+                                    COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                    OR (
+                                        COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                        AND b2.id > b.id
+                                    )
+                                )
+                          ))
                       )
                   )
                 ORDER BY b.embedding <=> $1::vector ASC
@@ -1121,24 +1243,24 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 WHERE b.embedding IS NOT NULL
                   AND (b.embed_model IS NULL OR b.embed_model = $4)
                   ${repoFilterParam2}
+                  AND (b.file_path IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM blobs b2
+                      WHERE b2.repository_id = b.repository_id
+                        AND b2.file_path = b.file_path
+                        AND (
+                            COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                            OR (
+                                COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                AND b2.id > b.id
+                            )
+                        )
+                  ))
                 ORDER BY b.embedding <=> $1::vector ASC
                 LIMIT GREATEST(150, $3 * 20)
             ),
             ann_candidates AS (
                 SELECT *
                 FROM ann_raw a
-                WHERE a.file_path IS NULL OR NOT EXISTS (
-                    SELECT 1 FROM blobs b2
-                    WHERE b2.repository_id = a.repository_id
-                      AND b2.file_path = a.file_path
-                      AND (
-                          COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(a.last_seen_at, a.created_at, '-infinity'::timestamptz)
-                          OR (
-                              COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(a.last_seen_at, a.created_at, '-infinity'::timestamptz)
-                              AND b2.id > a.id
-                          )
-                      )
-                )
                 ORDER BY a.cosine_dist ASC
                 LIMIT GREATEST(60, $3 * 10)
             )
@@ -1225,11 +1347,25 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                             AND r.active_snapshot_id IS NOT NULL
                             AND rf.snapshot_id = r.active_snapshot_id
                       )
-                      OR EXISTS (
-                          SELECT 1 FROM repositories r
-                          WHERE r.id = b.repository_id
-                            AND r.active_snapshot_id IS NULL
-                            AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                      OR (
+                          EXISTS (
+                              SELECT 1 FROM repositories r
+                              WHERE r.id = b.repository_id
+                                AND r.active_snapshot_id IS NULL
+                                AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                          )
+                          AND (b.file_path IS NULL OR NOT EXISTS (
+                              SELECT 1 FROM blobs b2
+                              WHERE b2.repository_id = b.repository_id
+                                AND b2.file_path = b.file_path
+                                AND (
+                                    COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                    OR (
+                                        COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                        AND b2.id > b.id
+                                    )
+                                )
+                          ))
                       )
                   )
                 ORDER BY b.embedding <=> $1::vector ASC
@@ -1310,10 +1446,11 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
             ORDER BY similarity DESC NULLS LAST
             LIMIT $3;
         `;
+        const denseFetchLimit = Math.max(20, safeLimit * 4);
         const sql = scopedRepoId !== null
             ? (useScopedRepoFiles ? scopedRepoFilesSql : legacySql)
             : crossRepoSnapshotSql;
-        const params = [vectorStr, scopedRepoId, safeLimit, activeModel];
+        const params = [vectorStr, scopedRepoId, denseFetchLimit, activeModel];
         let res;
         try {
             const stripDenseModel = (targetSql) => targetSql.replace(/\s*AND \(b\.embed_model IS NULL OR b\.embed_model = \$4\)/g, '');
@@ -1326,12 +1463,12 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                 legacySql,
                 (targetSql) => ({
                     sql: stripDenseSpine(stripDenseModel(targetSql)),
-                    params: [vectorStr, scopedRepoId, safeLimit]
+                    params: [vectorStr, scopedRepoId, denseFetchLimit]
                 }),
                 stripDenseSpine,
                 (targetSql) => ({
                     sql: stripDenseModel(targetSql),
-                    params: [vectorStr, scopedRepoId, safeLimit]
+                    params: [vectorStr, scopedRepoId, denseFetchLimit]
                 })
             );
         } catch (pgErr) {
@@ -1342,7 +1479,7 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
             throw pgErr;
         }
         const safeDenseRows = res.rows.filter(r => !isSensitiveRow(r));
-        if (safeDenseRows.length > 0 || !textQuery) {
+        if (safeDenseRows.length > 0 || !textQuery || searchType === 'semantic') {
             const calibratedRows = safeDenseRows.map((row) => {
                 const rawDense = row.raw_dense_sim !== undefined
                     ? Number(row.raw_dense_sim)
@@ -1361,15 +1498,17 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                     similarity: calibratedDense * decay
                 };
             });
-            if (shouldBridge && calibratedRows.length > 0) {
-                const bridged = await expandCodeGraphBridges(calibratedRows, textQuery, {
+            calibratedRows.sort((a, b) => (Number(b.similarity) || 0) - (Number(a.similarity) || 0));
+            const topCalibratedRows = calibratedRows.slice(0, safeLimit);
+            if (shouldBridge && topCalibratedRows.length > 0) {
+                const bridged = await expandCodeGraphBridges(topCalibratedRows, textQuery, {
                     queryFn: query,
                     repositoryId: scopedRepoId,
                     limit: safeLimit
                 });
                 return bridged.filter(r => !isSensitiveRow(r));
             }
-            return calibratedRows;
+            return topCalibratedRows;
         }
     }
 
@@ -1413,6 +1552,18 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
                     OR b.file_path ILIKE '%' || $2 || '%'
                 )
                   ${repoFilterParam4}
+                  AND (b.file_path IS NULL OR NOT EXISTS (
+                      SELECT 1 FROM blobs b2
+                      WHERE b2.repository_id = b.repository_id
+                        AND b2.file_path = b.file_path
+                        AND (
+                            COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                            OR (
+                                COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(b.last_seen_at, b.created_at, '-infinity'::timestamptz)
+                                AND b2.id > b.id
+                            )
+                        )
+                  ))
                 ORDER BY similarity DESC NULLS LAST
                 LIMIT GREATEST(150, $5 * 20)
             )
@@ -1430,18 +1581,6 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
             FROM lexical_raw l
             JOIN blobs full_b ON full_b.id = l.id
             JOIN repositories r ON r.id = l.repository_id
-            WHERE l.file_path IS NULL OR NOT EXISTS (
-                SELECT 1 FROM blobs b2
-                WHERE b2.repository_id = l.repository_id
-                  AND b2.file_path = l.file_path
-                  AND (
-                      COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) > COALESCE(l.last_seen_at, l.created_at, '-infinity'::timestamptz)
-                      OR (
-                          COALESCE(b2.last_seen_at, b2.created_at, '-infinity'::timestamptz) = COALESCE(l.last_seen_at, l.created_at, '-infinity'::timestamptz)
-                          AND b2.id > l.id
-                      )
-                  )
-            )
             ORDER BY l.similarity DESC NULLS LAST
             LIMIT $5;
         `;
@@ -1657,12 +1796,12 @@ export async function resolveSymbolSnippet(symbol, fileCache = null) {
     }
 
     if (symbol.file_path && (symbol.project || symbol.repository_id)) {
-        const cacheKey = `${symbol.repository_id || ''}::${symbol.project || ''}::${symbol.file_path}`;
-        let buf;
+        const cacheKey = `${symbol.blob_id || ''}::${symbol.repository_id || ''}::${symbol.project || ''}::${symbol.file_path}`;
+        let readPromise;
         if (fileCache && fileCache.has(cacheKey)) {
-            buf = await fileCache.get(cacheKey);
+            readPromise = fileCache.get(cacheKey);
         } else {
-            const readPromise = resolveBlobContent({
+            readPromise = resolveBlobContentWithMeta({
                 id: symbol.blob_id || `sym-${symbol.id || '0'}`,
                 repository_id: symbol.repository_id,
                 project: symbol.project,
@@ -1670,7 +1809,16 @@ export async function resolveSymbolSnippet(symbol, fileCache = null) {
                 storage_mode: 'pointer'
             });
             if (fileCache) fileCache.set(cacheKey, readPromise);
-            buf = await readPromise;
+        }
+        const resolved = await readPromise;
+        const isMeta = resolved && typeof resolved === 'object' && !Buffer.isBuffer(resolved) && 'buffer' in resolved;
+        const buf = isMeta ? resolved.buffer : resolved;
+        const contentDrifted = isMeta ? Boolean(resolved.contentDrifted) : false;
+        if (contentDrifted) {
+            if (isPointerTokens) {
+                return symbol.signature || rawContent.replace(/^\[POINTER_TOKENS\]\n?/, '') || '';
+            }
+            return rawContent || symbol.signature || '';
         }
         if (buf && !buf.subarray(0, 1024).includes(0)) {
             const text = buf.toString('utf-8');
@@ -1952,15 +2100,57 @@ export async function searchSymbols(queryText, limit = 10, repositoryId = null, 
  * @param {string} blobId - The SHA-1 hash of the blob.
  * @returns {Promise<Array>}
  */
-export async function getSymbolsForBlob(blobId) {
+export async function getSymbolsForBlob(blobId, repositoryId = null, filePath = null) {
     if (!blobId) return [];
-    const res = await query(`
-        SELECT s.*, r.name AS project
-        FROM code_symbols s
-        JOIN repositories r ON r.id = s.repository_id
-        WHERE s.blob_id = $1
-        ORDER BY s.start_line ASC
-    `, [blobId]);
+    const rawFilePath = typeof filePath === 'string' && filePath.trim() ? filePath.trim() : null;
+    const cleanFilePath = rawFilePath ? rawFilePath.replace(/^[/\\]+/, '') : null;
+
+    const params = [blobId];
+    let filterSql = '';
+    if (repositoryId !== undefined && repositoryId !== null) {
+        params.push(repositoryId);
+        filterSql += ` AND s.repository_id = $${params.length}`;
+    }
+    if (cleanFilePath) {
+        params.push(cleanFilePath, rawFilePath);
+        filterSql += ` AND (s.file_path = $${params.length - 1} OR s.file_path = $${params.length})`;
+    }
+
+    let res;
+    try {
+        res = await query(`
+            SELECT s.*, r.name AS project
+            FROM code_symbols s
+            JOIN repositories r ON r.id = s.repository_id
+            WHERE s.blob_id = $1
+              AND (
+                  (
+                      r.active_snapshot_id IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                  )
+                  OR EXISTS (
+                      SELECT 1 FROM repo_files rf
+                      WHERE rf.repository_id = s.repository_id
+                        AND rf.file_path = s.file_path
+                        AND rf.blob_id = s.blob_id
+                        AND r.active_snapshot_id IS NOT NULL
+                        AND rf.snapshot_id = r.active_snapshot_id
+                  )
+              )
+              ${filterSql}
+            ORDER BY s.start_line ASC, s.symbol_name ASC, s.id DESC
+        `, params);
+    } catch (schemaErr) {
+        if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+        res = await query(`
+            SELECT s.*, r.name AS project
+            FROM code_symbols s
+            JOIN repositories r ON r.id = s.repository_id
+            WHERE s.blob_id = $1
+              ${filterSql}
+            ORDER BY s.start_line ASC, s.symbol_name ASC, s.id DESC
+        `, params);
+    }
     const fileCache = new Map();
     const safeSymRows = res.rows.filter(r => !isSensitiveRow(r));
     return Promise.all(
@@ -1977,6 +2167,107 @@ export async function getSymbolsForBlob(blobId) {
             };
         })
     );
+}
+
+const KNOWN_CODE_EXTENSIONS = new Set([
+    '.js', '.mjs', '.cjs', '.ts', '.mts', '.cts', '.tsx', '.jsx',
+    '.py', '.go', '.rs', '.java', '.rb', '.php', '.c', '.h', '.cpp', '.hpp'
+]);
+
+function normalizeEdgeSymbols(symbols) {
+    if (Array.isArray(symbols)) {
+        return symbols.map(s => String(s ?? '').trim()).filter(Boolean);
+    }
+    if (typeof symbols === 'string' && symbols.trim()) {
+        return [symbols.trim()];
+    }
+    return [];
+}
+
+function mergeEdgeRows(rows, keyFields, outputFields) {
+    const grouped = new Map();
+    for (const row of rows) {
+        const key = keyFields.map(f => String(row?.[f] ?? '')).join('\0');
+        let entry = grouped.get(key);
+        if (!entry) {
+            entry = {};
+            for (const f of outputFields) {
+                if (f !== 'symbols') {
+                    entry[f] = row[f];
+                }
+            }
+            entry.symbols = [];
+            entry._seenSyms = new Set();
+            grouped.set(key, entry);
+        }
+        for (const sym of normalizeEdgeSymbols(row?.symbols)) {
+            if (!entry._seenSyms.has(sym)) {
+                entry._seenSyms.add(sym);
+                entry.symbols.push(sym);
+            }
+        }
+    }
+    return Array.from(grouped.values()).map((item) => {
+        const clean = { ...item };
+        delete clean._seenSyms;
+        return clean;
+    });
+}
+
+function doesEdgeTargetMatchFile(sourcePath, targetPath, targetFilePath) {
+    const cleanTargetFile = String(targetFilePath || '').trim().replace(/^[/\\]+/, '').replace(/\\/g, '/');
+    const cleanSource = String(sourcePath || '').trim().replace(/^[/\\]+/, '').replace(/\\/g, '/');
+    const rawImport = String(targetPath || '').trim().replace(/\\/g, '/').replace(/[?#].*$/, '');
+    if (!cleanTargetFile || !rawImport) return false;
+    if (rawImport.startsWith('node:')) return false;
+
+    const targetExt = path.posix.extname(cleanTargetFile);
+    const hasKnownExt = KNOWN_CODE_EXTENSIONS.has(targetExt.toLowerCase());
+    const targetWithoutExt = hasKnownExt ? cleanTargetFile.slice(0, -targetExt.length) : cleanTargetFile;
+    const targetDir = path.posix.dirname(cleanTargetFile);
+    const targetStem = path.posix.basename(cleanTargetFile, targetExt);
+    const isIndexFile = targetStem.toLowerCase() === 'index';
+
+    const matchesExactResolved = (candidate) => {
+        const norm = path.posix.normalize(String(candidate || '').replace(/^\/+/, ''));
+        if (!norm || norm.startsWith('..')) return false;
+        const clean = norm.replace(/^\.\//, '');
+        if (clean === cleanTargetFile) return true;
+        if (hasKnownExt && clean === targetWithoutExt) return true;
+        if (isIndexFile) {
+            if (targetDir === '.' && (clean === '.' || clean === '')) return true;
+            if (targetDir !== '.' && clean === targetDir) return true;
+        }
+        return false;
+    };
+
+    if (rawImport.startsWith('./') || rawImport.startsWith('../') || rawImport === '.' || rawImport === '..') {
+        const srcDir = cleanSource ? path.posix.dirname(cleanSource) : '.';
+        const joined = path.posix.normalize(path.posix.join(srcDir === '.' ? '' : srcDir, rawImport));
+        if (joined.startsWith('..')) return false;
+        return matchesExactResolved(joined);
+    }
+
+    const strippedLead = rawImport.replace(/^\/+/, '');
+    if (matchesExactResolved(strippedLead)) {
+        return true;
+    }
+    if (strippedLead.endsWith(`/${cleanTargetFile}`)) {
+        return true;
+    }
+    if (hasKnownExt && strippedLead.endsWith(`/${targetWithoutExt}`)) {
+        return true;
+    }
+
+    if (rawImport.startsWith('@/') || rawImport.startsWith('~/')) {
+        const aliasPath = rawImport.slice(2).replace(/^\/+/, '');
+        if (matchesExactResolved(aliasPath)) return true;
+        const targetBase = path.posix.basename(cleanTargetFile);
+        if (aliasPath === targetBase || aliasPath.endsWith(`/${targetBase}`)) return true;
+        if (hasKnownExt && (aliasPath === targetStem || aliasPath.endsWith(`/${targetStem}`))) return true;
+    }
+
+    return false;
 }
 
 /**
@@ -2008,22 +2299,26 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
             ? `AND EXISTS (SELECT 1 FROM repo_files rf JOIN repositories r ON r.id = rf.repository_id WHERE rf.repository_id = $1 AND rf.file_path = code_symbols.file_path AND rf.blob_id = code_symbols.blob_id AND r.active_snapshot_id IS NOT NULL AND rf.snapshot_id = r.active_snapshot_id)`
             : '';
 
-        // Outbound imports (deduplicated by target_path + relation)
+        // Outbound imports (merge distinct imported symbols per target_path + relation)
         const importsRes = await queryFn(`
-            SELECT DISTINCT ON (target_path, relation) target_path, relation, symbols
+            SELECT target_path, relation, symbols
             FROM code_symbol_edges
             WHERE repository_id = $1 AND (source_path = $2 OR source_path = $3)
               ${edgeMembershipClause}
             ORDER BY target_path ASC, relation ASC, id DESC
-            LIMIT 200
+            LIMIT 1000
         `, [repositoryId, cleanFilePath, filePath]);
 
         // Inbound dependents (files that import this file)
+        const fileExt = path.posix.extname(cleanFilePath);
         const fileBase = path.posix.basename(cleanFilePath);
-        const baseName = path.posix.basename(cleanFilePath, path.posix.extname(cleanFilePath));
+        const baseName = path.posix.basename(cleanFilePath, fileExt);
         const dirName = path.posix.dirname(cleanFilePath);
+        const targetWithoutExt = fileExt ? cleanFilePath.slice(0, -fileExt.length) : cleanFilePath;
         const escapedCleanPath = escapeIlike(cleanFilePath);
+        const escapedTargetNoExt = escapeIlike(targetWithoutExt);
         const escapedBaseName = escapeIlike(baseName);
+        const escapedFileBase = escapeIlike(fileBase);
         const isGeneric = ['index', 'main', 'app', 'utils', 'config', 'test', 'types', 'mod', 'lib'].includes(baseName.toLowerCase());
 
         let dependentsRes;
@@ -2031,50 +2326,102 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
             const sameDirRelCandidates = [`./${fileBase}`, `./${baseName}`];
             if (dirName && dirName !== '.') {
                 const escapedDirPrefix = escapeIlike(dirName) + '/%';
+                const escapedDirSubPrefix = escapeIlike(dirName) + '/%/%';
                 const dirPlusBase = escapeIlike(`${dirName}/${baseName}`);
                 dependentsRes = await queryFn(`
-                    SELECT DISTINCT ON (source_path, relation) source_path, relation, symbols
+                    SELECT source_path, target_path, relation, symbols
                     FROM code_symbol_edges
                     WHERE repository_id = $1 
                       ${edgeMembershipClause}
                       AND (
                           target_path = $2
-                          OR target_path ILIKE '%' || $3
-                          OR target_path ILIKE '%' || $4
-                          OR (source_path ILIKE $5 AND target_path = ANY($6))
+                          OR target_path ILIKE '%/' || $3 ESCAPE '\\'
+                          OR target_path = $4
+                          OR target_path ILIKE '%/' || $4 ESCAPE '\\'
+                          OR target_path ILIKE '%/' || $4 || '.%' ESCAPE '\\'
+                          OR (
+                              source_path ILIKE $5 ESCAPE '\\'
+                              AND source_path NOT LIKE $6 ESCAPE '\\'
+                              AND target_path = ANY($7)
+                          )
+                          OR (
+                              target_path LIKE '../%'
+                              AND (
+                                  target_path ILIKE '%/' || $8 ESCAPE '\\'
+                                  OR target_path ILIKE '%/' || $9 ESCAPE '\\'
+                                  OR target_path ILIKE '%/' || $9 || '.%' ESCAPE '\\'
+                              )
+                          )
                       )
                     ORDER BY source_path ASC, relation ASC, id DESC
-                    LIMIT 200
-                `, [repositoryId, cleanFilePath, escapedCleanPath, dirPlusBase, escapedDirPrefix, sameDirRelCandidates]);
+                    LIMIT 1000
+                `, [
+                    repositoryId,
+                    cleanFilePath,
+                    escapedCleanPath,
+                    dirPlusBase,
+                    escapedDirPrefix,
+                    escapedDirSubPrefix,
+                    sameDirRelCandidates,
+                    escapedFileBase,
+                    escapedBaseName
+                ]);
             } else {
                 dependentsRes = await queryFn(`
-                    SELECT DISTINCT ON (source_path, relation) source_path, relation, symbols
+                    SELECT source_path, target_path, relation, symbols
                     FROM code_symbol_edges
                     WHERE repository_id = $1 
                       ${edgeMembershipClause}
                       AND (
                           target_path = $2
-                          OR target_path ILIKE '%/' || $3
-                          OR target_path = ANY($4)
+                          OR target_path ILIKE '%/' || $3 ESCAPE '\\'
+                          OR target_path = $5
+                          OR target_path ILIKE '%/' || $5 ESCAPE '\\'
+                          OR (
+                              source_path NOT LIKE '%/%'
+                              AND target_path = ANY($4)
+                          )
+                          OR (
+                              target_path LIKE '../%'
+                              AND (
+                                  target_path ILIKE '%/' || $6 ESCAPE '\\'
+                                  OR target_path ILIKE '%/' || $5 ESCAPE '\\'
+                                  OR target_path ILIKE '%/' || $5 || '.%' ESCAPE '\\'
+                              )
+                          )
                       )
                     ORDER BY source_path ASC, relation ASC, id DESC
-                    LIMIT 200
-                `, [repositoryId, cleanFilePath, escapedCleanPath, sameDirRelCandidates]);
+                    LIMIT 1000
+                `, [
+                    repositoryId,
+                    cleanFilePath,
+                    escapedCleanPath,
+                    sameDirRelCandidates,
+                    escapedBaseName,
+                    escapedFileBase
+                ]);
             }
         } else {
             dependentsRes = await queryFn(`
-                SELECT DISTINCT ON (source_path, relation) source_path, relation, symbols
+                SELECT source_path, target_path, relation, symbols
                 FROM code_symbol_edges
                 WHERE repository_id = $1 
                   ${edgeMembershipClause}
                   AND (
                       target_path = $2
-                      OR target_path ILIKE '%' || $3
-                      OR target_path ILIKE '%' || $4 || '%'
+                      OR target_path ILIKE '%/' || $3 ESCAPE '\\'
+                      OR target_path = $4
+                      OR target_path ILIKE '%/' || $4 ESCAPE '\\'
+                      OR target_path ILIKE $4 || '.%' ESCAPE '\\'
+                      OR target_path ILIKE '%/' || $4 || '.%' ESCAPE '\\'
+                      OR target_path = $5
+                      OR target_path ILIKE '%/' || $5 ESCAPE '\\'
+                      OR target_path ILIKE $5 || '.%' ESCAPE '\\'
+                      OR target_path ILIKE '%/' || $5 || '.%' ESCAPE '\\'
                   )
                 ORDER BY source_path ASC, relation ASC, id DESC
-                LIMIT 200
-            `, [repositoryId, cleanFilePath, escapedCleanPath, escapedBaseName]);
+                LIMIT 1000
+            `, [repositoryId, cleanFilePath, escapedCleanPath, escapedTargetNoExt, escapedBaseName]);
         }
 
         // File's own symbols (deduplicated by symbol_name, symbol_type, start_line)
@@ -2092,12 +2439,28 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
             return { filePath: cleanFilePath, repositoryId, symbols: [], imports: [], dependents: [] };
         }
 
+        const safeImports = mergeEdgeRows(
+            importsRes.rows.filter(r => !isSensitiveRow(r)),
+            ['target_path', 'relation'],
+            ['target_path', 'relation', 'symbols']
+        ).slice(0, 200);
+
+        const verifiedDependents = dependentsRes.rows.filter(r =>
+            !isSensitiveRow(r) &&
+            (r.target_path === undefined || doesEdgeTargetMatchFile(r.source_path, r.target_path, cleanFilePath))
+        );
+        const safeDependents = mergeEdgeRows(
+            verifiedDependents,
+            ['source_path', 'relation'],
+            ['source_path', 'relation', 'symbols']
+        ).slice(0, 200);
+
         return {
             filePath: cleanFilePath,
             repositoryId,
             symbols: symbolsRes.rows.filter(r => !isSensitiveRow(r)),
-            imports: importsRes.rows.filter(r => !isSensitiveRow(r)),
-            dependents: dependentsRes.rows.filter(r => !isSensitiveRow(r))
+            imports: safeImports,
+            dependents: safeDependents
         };
     } catch (pgErr) {
         if (isHydraGitEnabled({ hydraClient: options.hydraClient })) {

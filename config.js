@@ -133,19 +133,33 @@ export function updateConfig(newValues) {
         }
         diskConfig = parsed;
     }
+    const nextConfig = { ...diskConfig };
     if (newValues.ai && typeof newValues.ai === 'object' && !Array.isArray(newValues.ai)) {
-        diskConfig.ai = { ...diskConfig.ai, ...newValues.ai };
-        baseConfig = diskConfig;
-        if (!process.env.EMBED_MODEL && diskConfig.ai.embedModel !== undefined) {
-            config.ai.embedModel = diskConfig.ai.embedModel;
+        nextConfig.ai = { ...(diskConfig.ai || {}), ...newValues.ai };
+    }
+    const tmpPath = `${configPath}.${process.pid}.${Date.now()}.tmp`;
+    try {
+        fs.writeFileSync(tmpPath, JSON.stringify(nextConfig, null, 2), 'utf-8');
+        fs.renameSync(tmpPath, configPath);
+    } catch (err) {
+        try {
+            if (fs.existsSync(tmpPath)) {
+                fs.unlinkSync(tmpPath);
+            }
+        } catch (unlinkErr) {
+            console.warn('Could not clean up temporary config file:', unlinkErr.message);
         }
-        if (!process.env.OLLAMA_URL && diskConfig.ai.ollamaUrl !== undefined) {
-            config.ai.ollamaUrl = diskConfig.ai.ollamaUrl;
+        throw err;
+    }
+    baseConfig = nextConfig;
+    if (nextConfig.ai) {
+        if (!process.env.EMBED_MODEL && nextConfig.ai.embedModel !== undefined) {
+            config.ai.embedModel = nextConfig.ai.embedModel;
+        }
+        if (!process.env.OLLAMA_URL && nextConfig.ai.ollamaUrl !== undefined) {
+            config.ai.ollamaUrl = nextConfig.ai.ollamaUrl;
         }
     }
-    const tmpPath = `${configPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmpPath, JSON.stringify(diskConfig, null, 2), 'utf-8');
-    fs.renameSync(tmpPath, configPath);
 }
 
 export default config;

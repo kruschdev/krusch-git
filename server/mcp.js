@@ -17,12 +17,13 @@ import {
     searchSymbols,
     getSymbolsForBlob,
     getSymbolGraph,
-    resolveBlobContent,
+    resolveBlobContentWithMeta,
     isSensitiveRepoPath
 } from './git-engine.js';
 
 import { getEmbedding, PRIORITY } from '../lib/embedding.js';
 import { findUnattestedIdentifiers } from '../lib/graph-bridge.js';
+import { isHydraGitEnabled, searchHydraCodeBlobs } from '../lib/hydradb-bridge.js';
 import { pool } from '../db/pool.js';
 import { existsSync } from 'node:fs';
 import fs from 'fs/promises';
@@ -35,6 +36,32 @@ const MONOREPO_ROOT_ALLOWLIST = new Set(['lib', 'lib-py', 'scripts', 'docs', '.a
 const MAX_BLOB_READ_BYTES = 10 * 1024 * 1024;
 const MAX_INT4 = 2147483647;
 const VALID_SEARCH_TYPES = new Set(['hybrid', 'semantic', 'keyword']);
+const SYMBOL_SNAPSHOT_MEMBERSHIP_SQL = `(
+    (
+        r.active_snapshot_id IS NULL
+        AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+    )
+    OR EXISTS (
+        SELECT 1 FROM repo_files rf
+        WHERE rf.repository_id = s.repository_id
+          AND rf.file_path = s.file_path
+          AND rf.blob_id = s.blob_id
+          AND r.active_snapshot_id IS NOT NULL
+          AND rf.snapshot_id = r.active_snapshot_id
+    )
+)`;
+
+function isMissingSchemaError(err) {
+    return Boolean(err && (err.code === '42P01' || err.code === '42703'));
+}
+
+function isSensitiveRow(row) {
+    if (!row || typeof row !== 'object') return false;
+    return (
+        (row.file_path && isSensitiveRepoPath(row.file_path)) ||
+        (row.file_name && isSensitiveRepoPath(row.file_name))
+    );
+}
 
 function escapesRoot(relPath) {
     return relPath === '..' || relPath.startsWith('..' + path.sep) || path.isAbsolute(relPath);
@@ -468,7 +495,7 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                         throw new McpError(ErrorCode.InvalidParams, `Repository '${repoParam || repository_id}' not found.`);
                     }
                 }
-                blob = await getBlob(blob_id, undefined, resolvedRepoId);
+                blob = await getBlob(blob_id, undefined, resolvedRepoId, cleanFilePath);
                 if (!blob && resolvedRepoId) {
                     const globalBlob = await getBlob(blob_id);
                     if (globalBlob) {
@@ -480,8 +507,23 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                 }
             } else if (cleanFilePath) {
                 const repoParam = repo || project;
-                const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
+                const rawRepoStr = repoParam ? String(repoParam).trim() : '';
+                if (rawRepoStr) {
+                    assertNoNullByte(rawRepoStr, 'repo');
+                    if (rawRepoStr.includes('/') || rawRepoStr.includes('\\') || rawRepoStr === '.' || rawRepoStr === '..') {
+                        throw new McpError(ErrorCode.InvalidParams, `Access denied: invalid repository name '${rawRepoStr}'.`);
+                    }
+                }
+                const hasExplicitRepo = Boolean(rawRepoStr || (repository_id !== undefined && repository_id !== null));
                 resolvedRepoId = await resolveRepoId(repoParam, repository_id);
+                const isAllowlistedMonorepo = Boolean(
+                    rawRepoStr &&
+                    MONOREPO_ROOT_ALLOWLIST.has(path.basename(rawRepoStr)) &&
+                    (repository_id === undefined || repository_id === null)
+                );
+                if (hasExplicitRepo && !resolvedRepoId && !isAllowlistedMonorepo) {
+                    throw new McpError(ErrorCode.InvalidParams, `Repository '${repoParam || repository_id}' not found.`);
+                }
                 if (!hasExplicitRepo || resolvedRepoId) {
                     let blobRes;
                     try {
@@ -642,18 +684,21 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                 throw new McpError(ErrorCode.InvalidParams, `Blob or file '${blob_id || file_path}' not found.`);
             }
             
-            const buffer = await resolveBlobContent(blob);
+            const { buffer, contentSource, contentDrifted } = await resolveBlobContentWithMeta(blob);
             if (!buffer) {
                 throw new McpError(ErrorCode.InternalError, `Failed to resolve content for blob ${blob.id || file_path}.`);
             }
+            const driftNote = (contentSource === 'pointer' && contentDrifted)
+                ? `\n\n[WARNING: Pointer file content on disk has drifted from indexed SHA-1 ${blob.id}. Re-index to refresh symbols and line ranges.]`
+                : '';
             if (buffer.subarray(0, 1024).includes(0)) {
-                return { content: [{ type: "text", text: `[Binary file: ${blob.file_name || file_path} (${buffer.length} bytes)]` }] };
+                return { content: [{ type: "text", text: `[Binary file: ${blob.file_name || file_path} (${buffer.length} bytes)]${driftNote}` }] };
             }
             let textContent = buffer.toString('utf-8');
             if (textContent.length > 500000) {
                 textContent = textContent.slice(0, 500000) + `\n\n... [Content truncated: file size (${buffer.length} bytes) exceeds limit]`;
             }
-            return { content: [{ type: "text", text: textContent }] };
+            return { content: [{ type: "text", text: `${textContent}${driftNote}` }] };
             
         } else if (name === "krusch_git_semantic_search") {
             const { repository_id, project, repo } = args;
@@ -670,8 +715,35 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             const limit = Math.min(Math.max(1, Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 5), 50);
             
             const repoParam = repo || project;
-            const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
-            const resolvedRepoId = await resolveRepoId(repoParam, repository_id);
+            const preservedRepoName = repoParam && String(repoParam).trim() ? String(repoParam).trim() : null;
+            if (preservedRepoName) assertNoNullByte(preservedRepoName, 'repo');
+            const hasExplicitRepo = Boolean(preservedRepoName || (repository_id !== undefined && repository_id !== null));
+            let resolvedRepoId = null;
+            try {
+                resolvedRepoId = await resolveRepoId(repoParam, repository_id);
+            } catch (pgErr) {
+                if (isHydraGitEnabled()) {
+                    const hydraResults = (await searchHydraCodeBlobs(searchQuery, limit, preservedRepoName || (repository_id != null ? String(repository_id) : null)))
+                        .filter(r => !isSensitiveRow(r));
+                    if (hydraResults.length === 0) {
+                        return { content: [{ type: "text", text: "No relevant files found." }] };
+                    }
+                    let output = `=== 🔍 ${search_type.toUpperCase()} Search Results (HydraDB fallback) ===\n`;
+                    for (const r of hydraResults) {
+                        const dateStr = r.last_seen_at ? new Date(r.last_seen_at).toISOString().split('T')[0] : 'unknown';
+                        const projectTag = r.project ? `[${r.project}]` : '';
+                        const pathStr = r.file_path ? ` | Path: ${r.file_path}` : '';
+                        output += `\n--- Match (Score: ${Number(r.similarity).toFixed(3)}) | ${projectTag} ${r.file_name}${pathStr} | Seen: ${dateStr} ---\n`;
+                        output += (r.summary || '(no preview)') + '\n';
+                    }
+                    const unattested = findUnattestedIdentifiers(searchQuery, hydraResults);
+                    if (unattested.length > 0) {
+                        output += `\nNote — Unattested query identifiers not found in top matches: ${unattested.join(', ')}\n`;
+                    }
+                    return { content: [{ type: "text", text: output }] };
+                }
+                throw pgErr;
+            }
             if (hasExplicitRepo && !resolvedRepoId) {
                 throw new McpError(ErrorCode.InvalidParams, `Repository '${repoParam || repository_id}' not found.`);
             }
@@ -719,8 +791,35 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             const limit = Math.min(Math.max(1, Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 10), 100);
             
             const repoParam = repo || project;
-            const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
-            const resolvedRepoId = await resolveRepoId(repoParam, repository_id);
+            const preservedRepoName = repoParam && String(repoParam).trim() ? String(repoParam).trim() : null;
+            if (preservedRepoName) assertNoNullByte(preservedRepoName, 'repo');
+            const hasExplicitRepo = Boolean(preservedRepoName || (repository_id !== undefined && repository_id !== null));
+            let resolvedRepoId = null;
+            try {
+                resolvedRepoId = await resolveRepoId(repoParam, repository_id);
+            } catch (pgErr) {
+                if (isHydraGitEnabled()) {
+                    const hydraResults = (await searchHydraCodeBlobs(searchQuery, limit, preservedRepoName || (repository_id != null ? String(repository_id) : null)))
+                        .filter(r => !isSensitiveRow(r));
+                    if (hydraResults.length === 0) {
+                        return { content: [{ type: "text", text: "No relevant files found." }] };
+                    }
+                    let output = `=== 🔍 ${search_type.toUpperCase()} Search Results (HydraDB fallback) ===\n`;
+                    for (const r of hydraResults) {
+                        const dateStr = r.last_seen_at ? new Date(r.last_seen_at).toISOString().split('T')[0] : 'unknown';
+                        const projectTag = r.project ? `[${r.project}]` : '';
+                        const pathStr = r.file_path ? ` | Path: ${r.file_path}` : '';
+                        output += `\n--- Match (Score: ${Number(r.similarity).toFixed(3)}) | ${projectTag} ${r.file_name}${pathStr} | Seen: ${dateStr} ---\n`;
+                        output += (r.summary || '(no preview)') + '\n';
+                    }
+                    const unattested = findUnattestedIdentifiers(searchQuery, hydraResults);
+                    if (unattested.length > 0) {
+                        output += `\nNote — Unattested query identifiers not found in top matches: ${unattested.join(', ')}\n`;
+                    }
+                    return { content: [{ type: "text", text: output }] };
+                }
+                throw pgErr;
+            }
             if (hasExplicitRepo && !resolvedRepoId) {
                 throw new McpError(ErrorCode.InvalidParams, `Repository '${repoParam || repository_id}' not found.`);
             }
@@ -766,7 +865,7 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                         throw new McpError(ErrorCode.InvalidParams, `Repository '${repoParam || repository_id}' not found.`);
                     }
                 }
-                const blobSyms = await getSymbolsForBlob(blob_id);
+                const blobSyms = await getSymbolsForBlob(blob_id, resolvedRepoId, cleanFilePath);
                 symbols = resolvedRepoId
                     ? blobSyms.filter(s => Number(s.repository_id) === Number(resolvedRepoId))
                     : blobSyms;
@@ -777,17 +876,99 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                 if (hasExplicitRepo && !resolvedRepoId) {
                     throw new McpError(ErrorCode.InvalidParams, `Repository '${repoParam || repository_id}' not found.`);
                 }
-                const escapedPath = escapeIlike(cleanFilePath);
-                const symRes = await pool.query(`
-                    SELECT DISTINCT ON (s.start_line, s.symbol_name, s.symbol_type)
-                        s.*, r.name AS project
-                    FROM code_symbols s
-                    JOIN repositories r ON r.id = s.repository_id
-                    WHERE (s.file_path = $1 OR s.file_path = $2 OR s.file_path ILIKE '%' || $3)
-                      ${resolvedRepoId ? 'AND s.repository_id = $4' : ''}
-                    ORDER BY s.start_line ASC, s.symbol_name ASC, s.symbol_type ASC, s.id DESC
-                `, resolvedRepoId ? [cleanFilePath, file_path, escapedPath, resolvedRepoId] : [cleanFilePath, file_path, escapedPath]);
-                symbols = symRes.rows.filter(s => !isSensitiveRepoPath(s.file_path));
+                const rawFilePath = String(file_path).trim();
+                const escapedSuffix = escapeIlike(cleanFilePath);
+
+                let matchRes;
+                try {
+                    matchRes = await pool.query(`
+                        SELECT DISTINCT s.repository_id, s.file_path
+                        FROM code_symbols s
+                        JOIN repositories r ON r.id = s.repository_id
+                        WHERE (s.file_path = $1 OR s.file_path = $2)
+                          AND ${SYMBOL_SNAPSHOT_MEMBERSHIP_SQL}
+                          ${resolvedRepoId ? 'AND s.repository_id = $3' : ''}
+                        ORDER BY s.repository_id ASC, s.file_path ASC
+                        LIMIT 2
+                    `, resolvedRepoId ? [cleanFilePath, rawFilePath, resolvedRepoId] : [cleanFilePath, rawFilePath]);
+                } catch (schemaErr) {
+                    if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+                    matchRes = await pool.query(`
+                        SELECT DISTINCT s.repository_id, s.file_path
+                        FROM code_symbols s
+                        JOIN repositories r ON r.id = s.repository_id
+                        WHERE (s.file_path = $1 OR s.file_path = $2)
+                          ${resolvedRepoId ? 'AND s.repository_id = $3' : ''}
+                        ORDER BY s.repository_id ASC, s.file_path ASC
+                        LIMIT 2
+                    `, resolvedRepoId ? [cleanFilePath, rawFilePath, resolvedRepoId] : [cleanFilePath, rawFilePath]);
+                }
+
+                if (matchRes.rows.length === 0) {
+                    try {
+                        matchRes = await pool.query(`
+                            SELECT DISTINCT s.repository_id, s.file_path
+                            FROM code_symbols s
+                            JOIN repositories r ON r.id = s.repository_id
+                            WHERE s.file_path ILIKE '%/' || $1 ESCAPE '\\'
+                              AND ${SYMBOL_SNAPSHOT_MEMBERSHIP_SQL}
+                              ${resolvedRepoId ? 'AND s.repository_id = $2' : ''}
+                            ORDER BY s.repository_id ASC, s.file_path ASC
+                            LIMIT 2
+                        `, resolvedRepoId ? [escapedSuffix, resolvedRepoId] : [escapedSuffix]);
+                    } catch (schemaErr) {
+                        if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+                        matchRes = await pool.query(`
+                            SELECT DISTINCT s.repository_id, s.file_path
+                            FROM code_symbols s
+                            JOIN repositories r ON r.id = s.repository_id
+                            WHERE s.file_path ILIKE '%/' || $1 ESCAPE '\\'
+                              ${resolvedRepoId ? 'AND s.repository_id = $2' : ''}
+                            ORDER BY s.repository_id ASC, s.file_path ASC
+                            LIMIT 2
+                        `, resolvedRepoId ? [escapedSuffix, resolvedRepoId] : [escapedSuffix]);
+                    }
+                }
+
+                if (matchRes.rows.length > 1) {
+                    const labels = matchRes.rows.map(r => `${r.repository_id}:${r.file_path}`).join(', ');
+                    throw new McpError(
+                        ErrorCode.InvalidParams,
+                        `Ambiguous file_path '${cleanFilePath}' matches multiple files (${labels}). Specify 'repo' or full 'file_path'.`
+                    );
+                }
+
+                if (matchRes.rows.length === 1) {
+                    const targetRepoId = matchRes.rows[0].repository_id;
+                    const targetFilePath = matchRes.rows[0].file_path;
+                    let symRes;
+                    try {
+                        symRes = await pool.query(`
+                            SELECT DISTINCT ON (s.repository_id, s.file_path, s.start_line, s.symbol_name, s.symbol_type)
+                                s.*, r.name AS project
+                            FROM code_symbols s
+                            JOIN repositories r ON r.id = s.repository_id
+                            WHERE s.repository_id = $1
+                              AND s.file_path = $2
+                              AND ${SYMBOL_SNAPSHOT_MEMBERSHIP_SQL}
+                            ORDER BY s.repository_id ASC, s.file_path ASC, s.start_line ASC, s.symbol_name ASC, s.symbol_type ASC, s.id DESC
+                        `, [targetRepoId, targetFilePath]);
+                    } catch (schemaErr) {
+                        if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+                        symRes = await pool.query(`
+                            SELECT DISTINCT ON (s.repository_id, s.file_path, s.start_line, s.symbol_name, s.symbol_type)
+                                s.*, r.name AS project
+                            FROM code_symbols s
+                            JOIN repositories r ON r.id = s.repository_id
+                            WHERE s.repository_id = $1
+                              AND s.file_path = $2
+                            ORDER BY s.repository_id ASC, s.file_path ASC, s.start_line ASC, s.symbol_name ASC, s.symbol_type ASC, s.id DESC
+                        `, [targetRepoId, targetFilePath]);
+                    }
+                    symbols = symRes.rows.filter(s => !isSensitiveRepoPath(s.file_path));
+                } else {
+                    symbols = [];
+                }
             }
 
             if (symbols.length === 0) {
@@ -820,12 +1001,26 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
 
             // If symbol is passed without file_path, look up the authoritative file declaration
             if (!targetFilePath && targetSymbol) {
-                const symRes = await pool.query(
-                    `SELECT file_path, repository_id FROM code_symbols 
-                     WHERE LOWER(symbol_name) = LOWER($1) ${resolvedRepoId ? 'AND repository_id = $2' : ''} 
-                     ORDER BY (symbol_name = $1) DESC, id DESC LIMIT 1`,
-                    resolvedRepoId ? [targetSymbol, resolvedRepoId] : [targetSymbol]
-                );
+                let symRes;
+                try {
+                    symRes = await pool.query(
+                        `SELECT file_path, repository_id FROM code_symbols s
+                         JOIN repositories r ON r.id = s.repository_id
+                         WHERE LOWER(s.symbol_name) = LOWER($1)
+                           AND ${SYMBOL_SNAPSHOT_MEMBERSHIP_SQL}
+                           ${resolvedRepoId ? 'AND s.repository_id = $2' : ''}
+                         ORDER BY (s.symbol_name = $1) DESC, s.id DESC LIMIT 1`,
+                        resolvedRepoId ? [targetSymbol, resolvedRepoId] : [targetSymbol]
+                    );
+                } catch (schemaErr) {
+                    if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+                    symRes = await pool.query(
+                        `SELECT file_path, repository_id FROM code_symbols s
+                         WHERE LOWER(s.symbol_name) = LOWER($1) ${resolvedRepoId ? 'AND s.repository_id = $2' : ''}
+                         ORDER BY (s.symbol_name = $1) DESC, s.id DESC LIMIT 1`,
+                        resolvedRepoId ? [targetSymbol, resolvedRepoId] : [targetSymbol]
+                    );
+                }
                 if (symRes.rows.length > 0) {
                     targetFilePath = symRes.rows[0].file_path;
                     if (!resolvedRepoId) resolvedRepoId = symRes.rows[0].repository_id;
@@ -839,10 +1034,23 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             }
 
             if (!resolvedRepoId) {
-                const repoFind = await pool.query(
-                    `SELECT repository_id FROM code_symbols WHERE file_path = $1 OR file_path = $2 ORDER BY id DESC LIMIT 1`,
-                    [targetFilePath, file_path]
-                );
+                let repoFind;
+                try {
+                    repoFind = await pool.query(
+                        `SELECT s.repository_id FROM code_symbols s
+                         JOIN repositories r ON r.id = s.repository_id
+                         WHERE (s.file_path = $1 OR s.file_path = $2)
+                           AND ${SYMBOL_SNAPSHOT_MEMBERSHIP_SQL}
+                         ORDER BY s.id DESC LIMIT 1`,
+                        [targetFilePath, file_path]
+                    );
+                } catch (schemaErr) {
+                    if (!isMissingSchemaError(schemaErr)) throw schemaErr;
+                    repoFind = await pool.query(
+                        `SELECT repository_id FROM code_symbols WHERE file_path = $1 OR file_path = $2 ORDER BY id DESC LIMIT 1`,
+                        [targetFilePath, file_path]
+                    );
+                }
                 if (repoFind.rows.length > 0) {
                     resolvedRepoId = repoFind.rows[0].repository_id;
                 } else {
@@ -925,26 +1133,52 @@ registerMcpHandlers(server, TOOLS, dispatchGitTool, {
 
 // ── Lifecycle ─────────────────────────────────────────────────────────────────
 let shuttingDown = false;
-async function shutdown() {
+const SHUTDOWN_TIMEOUT_MS = 5000;
+
+async function shutdown(timeoutMs = SHUTDOWN_TIMEOUT_MS) {
     if (shuttingDown) return;
     shuttingDown = true;
+    const effectiveTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0
+        ? timeoutMs
+        : SHUTDOWN_TIMEOUT_MS;
     console.error('[krusch-git] Shutting down...');
+    let timedOut = false;
+    let timer;
+
+    const closeAll = async () => {
+        try {
+            await server.close();
+        } catch (closeErr) {
+            console.error('[krusch-git] Error closing MCP server:', closeErr?.message || closeErr);
+        }
+        try {
+            await pool.end();
+        } catch (endErr) {
+            console.error('[krusch-git] Error closing DB pool:', endErr?.message || endErr);
+        }
+    };
+
     try {
-        await server.close();
-    } catch (closeErr) {
-        console.error('[krusch-git] Error closing MCP server:', closeErr?.message || closeErr);
+        await Promise.race([
+            closeAll(),
+            new Promise((resolve) => {
+                timer = setTimeout(() => {
+                    timedOut = true;
+                    console.error(`[krusch-git] Shutdown timed out after ${effectiveTimeout}ms; forcing exit.`);
+                    resolve();
+                }, effectiveTimeout);
+                timer.unref?.();
+            })
+        ]);
+    } finally {
+        if (timer) clearTimeout(timer);
     }
-    try {
-        await pool.end();
-    } catch (endErr) {
-        console.error('[krusch-git] Error closing DB pool:', endErr?.message || endErr);
-    }
-    process.exit(0);
+    process.exit(timedOut ? 1 : 0);
 }
 
 async function main() {
-    process.on('SIGINT', shutdown);
-    process.on('SIGTERM', shutdown);
+    process.on('SIGINT', () => { void shutdown(); });
+    process.on('SIGTERM', () => { void shutdown(); });
     await verifyDatabase();
     const { StdioServerTransport } = await import('@modelcontextprotocol/sdk/server/stdio.js');
     const transport = new StdioServerTransport();
@@ -960,6 +1194,6 @@ if (isDirectRun) {
     });
 }
 
-export { server, TOOLS, dispatchGitTool, verifyDatabase, main };
+export { server, TOOLS, dispatchGitTool, verifyDatabase, main, shutdown };
 
 
