@@ -17,6 +17,15 @@ export const MAX_CHUNK_BYTES = 450 * 1024; // Hard byte ceiling <= 450 KiB
 const DEFAULT_MAX_REDIRECTS = 5;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
+const VALID_REPO_NAME_RE = /^[a-zA-Z0-9._-]+$/;
+
+export function validateDocRepoName(repoName) {
+    const trimmed = String(repoName ?? '').trim();
+    if (!trimmed || trimmed === '.' || trimmed === '..' || !VALID_REPO_NAME_RE.test(trimmed)) {
+        throw new Error(`Invalid doc.name "${trimmed}": must match /^[a-zA-Z0-9._-]+$/ and not be "." or ".."`);
+    }
+    return trimmed;
+}
 
 export async function fetchUrl(
     url,
@@ -217,11 +226,21 @@ export function chunkMarkdown(content, maxChunkBytes = MAX_CHUNK_BYTES) {
     return chunks;
 }
 
-export async function runSyncToPg(dirPath, { spawnImpl = spawn, syncScript = SYNC_SCRIPT } = {}) {
+export async function runSyncToPg(
+    dirPath,
+    {
+        spawnImpl = spawn,
+        syncScript = SYNC_SCRIPT,
+        repoName = path.basename(path.resolve(dirPath)),
+        env = process.env
+    } = {}
+) {
+    const validatedRepoName = validateDocRepoName(repoName);
+    const childEnv = { ...env, STORAGE_MODE: 'inline', REPO_NAME: validatedRepoName };
     return new Promise((resolve, reject) => {
-        const child = spawnImpl(process.execPath, [syncScript, dirPath], {
+        const child = spawnImpl(process.execPath, [syncScript, dirPath, `--repo-name=${validatedRepoName}`], {
             stdio: 'inherit',
-            env: { ...process.env, STORAGE_MODE: 'inline' }
+            env: childEnv
         });
         child.on('error', reject);
         child.on('close', (code, signal) => {
@@ -308,10 +327,11 @@ async function main() {
     let failed = 0;
 
     for (const doc of configData) {
-        const rawDocName = String(doc?.name || '').trim();
-        const safeDocName = path.basename(rawDocName);
-        if (!safeDocName || safeDocName !== rawDocName || safeDocName === '.' || safeDocName === '..' || safeDocName.includes('\0')) {
-            console.error(`Skipping invalid doc.name: ${doc?.name}`);
+        let safeDocName;
+        try {
+            safeDocName = validateDocRepoName(doc?.name);
+        } catch (err) {
+            console.error(`Skipping invalid doc.name: ${err.message}`);
             failed++;
             continue;
         }
@@ -336,7 +356,7 @@ async function main() {
             }
 
             console.log(`Starting sync for ${safeDocName}...`);
-            await runSyncToPg(repoDir);
+            await runSyncToPg(repoDir, { repoName: safeDocName });
             console.log(`Finished processing ${safeDocName}.`);
             succeeded++;
         } catch (e) {

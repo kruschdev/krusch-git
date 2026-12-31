@@ -48,6 +48,7 @@ import {
     MAX_CHUNK_BYTES,
     fetchUrl as fetchExternalUrl,
     chunkMarkdown,
+    validateDocRepoName,
     runSyncToPg,
     resolveAndValidateCacheDir,
     removeCacheDirSafely
@@ -1574,4 +1575,104 @@ test('R03 #5: snapshotDirectory and populateSymbolsAndEdges pass knownDocIds to 
     } finally {
         await fs.rm(tmpDir, { recursive: true, force: true });
     }
+});
+
+// ── Round 4 P0 Regression Tests ────────────────────────────────────────────────
+
+test('R04 #1: resolveProjectTasks prevents distinct canonical paths from publishing into the same repoName', async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r04-collision-'));
+    const homelabRoot = path.join(tmpBase, 'projects');
+    const appInternalDir = path.join(homelabRoot, 'app', 'internal');
+    const projectLibLink = path.join(homelabRoot, 'lib');
+    const rootLibDir = path.join(tmpBase, 'lib');
+    try {
+        await fs.mkdir(appInternalDir, { recursive: true });
+        await fs.mkdir(rootLibDir, { recursive: true });
+        await fs.symlink(appInternalDir, projectLibLink);
+
+        const realRootLib = await fs.realpath(rootLibDir);
+        const realApp = await fs.realpath(path.join(homelabRoot, 'app'));
+        const rootDirs = [{ name: 'lib', path: rootLibDir }];
+
+        // Exact trigger: projects/lib -> projects/app/internal alongside root-level lib directory.
+        // Symlink alias MUST be dropped in favor of canonical root-level lib directory.
+        const tasks = await resolveProjectTasks({
+            singleProject: null,
+            homelabRoot,
+            rootDirs,
+            canonicalProjects: []
+        });
+        assert.deepEqual(
+            tasks.map((t) => t.name).sort(),
+            ['app', 'lib']
+        );
+        const libTasks = tasks.filter((t) => t.name === 'lib');
+        assert.equal(libTasks.length, 1);
+        assert.equal(libTasks[0].path, realRootLib);
+        const appTask = tasks.find((t) => t.name === 'app');
+        assert.equal(appTask.path, realApp);
+
+        // Two distinct non-symlink sources sharing the same repoName MUST throw a collision error.
+        await fs.unlink(projectLibLink);
+        await fs.mkdir(projectLibLink, { recursive: true });
+        await assert.rejects(
+            () => resolveProjectTasks({
+                singleProject: null,
+                homelabRoot,
+                rootDirs,
+                canonicalProjects: []
+            }),
+            /Repository name collision for "lib"/
+        );
+    } finally {
+        await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+});
+
+test('R04 #2: sync_external_docs validates doc repoName and overrides ambient REPO_NAME on spawn', async () => {
+    assert.equal(validateDocRepoName('docs-a'), 'docs-a');
+    assert.equal(validateDocRepoName('docs_b.v2'), 'docs_b.v2');
+    for (const bad of ['', '   ', '.', '..', '../evil', 'docs/a', 'docs\\a', 'bad name', 'a\0b']) {
+        assert.throws(() => validateDocRepoName(bad), /Invalid doc\.name/);
+    }
+
+    const calls = [];
+    const spawnImpl = makeFakeSpawn(({ cmd, args, opts, child }) => {
+        calls.push({ cmd, args, opts });
+        child.emit('close', 0, null);
+    });
+
+    const origRepoName = process.env.REPO_NAME;
+    process.env.REPO_NAME = 'app';
+    try {
+        await runSyncToPg('/tmp/knowledge-cache/docs-a', { repoName: 'docs-a', spawnImpl });
+        await runSyncToPg('/tmp/knowledge-cache/docs-b', { repoName: 'docs-b', spawnImpl });
+        // Also verify default repoName derivation still overrides ambient REPO_NAME
+        await runSyncToPg('/tmp/knowledge-cache/docs-c', { spawnImpl });
+
+        await assert.rejects(
+            () => runSyncToPg('/tmp/knowledge-cache/docs-a', { repoName: '../escape', spawnImpl }),
+            /Invalid doc\.name/
+        );
+        await assert.rejects(
+            () => runSyncToPg('/tmp/knowledge-cache/docs-a', { repoName: null, spawnImpl }),
+            /Invalid doc\.name/
+        );
+    } finally {
+        if (origRepoName === undefined) delete process.env.REPO_NAME;
+        else process.env.REPO_NAME = origRepoName;
+    }
+
+    assert.equal(calls.length, 3);
+    assert.deepEqual(
+        calls.map((c) => ({ repoArg: c.args[2], envRepo: c.opts.env.REPO_NAME, storage: c.opts.env.STORAGE_MODE })),
+        [
+            { repoArg: '--repo-name=docs-a', envRepo: 'docs-a', storage: 'inline' },
+            { repoArg: '--repo-name=docs-b', envRepo: 'docs-b', storage: 'inline' },
+            { repoArg: '--repo-name=docs-c', envRepo: 'docs-c', storage: 'inline' }
+        ]
+    );
+
+    const extSrc = await fs.readFile(path.join(PROJECT_ROOT, 'scripts/sync_external_docs.js'), 'utf8');
+    assert.match(extSrc, /await runSyncToPg\(repoDir,\s*\{\s*repoName:\s*safeDocName\s*\}\)/);
 });

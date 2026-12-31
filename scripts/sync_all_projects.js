@@ -182,6 +182,21 @@ export async function resolveProjectTasks({
     ];
 
     const tasksByRealPath = new Map();
+    const seenRepoNames = new Map();
+    const removeEntry = (entry) => {
+        if (!entry) return;
+        if (tasksByRealPath.get(entry.task.path) === entry) {
+            tasksByRealPath.delete(entry.task.path);
+        }
+        if (seenRepoNames.get(entry.task.name) === entry) {
+            seenRepoNames.delete(entry.task.name);
+        }
+    };
+    const setEntry = (entry) => {
+        tasksByRealPath.set(entry.task.path, entry);
+        seenRepoNames.set(entry.task.name, entry);
+    };
+
     for (const task of candidates) {
         let lst;
         try {
@@ -196,22 +211,49 @@ export async function resolveProjectTasks({
         }
         if (!lst) continue;
         const isSymlink = lst.isSymbolicLink();
+        let validated;
         try {
-            const validated = await validateProjectPathContainment(task, { homelabRoot, rootDirs });
-            const existing = tasksByRealPath.get(validated.path);
-            if (existing) {
-                if (existing.isSymlink && !isSymlink) {
-                    console.warn(`⚠️  Skipping symlink alias ${existing.task.name} in favor of canonical directory ${validated.name} (${validated.path})`);
-                    tasksByRealPath.set(validated.path, { task: validated, isSymlink: false });
-                } else {
-                    console.warn(`⚠️  Skipping duplicate project alias ${validated.name}: same canonical path as ${existing.task.name} (${validated.path})`);
-                }
-                continue;
-            }
-            tasksByRealPath.set(validated.path, { task: validated, isSymlink });
+            validated = await validateProjectPathContainment(task, { homelabRoot, rootDirs });
         } catch (err) {
             console.warn(`⚠️  Skipping unsafe project path ${task.name}: ${err.message}`);
+            continue;
         }
+
+        const existingByPath = tasksByRealPath.get(validated.path);
+        const existingByName = seenRepoNames.get(validated.name);
+        const isDifferentPathCollision = existingByName && existingByName.task.path !== validated.path;
+
+        if (existingByPath) {
+            if (!(existingByPath.isSymlink && !isSymlink)) {
+                console.warn(`⚠️  Skipping duplicate project alias ${validated.name}: same canonical path as ${existingByPath.task.name} (${validated.path})`);
+                continue;
+            }
+            if (isDifferentPathCollision) {
+                if (!existingByName.isSymlink) {
+                    throw new Error(`Repository name collision for "${validated.name}": distinct canonical paths ${existingByName.task.path} and ${validated.path}`);
+                }
+                console.warn(`⚠️  Skipping symlink alias ${existingByName.task.name} (${existingByName.task.path}) in favor of canonical directory ${validated.name} (${validated.path})`);
+                removeEntry(existingByName);
+            }
+            console.warn(`⚠️  Skipping symlink alias ${existingByPath.task.name} in favor of canonical directory ${validated.name} (${validated.path})`);
+            removeEntry(existingByPath);
+            setEntry({ task: validated, isSymlink: false });
+            continue;
+        }
+
+        if (isDifferentPathCollision) {
+            if (existingByName.isSymlink && !isSymlink) {
+                console.warn(`⚠️  Skipping symlink alias ${existingByName.task.name} (${existingByName.task.path}) in favor of canonical directory ${validated.name} (${validated.path})`);
+                removeEntry(existingByName);
+            } else if (!existingByName.isSymlink && isSymlink) {
+                console.warn(`⚠️  Skipping symlink alias ${validated.name} (${validated.path}) due to repository name collision with canonical directory ${existingByName.task.name} (${existingByName.task.path})`);
+                continue;
+            } else {
+                throw new Error(`Repository name collision for "${validated.name}": distinct canonical paths ${existingByName.task.path} and ${validated.path}`);
+            }
+        }
+
+        setEntry({ task: validated, isSymlink });
     }
     return Array.from(tasksByRealPath.values(), (entry) => entry.task);
 }
