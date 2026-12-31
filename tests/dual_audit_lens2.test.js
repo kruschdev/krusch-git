@@ -1198,6 +1198,13 @@ test('R3-L2-01: db-mock exact-identity UNION lookup handles cross-repo ambiguity
         ['sha-c-hidden', repoC]
     );
 
+    // Repo D: third eligible legacy never-managed repo to verify LIMIT 2 truncation independently of Repo C exclusion
+    const repoD = (await mock.query(`INSERT INTO repositories (name) VALUES ($1) RETURNING id`, ['union-repo-d'])).rows[0].id;
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, storage_mode) VALUES ($1, $2, 10, 'index.js', 'index.js', 'pointer')`,
+        ['sha-d-idx', repoD]
+    );
+
     const unionSql = `
         SELECT DISTINCT rf.repository_id, rf.file_path
         FROM repo_files rf
@@ -1216,11 +1223,19 @@ test('R3-L2-01: db-mock exact-identity UNION lookup handles cross-repo ambiguity
         LIMIT 2
     `;
 
-    // Cross-repo ambiguity detected: Repo A + Repo B returned in ASC order; Repo C excluded
+    // Cross-repo ambiguity detected: Repo A + Repo B returned in ASC order; Repo C excluded, Repo D truncated by LIMIT 2
     const crossRepo = await mock.query(unionSql, ['index.js', 'index.js']);
     assert.deepEqual(crossRepo.rows, [
         { repository_id: repoA, file_path: 'index.js' },
         { repository_id: repoB, file_path: 'index.js' }
+    ]);
+
+    // Unscoped query with LIMIT 5 returns Repo A, Repo B, and Repo D while still excluding Repo C
+    const crossRepoAll = await mock.query(unionSql.replace('LIMIT 2', 'LIMIT 5'), ['index.js', 'index.js']);
+    assert.deepEqual(crossRepoAll.rows, [
+        { repository_id: repoA, file_path: 'index.js' },
+        { repository_id: repoB, file_path: 'index.js' },
+        { repository_id: repoD, file_path: 'index.js' }
     ]);
 
     // file_name-only match must NOT resolve
@@ -1237,6 +1252,14 @@ test('R3-L2-01: db-mock exact-identity UNION lookup handles cross-repo ambiguity
         .replace('AND (b.file_path = $1 OR b.file_path = $2)', 'AND (b.file_path = $1 OR b.file_path = $2) AND b.repository_id = $3');
     const scopedB = await mock.query(scopedSql, ['index.js', 'index.js', repoB]);
     assert.deepEqual(scopedB.rows, [{ repository_id: repoB, file_path: 'index.js' }]);
+
+    // Repo C (snapshot history with active_snapshot_id = NULL) must return [] even when explicitly scoped
+    const scopedC = await mock.query(scopedSql, ['index.js', 'index.js', repoC]);
+    assert.deepEqual(scopedC.rows, []);
+
+    // Repo D (third eligible repo) IS resolvable when scoped, proving unscoped LIMIT 2 truncated it
+    const scopedD = await mock.query(scopedSql, ['index.js', 'index.js', repoD]);
+    assert.deepEqual(scopedD.rows, [{ repository_id: repoD, file_path: 'index.js' }]);
 });
 
 test('R3-L2-02: db-mock separates dependency-graph exact-path ORDER BY s.id DESC LIMIT 1 from file-symbols DISTINCT lookup', async () => {
@@ -1537,4 +1560,181 @@ test('R3-L2-05: getHydraSymbolGraph honors concrete same-repo chunk_relations ta
         ])
     });
     assert.deepEqual(dirWithForeignRel.dependents.map((d) => d.source_path), ['src/caller.ts']);
+});
+
+test('R4-L2-01: unscoped hybrid, semantic, and keyword searchBlobs UNION ALL SQL shapes bypass exact-identity UNION handler', async () => {
+    const mock = createMockDbPool();
+    const repoActive = (await mock.query(`INSERT INTO repositories (name) VALUES ($1) RETURNING id`, ['r4-active'])).rows[0].id;
+    const repoLegacy = (await mock.query(`INSERT INTO repositories (name) VALUES ($1) RETURNING id`, ['r4-legacy'])).rows[0].id;
+    const repoHidden = (await mock.query(`INSERT INTO repositories (name) VALUES ($1) RETURNING id`, ['r4-hidden'])).rows[0].id;
+
+    const snapId = (await mock.query(
+        `INSERT INTO repo_snapshots (repository_id, status) VALUES ($1, 'published') RETURNING id`,
+        [repoActive]
+    )).rows[0].id;
+    await mock.query(`UPDATE repositories SET active_snapshot_id = $2 WHERE id = $1`, [repoActive, snapId]);
+
+    // Repo with snapshot history and active_snapshot_id = NULL must stay hidden
+    await mock.query(
+        `INSERT INTO repo_snapshots (repository_id, status) VALUES ($1, 'failed')`,
+        [repoHidden]
+    );
+
+    const vec = JSON.stringify(makeUnitVec(11));
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, summary, storage_mode, embedding, embed_model)
+         VALUES ($1, $2, 100, 'active.js', 'src/active.js', 'r4NeedleToken active snapshot blob', 'pointer', $3::vector, 'snowflake-arctic-embed2')`,
+        ['sha-r4-active', repoActive, vec]
+    );
+    await mock.query(
+        `INSERT INTO repo_files (repository_id, file_path, file_name, blob_id, snapshot_id)
+         VALUES ($1, 'src/active.js', 'active.js', 'sha-r4-active', $2)`,
+        [repoActive, snapId]
+    );
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, summary, storage_mode, embedding, embed_model)
+         VALUES ($1, $2, 100, 'legacy.js', 'src/legacy.js', 'r4NeedleToken legacy blob', 'pointer', $3::vector, 'snowflake-arctic-embed2')`,
+        ['sha-r4-legacy', repoLegacy, vec]
+    );
+    await mock.query(
+        `INSERT INTO blobs (id, repository_id, size, file_name, file_path, summary, storage_mode, embedding, embed_model)
+         VALUES ($1, $2, 100, 'hidden.js', 'src/hidden.js', 'r4NeedleToken hidden blob', 'pointer', $3::vector, 'snowflake-arctic-embed2')`,
+        ['sha-r4-hidden', repoHidden, vec]
+    );
+
+    const expectedIds = ['sha-r4-active', 'sha-r4-legacy'];
+
+    const unscopedKeywordSql = `
+        WITH tsq AS MATERIALIZED (
+            SELECT (plainto_tsquery('simple', $1) || plainto_tsquery('english', $1)
+                || CASE WHEN $3 <> '' THEN websearch_to_tsquery('english', $3) ELSE ''::tsquery END) AS q
+        ),
+        lexical_raw AS MATERIALIZED (
+            SELECT b.id, rf.repository_id, rf.file_name, rf.file_path, 1.0 AS similarity
+            FROM repo_files rf
+            JOIN blobs b ON b.id = rf.blob_id
+            JOIN repositories r ON r.id = rf.repository_id, tsq
+            WHERE r.active_snapshot_id IS NOT NULL
+              AND rf.snapshot_id = r.active_snapshot_id
+              AND ($4::integer IS NULL)
+            UNION ALL
+            SELECT b.id, b.repository_id, b.file_name, b.file_path, 1.0 AS similarity
+            FROM blobs b
+            JOIN repositories r ON r.id = b.repository_id, tsq
+            WHERE r.active_snapshot_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+              AND ($4::integer IS NULL)
+        )
+        SELECT l.id, l.repository_id, r.name AS project, l.file_name, l.file_path, l.similarity
+        FROM lexical_raw l
+        JOIN blobs full_b ON full_b.id = l.id
+        JOIN repositories r ON r.id = l.repository_id
+        ORDER BY l.similarity DESC NULLS LAST
+        LIMIT $5
+    `;
+    const kwRes = await mock.query(unscopedKeywordSql, ['r4NeedleToken', 'r4NeedleToken', '', null, 10]);
+    assert.deepEqual(kwRes.rows.map((r) => r.id).sort(), expectedIds);
+    assert.ok(kwRes.rows.every((r) => typeof r.similarity === 'number'));
+
+    const unscopedSemanticSql = `
+        WITH ann_hnsw AS MATERIALIZED (
+            SELECT b.id, (b.embedding <=> $1::vector) AS cosine_dist
+            FROM blobs b
+            WHERE b.embedding IS NOT NULL
+              AND (b.embed_model IS NULL OR b.embed_model = $4)
+              AND ($2::integer IS NULL)
+            ORDER BY b.embedding <=> $1::vector ASC
+            LIMIT GREATEST(150, $3 * 20)
+        ),
+        ann_expanded AS (
+            SELECT ah.id, rf.repository_id, rf.file_name, rf.file_path, ah.cosine_dist
+            FROM ann_hnsw ah
+            JOIN repo_files rf ON rf.blob_id = ah.id
+            JOIN blobs b ON b.id = ah.id
+            JOIN repositories r ON r.id = rf.repository_id
+            WHERE r.active_snapshot_id IS NOT NULL
+              AND rf.snapshot_id = r.active_snapshot_id
+            UNION ALL
+            SELECT ah.id, b.repository_id, b.file_name, b.file_path, ah.cosine_dist
+            FROM ann_hnsw ah
+            JOIN blobs b ON b.id = ah.id
+            JOIN repositories r ON r.id = b.repository_id
+            WHERE r.active_snapshot_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+        ),
+        ann_candidates AS (
+            SELECT * FROM ann_expanded a ORDER BY a.cosine_dist ASC LIMIT GREATEST(60, $3 * 10)
+        )
+        SELECT c.id, c.repository_id, r.name AS project, c.file_name, c.file_path, (1 - c.cosine_dist) AS similarity
+        FROM ann_candidates c
+        JOIN blobs full_b ON full_b.id = c.id
+        JOIN repositories r ON r.id = c.repository_id
+        ORDER BY similarity DESC NULLS LAST
+        LIMIT $3
+    `;
+    const semRes = await mock.query(unscopedSemanticSql, [vec, null, 10, 'snowflake-arctic-embed2']);
+    const semIds = semRes.rows.map((r) => r.id);
+    assert.ok(semIds.includes('sha-r4-active'), `Expected sha-r4-active in semantic results: ${semIds.join(', ')}`);
+    assert.ok(semIds.includes('sha-r4-legacy'), `Expected sha-r4-legacy in semantic results: ${semIds.join(', ')}`);
+    assert.ok(!semIds.includes('sha-r4-hidden'), `Unexpected sha-r4-hidden in semantic results: ${semIds.join(', ')}`);
+    assert.ok(semRes.rows.every((r) => typeof r.similarity === 'number'));
+    assert.ok(semRes.rows.filter((r) => expectedIds.includes(r.id)).every((r) => r.raw_dense_sim > 0.99));
+
+    const unscopedHybridSql = `
+        WITH dense_hnsw AS MATERIALIZED (
+            SELECT b.id, (1 - (b.embedding <=> $1::vector)) AS dense_sim
+            FROM blobs b
+            WHERE b.embedding IS NOT NULL
+              AND (b.embed_model IS NULL OR b.embed_model = $6)
+              AND ($2::integer IS NULL)
+            ORDER BY b.embedding <=> $1::vector ASC
+            LIMIT GREATEST(150, $3 * 20)
+        ),
+        dense_expanded AS (
+            SELECT dh.id, rf.repository_id, rf.file_path, rf.file_name, dh.dense_sim
+            FROM dense_hnsw dh
+            JOIN repo_files rf ON rf.blob_id = dh.id
+            JOIN blobs b ON b.id = dh.id
+            JOIN repositories r ON r.id = rf.repository_id
+            WHERE r.active_snapshot_id IS NOT NULL
+              AND rf.snapshot_id = r.active_snapshot_id
+            UNION ALL
+            SELECT dh.id, b.repository_id, b.file_path, b.file_name, dh.dense_sim
+            FROM dense_hnsw dh
+            JOIN blobs b ON b.id = dh.id
+            JOIN repositories r ON r.id = b.repository_id
+            WHERE r.active_snapshot_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+        ),
+        dense_matches AS (
+            SELECT d.*, ROW_NUMBER() OVER (ORDER BY d.dense_sim DESC) AS dense_rank
+            FROM dense_expanded d
+            ORDER BY d.dense_sim DESC
+            LIMIT GREATEST(60, $3 * 10)
+        ),
+        lexical_expanded AS (
+            SELECT b.id, rf.repository_id, rf.file_path, rf.file_name, 1.0 AS bm25_score
+            FROM repo_files rf
+            JOIN blobs b ON b.id = rf.blob_id
+            JOIN repositories r ON r.id = rf.repository_id
+            WHERE r.active_snapshot_id IS NOT NULL
+              AND rf.snapshot_id = r.active_snapshot_id
+              AND ($2::integer IS NULL)
+            UNION ALL
+            SELECT b.id, b.repository_id, b.file_path, b.file_name, 1.0 AS bm25_score
+            FROM blobs b
+            JOIN repositories r ON r.id = b.repository_id
+            WHERE r.active_snapshot_id IS NULL
+              AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+              AND ($2::integer IS NULL)
+        )
+        SELECT * FROM dense_matches LIMIT $3
+    `;
+    const hybRes = await mock.query(unscopedHybridSql, [vec, null, 10, 'r4NeedleToken', '', 'snowflake-arctic-embed2']);
+    const hybIds = hybRes.rows.map((r) => r.id);
+    assert.ok(hybIds.includes('sha-r4-active'), `Expected sha-r4-active in hybrid results: ${hybIds.join(', ')}`);
+    assert.ok(hybIds.includes('sha-r4-legacy'), `Expected sha-r4-legacy in hybrid results: ${hybIds.join(', ')}`);
+    assert.ok(!hybIds.includes('sha-r4-hidden'), `Unexpected sha-r4-hidden in hybrid results: ${hybIds.join(', ')}`);
+    assert.ok(hybRes.rows.every((r) => typeof r.similarity === 'number'));
+    assert.ok(hybRes.rows.filter((r) => expectedIds.includes(r.id)).every((r) => r.dense_sim > 0.99 && r.bm25_score > 0));
 });

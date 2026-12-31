@@ -1605,7 +1605,14 @@ export function createMockDbPool() {
         }
 
         // server/mcp.js exact-file identity UNION lookup (active repo_files UNION legacy never-managed blobs)
-        if (norm.includes('FROM REPO_FILES RF') && norm.includes('UNION') && norm.includes('FROM BLOBS B')) {
+        if (
+            !norm.startsWith('WITH ') &&
+            norm.startsWith('SELECT DISTINCT RF.REPOSITORY_ID, RF.FILE_PATH') &&
+            norm.includes('FROM REPO_FILES RF') &&
+            /\bUNION\b(?!\s+ALL\b)/.test(norm) &&
+            norm.includes('FROM BLOBS B') &&
+            norm.includes('RF.FILE_PATH = $1 OR RF.FILE_PATH = $2')
+        ) {
             const cleanPath = String(params[0] || '');
             const rawPath = String(params[1] ?? cleanPath);
             const repoId = params[2] !== undefined && params[2] !== null ? Number(params[2]) : null;
