@@ -2343,13 +2343,18 @@ function doesEdgeTargetMatchFile(sourcePath, targetPath, targetFilePath) {
         const aliasClean = aliasNorm.replace(/^\.\//, '').replace(/\/+$/, '');
         if (matchesExactResolved(aliasClean)) return true;
         if (matchesExactResolved(`src/${aliasClean}`)) return true;
+        let hasSrcRoot = cleanTargetFile.startsWith('src/');
         let srcIdx = cleanTargetFile.lastIndexOf('/src/');
         while (srcIdx > 0) {
+            hasSrcRoot = true;
             const pkgPrefix = cleanTargetFile.slice(0, srcIdx);
             if (cleanSource.startsWith(`${pkgPrefix}/`) && matchesExactResolved(`${pkgPrefix}/src/${aliasClean}`)) {
                 return true;
             }
             srcIdx = cleanTargetFile.lastIndexOf('/src/', srcIdx - 1);
+        }
+        if (hasSrcRoot) {
+            return false;
         }
         if (aliasClean.includes('/')) {
             if (cleanTargetFile.endsWith(`/${aliasClean}`)) return true;
@@ -2434,10 +2439,18 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                 const dirPlusBase = escapeIlike(`${dirName}/${baseName}`);
                 const dirBase = path.posix.basename(dirName);
                 const escapedDirBase = escapeIlike(dirBase);
-                const srcPrefixMatch = cleanFilePath.match(/^(?:.*\/)?src\/(.+)$/);
+                const srcRelPaths = [];
+                let srcIdx = cleanFilePath.lastIndexOf('/src/');
+                while (srcIdx > 0) {
+                    srcRelPaths.push(cleanFilePath.slice(srcIdx + '/src/'.length));
+                    srcIdx = cleanFilePath.lastIndexOf('/src/', srcIdx - 1);
+                }
+                if (cleanFilePath.startsWith('src/')) {
+                    srcRelPaths.push(cleanFilePath.slice('src/'.length));
+                }
                 const aliasCandidatesSet = new Set();
-                if (srcPrefixMatch) {
-                    const srcRelPath = srcPrefixMatch[1];
+                for (const srcRelPath of srcRelPaths) {
+                    if (!srcRelPath) continue;
                     const srcRelNoExt = fileExt ? srcRelPath.slice(0, -fileExt.length) : srcRelPath;
                     const srcRelDir = path.posix.dirname(srcRelPath);
                     aliasCandidatesSet.add(`@/${srcRelPath}`);

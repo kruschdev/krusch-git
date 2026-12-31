@@ -1404,19 +1404,19 @@ test('Round 4 [P1]: filterHydraRowsForSearchType enforces Latin boundaries in mi
 
 test('Round 5 [P1]: nested src/ aliases resolve against the package-local last src/ ancestor', async () => {
     const cfgQueries = [];
+    const cfgRows = [
+        { source_path: 'services/src/Web/ClientApp/src/app.ts', target_path: '@/config', relation: 'imports', symbols: ['cfg'] },
+        { source_path: 'services/src/Web/OtherApp/src/app.ts', target_path: '@/config', relation: 'imports', symbols: ['siblingCfg'] },
+        { source_path: 'services/src/app.ts', target_path: '@/config', relation: 'imports', symbols: ['outerCfg'] },
+        { source_path: 'services/src/app.ts', target_path: '@/Web/ClientApp/src/config', relation: 'imports', symbols: ['outerExplicitCfg'] }
+    ];
     const cfgGraph = await getSymbolGraph('services/src/Web/ClientApp/src/config.ts', 5, {
         queryFn: async (sql, params) => {
             cfgQueries.push({ sql, params });
             if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
             if (/SELECT source_path, target_path/i.test(sql)) {
-                return {
-                    rows: [
-                        { source_path: 'services/src/Web/ClientApp/src/app.ts', target_path: '@/config', relation: 'imports', symbols: ['cfg'] },
-                        { source_path: 'services/src/Web/OtherApp/src/app.ts', target_path: '@/config', relation: 'imports', symbols: ['siblingCfg'] },
-                        { source_path: 'services/src/app.ts', target_path: '@/config', relation: 'imports', symbols: ['outerCfg'] },
-                        { source_path: 'services/src/app.ts', target_path: '@/Web/ClientApp/src/config', relation: 'imports', symbols: ['outerExplicitCfg'] }
-                    ]
-                };
+                const aliasCandidates = params[9] || [];
+                return { rows: cfgRows.filter(r => aliasCandidates.includes(r.target_path)) };
             }
             return { rows: [] };
         }
@@ -1425,7 +1425,16 @@ test('Round 5 [P1]: nested src/ aliases resolve against the package-local last s
     assert.ok(cfgDepSql);
     assert.deepEqual(
         [...cfgDepSql.params[9]].sort(),
-        ['@/config', '@/config.ts', '~/config', '~/config.ts']
+        [
+            '@/Web/ClientApp/src/config',
+            '@/Web/ClientApp/src/config.ts',
+            '@/config',
+            '@/config.ts',
+            '~/Web/ClientApp/src/config',
+            '~/Web/ClientApp/src/config.ts',
+            '~/config',
+            '~/config.ts'
+        ]
     );
     assert.deepEqual(
         cfgGraph.dependents.map(d => d.source_path).sort(),
@@ -1437,17 +1446,18 @@ test('Round 5 [P1]: nested src/ aliases resolve against the package-local last s
     );
 
     const widgetQueries = [];
+    const widgetRows = [
+        { source_path: 'services/src/Web/ClientApp/src/app.ts', target_path: '~/widgets', relation: 'imports', symbols: ['Widgets'] },
+        { source_path: 'services/src/Web/OtherApp/src/app.ts', target_path: '~/widgets', relation: 'imports', symbols: ['siblingWidgets'] },
+        { source_path: 'services/src/app.ts', target_path: '@/Web/ClientApp/src/widgets', relation: 'imports', symbols: ['outerWidgets'] }
+    ];
     const widgetsGraph = await getSymbolGraph('services/src/Web/ClientApp/src/widgets/index.ts', 5, {
         queryFn: async (sql, params) => {
             widgetQueries.push({ sql, params });
             if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
             if (/SELECT source_path, target_path/i.test(sql)) {
-                return {
-                    rows: [
-                        { source_path: 'services/src/Web/ClientApp/src/app.ts', target_path: '~/widgets', relation: 'imports', symbols: ['Widgets'] },
-                        { source_path: 'services/src/Web/OtherApp/src/app.ts', target_path: '~/widgets', relation: 'imports', symbols: ['siblingWidgets'] }
-                    ]
-                };
+                const aliasCandidates = params[10] || [];
+                return { rows: widgetRows.filter(r => aliasCandidates.includes(r.target_path)) };
             }
             return { rows: [] };
         }
@@ -1456,22 +1466,23 @@ test('Round 5 [P1]: nested src/ aliases resolve against the package-local last s
     assert.ok(widgetDepSql);
     assert.ok(widgetDepSql.params[10].includes('~/widgets'));
     assert.ok(widgetDepSql.params[10].includes('@/widgets/index.ts'));
-    assert.ok(!widgetDepSql.params[10].some(p => p.includes('Web/ClientApp')));
+    assert.ok(widgetDepSql.params[10].includes('@/Web/ClientApp/src/widgets'));
+    assert.ok(widgetDepSql.params[10].includes('@/Web/ClientApp/src/widgets/index.ts'));
     assert.deepEqual(
-        widgetsGraph.dependents.map(d => d.source_path),
-        ['services/src/Web/ClientApp/src/app.ts']
+        widgetsGraph.dependents.map(d => d.source_path).sort(),
+        ['services/src/Web/ClientApp/src/app.ts', 'services/src/app.ts']
     );
 
+    const rootIndexRows = [
+        { source_path: 'services/src/Web/ClientApp/src/app.ts', target_path: '@/', relation: 'imports', symbols: ['Root'] },
+        { source_path: 'services/src/Web/OtherApp/src/app.ts', target_path: '@/', relation: 'imports', symbols: ['siblingRoot'] }
+    ];
     const rootIndexGraph = await getSymbolGraph('services/src/Web/ClientApp/src/index.ts', 5, {
-        queryFn: async (sql) => {
+        queryFn: async (sql, params) => {
             if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
             if (/SELECT source_path, target_path/i.test(sql)) {
-                return {
-                    rows: [
-                        { source_path: 'services/src/Web/ClientApp/src/app.ts', target_path: '@/', relation: 'imports', symbols: ['Root'] },
-                        { source_path: 'services/src/Web/OtherApp/src/app.ts', target_path: '@/', relation: 'imports', symbols: ['siblingRoot'] }
-                    ]
-                };
+                const aliasCandidates = params[10] || [];
+                return { rows: rootIndexRows.filter(r => aliasCandidates.includes(r.target_path)) };
             }
             return { rows: [] };
         }
@@ -1479,6 +1490,42 @@ test('Round 5 [P1]: nested src/ aliases resolve against the package-local last s
     assert.deepEqual(
         rootIndexGraph.dependents.map(d => d.source_path),
         ['services/src/Web/ClientApp/src/app.ts']
+    );
+});
+
+test('Round 6 [P1]: multi-segment @/ aliases with src/ roots do not fall back to suffix matching across sibling packages', async () => {
+    const queries = [];
+    const rows = [
+        { source_path: 'services/src/Web/OtherApp/src/app.ts', target_path: '@/widgets/config', relation: 'imports', symbols: ['siblingWidgetsCfg'] },
+        { source_path: 'services/src/Web/ClientApp/src/app.ts', target_path: '@/widgets/config', relation: 'imports', symbols: ['localWidgetsCfg'] },
+        { source_path: 'services/src/app.ts', target_path: '@/Web/ClientApp/src/widgets/config', relation: 'imports', symbols: ['outerWidgetsCfg'] }
+    ];
+    const graph = await getSymbolGraph('services/src/Web/ClientApp/src/widgets/config.ts', 5, {
+        queryFn: async (sql, params) => {
+            queries.push({ sql, params });
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                const aliasCandidates = params[9] || [];
+                return { rows: rows.filter(r => aliasCandidates.includes(r.target_path)) };
+            }
+            return { rows: [] };
+        }
+    });
+    const depSql = queries.find(q => /SELECT source_path, target_path/i.test(q.sql));
+    assert.ok(depSql);
+    assert.ok(depSql.params[9].includes('@/widgets/config'));
+    assert.ok(depSql.params[9].includes('@/Web/ClientApp/src/widgets/config'));
+    assert.deepEqual(
+        graph.dependents.map(d => d.source_path).sort(),
+        ['services/src/Web/ClientApp/src/app.ts', 'services/src/app.ts']
+    );
+    assert.deepEqual(
+        graph.dependents.find(d => d.source_path === 'services/src/Web/ClientApp/src/app.ts').symbols,
+        ['localWidgetsCfg']
+    );
+    assert.deepEqual(
+        graph.dependents.find(d => d.source_path === 'services/src/app.ts').symbols,
+        ['outerWidgetsCfg']
     );
 });
 
