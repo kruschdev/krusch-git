@@ -176,6 +176,7 @@ export async function generateInlineSummary(text, fileName, options = {}) {
  */
 export async function loadExistingSymbolEmbeddings(client, repoId, filePath) {
     const byHash = new Map();
+    const byHashCount = new Map();
     const byIdentity = new Map();
     const res = await client.query(
         `SELECT blob_id, symbol_hash, symbol_name, symbol_type, start_line, embedding::text AS embedding, embed_model
@@ -189,20 +190,33 @@ export async function loadExistingSymbolEmbeddings(client, repoId, filePath) {
         if (!row || !row.embedding) continue;
         const entry = { embedding: row.embedding, embed_model: row.embed_model ?? null };
         if (row.symbol_hash) {
-            byHash.set(`${row.blob_id}\0${row.symbol_hash}`, entry);
+            const hashKey = `${row.blob_id}\0${row.symbol_hash}`;
+            const nextCount = (byHashCount.get(hashKey) || 0) + 1;
+            byHashCount.set(hashKey, nextCount);
+            if (nextCount === 1) {
+                byHash.set(hashKey, entry);
+            } else {
+                byHash.delete(hashKey);
+            }
         }
         byIdentity.set(`${row.blob_id}\0${row.symbol_name}\0${row.symbol_type}\0${row.start_line}`, entry);
     }
-    return { byHash, byIdentity };
+    return { byHash, byHashCount, byIdentity };
 }
 
 export function resolvePreservedSymbolEmbedding(sha, sym, symHash, safeSymName, preservedMaps) {
     if (!preservedMaps) return null;
+    const identityKey = `${sha}\0${safeSymName}\0${sym.type}\0${sym.startLine}`;
+    const identityHit = preservedMaps.byIdentity?.get(identityKey);
+    if (identityHit) return identityHit;
     if (symHash) {
-        const hit = preservedMaps.byHash.get(`${sha}\0${symHash}`);
-        if (hit) return hit;
+        const hashKey = `${sha}\0${symHash}`;
+        if ((preservedMaps.byHashCount?.get(hashKey) ?? 1) === 1) {
+            const hit = preservedMaps.byHash?.get(hashKey);
+            if (hit) return hit;
+        }
     }
-    return preservedMaps.byIdentity.get(`${sha}\0${safeSymName}\0${sym.type}\0${sym.startLine}`) || null;
+    return null;
 }
 
 /**

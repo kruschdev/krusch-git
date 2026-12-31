@@ -61,12 +61,6 @@ function hasScaffoldSignature(content) {
   return content.includes(SCAFFOLD_MARKER) || content.includes('krusch-git') || content.includes('pg-git');
 }
 
-function isAlreadyUpdated(projPath) {
-  const closePath = path.join(projPath, '.agent/workflows/close.md');
-  if (!fs.existsSync(closePath)) return false;
-  return hasScaffoldSignature(fs.readFileSync(closePath, 'utf-8'));
-}
-
 export function canWriteWorkflowFile(filePath, { force = false } = {}) {
   if (force || !fs.existsSync(filePath)) return { allowed: true, reason: 'missing_or_forced' };
   const existing = fs.readFileSync(filePath, 'utf-8');
@@ -184,20 +178,23 @@ export function scaffoldProjectWorkflows(name, projPath, { force = false, remote
 
   const closeCheck = canWriteWorkflowFile(closePath, { force });
   const continueCheck = canWriteWorkflowFile(continuePath, { force });
-
-  if (!closeCheck.allowed && !continueCheck.allowed) {
-    return { status: 'skipped', reason: closeCheck.reason === 'customized_existing' || continueCheck.reason === 'customized_existing' ? 'customized_existing' : 'already_scaffolded', written: [], preserved: ['close.md', 'continue.md'] };
-  }
+  const commitCheck = remote ? canWriteWorkflowFile(commitPath, { force }) : null;
 
   const written = [];
   const preserved = [];
-  fs.mkdirSync(wfDir, { recursive: true });
+  let anyCustomized = false;
+
+  const willWriteAny = closeCheck.allowed || continueCheck.allowed || Boolean(commitCheck?.allowed);
+  if (willWriteAny) {
+    fs.mkdirSync(wfDir, { recursive: true });
+  }
 
   if (closeCheck.allowed) {
     fs.writeFileSync(closePath, generateClose(name));
     written.push('close.md');
   } else {
     preserved.push('close.md');
+    if (closeCheck.reason === 'customized_existing') anyCustomized = true;
   }
 
   if (continueCheck.allowed) {
@@ -205,19 +202,29 @@ export function scaffoldProjectWorkflows(name, projPath, { force = false, remote
     written.push('continue.md');
   } else {
     preserved.push('continue.md');
+    if (continueCheck.reason === 'customized_existing') anyCustomized = true;
   }
 
-  if (remote) {
-    const commitCheck = canWriteWorkflowFile(commitPath, { force });
+  if (commitCheck) {
     if (commitCheck.allowed) {
       fs.writeFileSync(commitPath, generateCommit(name, remote));
       written.push('commit.md');
     } else {
       preserved.push('commit.md');
+      if (commitCheck.reason === 'customized_existing') anyCustomized = true;
     }
   }
 
-  return { status: written.length > 0 ? 'written' : 'skipped', reason: written.length > 0 ? 'ok' : 'preserved', written, preserved };
+  if (written.length === 0) {
+    return {
+      status: 'skipped',
+      reason: anyCustomized ? 'customized_existing' : 'already_scaffolded',
+      written,
+      preserved
+    };
+  }
+
+  return { status: 'written', reason: 'ok', written, preserved };
 }
 
 function main(cliArgs = process.argv.slice(2)) {
@@ -230,12 +237,6 @@ function main(cliArgs = process.argv.slice(2)) {
     const projPath = path.join(PROJECTS_DIR, name);
     if (!fs.existsSync(projPath)) {
       console.log(`⏭️  ${name} — directory not found, skipping`);
-      skipped++;
-      continue;
-    }
-
-    if (!force && isAlreadyUpdated(projPath)) {
-      console.log(`✅ ${name} — already up-to-date`);
       skipped++;
       continue;
     }

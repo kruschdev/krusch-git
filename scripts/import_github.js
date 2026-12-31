@@ -254,6 +254,34 @@ async function collectReachableTrees(treeHash, targetDir, importedTrees, visited
     }
 }
 
+export async function upsertGitBlobRow(
+    queryFn,
+    { blobHash, repoId, content, fileName, relPath, symbolSpine = '', embeddingStr = null, activeModel = null }
+) {
+    if (embeddingStr) {
+        // Materialize bytes if a concurrent pointer-mode row won the insert race with content IS NULL,
+        // while preserving existing summary, embedding, embed_model, symbol_spine, repository_id, file_path, and file_name.
+        return queryFn(
+            `INSERT INTO blobs (id, repository_id, content, size, embedding, embed_model, file_name, file_path, symbol_spine, storage_mode)
+             VALUES ($1, $2, $3, $4, $5::vector, $6, $7, $8, NULLIF($9, ''), 'direct')
+             ON CONFLICT (id) DO UPDATE SET
+                 content = COALESCE(blobs.content, EXCLUDED.content),
+                 storage_mode = CASE WHEN blobs.content IS NULL THEN 'inline' ELSE blobs.storage_mode END,
+                 last_seen_at = CURRENT_TIMESTAMP`,
+            [blobHash, repoId, content, content.length, embeddingStr, activeModel, fileName, relPath, symbolSpine]
+        );
+    }
+    return queryFn(
+        `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, symbol_spine, storage_mode)
+         VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), 'direct')
+         ON CONFLICT (id) DO UPDATE SET
+             content = COALESCE(blobs.content, EXCLUDED.content),
+             storage_mode = CASE WHEN blobs.content IS NULL THEN 'inline' ELSE blobs.storage_mode END,
+             last_seen_at = CURRENT_TIMESTAMP`,
+        [blobHash, repoId, content, content.length, fileName, relPath, symbolSpine]
+    );
+}
+
 async function renewStagingLease(snapshotId) {
     const res = await query(
         `UPDATE repo_snapshots
@@ -387,22 +415,16 @@ async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = nu
 
     const fileName = path.basename(relPath);
     const symbolSpine = extractAst ? buildSymbolSpine(parsedSymbols) : '';
-    if (embeddingStr) {
-        // Never overwrite an existing winning embedding's embed_model without also updating the vector
-        await query(
-            `INSERT INTO blobs (id, repository_id, content, size, embedding, embed_model, file_name, file_path, symbol_spine, storage_mode)
-             VALUES ($1, $2, $3, $4, $5::vector, $6, $7, $8, NULLIF($9, ''), 'direct')
-             ON CONFLICT (id) DO UPDATE SET last_seen_at = CURRENT_TIMESTAMP`,
-            [blobHash, repoId, stdout, stdout.length, embeddingStr, activeModel, fileName, relPath, symbolSpine]
-        );
-    } else {
-        await query(
-            `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, symbol_spine, storage_mode)
-             VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), 'direct')
-             ON CONFLICT (id) DO UPDATE SET last_seen_at = CURRENT_TIMESTAMP`,
-            [blobHash, repoId, stdout, stdout.length, fileName, relPath, symbolSpine]
-        );
-    }
+    await upsertGitBlobRow(query, {
+        blobHash,
+        repoId,
+        content: stdout,
+        fileName,
+        relPath,
+        symbolSpine,
+        embeddingStr,
+        activeModel
+    });
 
     // Only stage AST for HEAD; historical commits never mutate live code_symbols/code_symbol_edges
     if (extractAst && isEmbeddable(ext)) {

@@ -98,6 +98,11 @@ export function parseSyncAllArgs(argv = process.argv.slice(2)) {
     return { singleProject, parallel };
 }
 
+function isStrictlyInsideRoot(rootDir, targetPath) {
+    const rel = path.relative(rootDir, targetPath);
+    return Boolean(rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel));
+}
+
 export function resolveSingleProjectTask(singleProject, { homelabRoot = HOMELAB_ROOT, rootDirs = ROOT_DIRS } = {}) {
     if (!singleProject || singleProject === '.' || singleProject === '..' || !VALID_PROJECT_RE.test(singleProject)) {
         throw new Error(`Invalid --project value "${singleProject || ''}"`);
@@ -108,11 +113,96 @@ export function resolveSingleProjectTask(singleProject, { homelabRoot = HOMELAB_
     }
     const resolvedBase = path.resolve(homelabRoot);
     const resolvedTarget = path.resolve(resolvedBase, singleProject);
-    const rel = path.relative(resolvedBase, resolvedTarget);
-    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+    if (!isStrictlyInsideRoot(resolvedBase, resolvedTarget)) {
         throw new Error(`Project path escapes HOMELAB_ROOT: ${singleProject}`);
     }
     return { name: singleProject, path: resolvedTarget };
+}
+
+export async function validateProjectPathContainment(task, { homelabRoot = HOMELAB_ROOT, rootDirs = ROOT_DIRS } = {}) {
+    if (!task || !task.name || !task.path) {
+        throw new Error('Invalid project task');
+    }
+    const rootDirMatch = rootDirs.find((d) => d.name === task.name && path.resolve(d.path) === path.resolve(task.path));
+    if (rootDirMatch) {
+        const lst = await fs.promises.lstat(rootDirMatch.path);
+        if (lst.isSymbolicLink()) {
+            throw new Error(`Root allowlist directory cannot be a symlink: ${rootDirMatch.name} (${rootDirMatch.path})`);
+        }
+        if (!lst.isDirectory()) {
+            throw new Error(`Root allowlist path is not a directory: ${rootDirMatch.name} (${rootDirMatch.path})`);
+        }
+        return { name: rootDirMatch.name, path: await fs.promises.realpath(rootDirMatch.path) };
+    }
+    const realRoot = await fs.promises.realpath(homelabRoot);
+    const realTarget = await fs.promises.realpath(task.path);
+    if (!isStrictlyInsideRoot(realRoot, realTarget)) {
+        throw new Error(`Project path escapes HOMELAB_ROOT: ${task.name} (${task.path} -> ${realTarget})`);
+    }
+    const realStat = await fs.promises.stat(realTarget);
+    if (!realStat.isDirectory()) {
+        throw new Error(`Project path is not a directory: ${task.name} (${realTarget})`);
+    }
+    return { name: task.name, path: realTarget };
+}
+
+export async function resolveProjectTasks({
+    singleProject = null,
+    homelabRoot = HOMELAB_ROOT,
+    rootDirs = ROOT_DIRS,
+    canonicalProjects = PROJECTS,
+    excludedScan = new Set()
+} = {}) {
+    if (singleProject) {
+        const task = resolveSingleProjectTask(singleProject, { homelabRoot, rootDirs });
+        if (!fs.existsSync(task.path)) {
+            throw new Error(`Explicit target project not found: ${task.name} (${task.path})`);
+        }
+        const validated = await validateProjectPathContainment(task, { homelabRoot, rootDirs });
+        return [validated];
+    }
+
+    let discoveredProjects = [];
+    try {
+        const entries = await fs.promises.readdir(homelabRoot, { withFileTypes: true });
+        for (const entry of entries) {
+            if ((entry.isDirectory() || entry.isSymbolicLink()) && !excludedScan.has(entry.name) && !entry.name.startsWith('.')) {
+                discoveredProjects.push(entry.name);
+            }
+        }
+    } catch (err) {
+        console.error('[sync_all_projects] Failed to read HOMELAB_ROOT:', err);
+        throw err;
+    }
+
+    const allProjectNames = Array.from(new Set([...canonicalProjects, ...discoveredProjects])).sort();
+    const candidates = [
+        ...allProjectNames.map(p => ({ name: p, path: path.join(homelabRoot, p) })),
+        ...rootDirs.map(d => ({ name: d.name, path: d.path }))
+    ];
+
+    const tasks = [];
+    for (const task of candidates) {
+        let lst;
+        try {
+            lst = await fs.promises.lstat(task.path);
+        } catch (err) {
+            if (err.code === 'ENOENT') {
+                console.log(`⚠️  Skipping missing project/directory: ${task.name} (${task.path})`);
+                continue;
+            }
+            console.warn(`⚠️  Skipping unreadable project/directory ${task.name}: ${err.message}`);
+            continue;
+        }
+        if (!lst) continue;
+        try {
+            const validated = await validateProjectPathContainment(task, { homelabRoot, rootDirs });
+            tasks.push(validated);
+        } catch (err) {
+            console.warn(`⚠️  Skipping unsafe project path ${task.name}: ${err.message}`);
+        }
+    }
+    return tasks;
 }
 
 export function runSyncScriptStreaming(syncScript, targetPath, { spawnImpl, timeoutMs = 3600_000, env = process.env } = {}) {
@@ -232,48 +322,20 @@ Environment Variables:
     ]);
 
     let allTasks;
-    if (singleProject) {
-        let task;
-        try {
-            task = resolveSingleProjectTask(singleProject);
-        } catch (err) {
-            console.error(`❌ ${err.message}`);
-            process.exit(1);
-        }
-        if (!fs.existsSync(task.path)) {
-            console.error(`❌ Explicit target project not found: ${task.name} (${task.path})`);
-            process.exit(1);
-        }
-        allTasks = [task];
-    } else {
-        // Discover all active project directories in HOMELAB_ROOT
-        let discoveredProjects = [];
-        try {
-            const entries = await fs.promises.readdir(HOMELAB_ROOT, { withFileTypes: true });
-            for (const entry of entries) {
-                if ((entry.isDirectory() || entry.isSymbolicLink()) && !EXCLUDED_SCAN.has(entry.name) && !entry.name.startsWith('.')) {
-                    discoveredProjects.push(entry.name);
-                }
-            }
-        } catch (err) {
-            console.error('[sync_all_projects] Failed to read HOMELAB_ROOT:', err);
-            throw err;
-        }
-
-        // Union of explicit canonical projects + auto-discovered homelab projects
-        const allProjectNames = Array.from(new Set([...PROJECTS, ...discoveredProjects])).sort();
-
-        // Build unified task list and filter non-existent paths gracefully
-        allTasks = [
-            ...allProjectNames.map(p => ({ name: p, path: path.join(HOMELAB_ROOT, p) })),
-            ...ROOT_DIRS.map(d => ({ name: d.name, path: d.path }))
-        ].filter(task => {
-            if (fs.existsSync(task.path)) {
-                return true;
-            }
-            console.log(`⚠️  Skipping missing project/directory: ${task.name} (${task.path})`);
-            return false;
+    try {
+        allTasks = await resolveProjectTasks({
+            singleProject,
+            homelabRoot: HOMELAB_ROOT,
+            rootDirs: ROOT_DIRS,
+            canonicalProjects: PROJECTS,
+            excludedScan: EXCLUDED_SCAN
         });
+    } catch (err) {
+        console.error(`❌ ${err.message}`);
+        if (singleProject) {
+            process.exit(1);
+        }
+        throw err;
     }
 
     const results = await syncWithConcurrency(allTasks);

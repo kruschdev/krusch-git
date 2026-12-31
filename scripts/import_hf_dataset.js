@@ -14,6 +14,7 @@
 
 import { query, pool } from '../db/pool.js';
 import { getEmbedding, getActiveEmbedModel, MAX_EMBED_CHARS } from '../lib/embedding.js';
+import { seedLegacyBaselineSnapshotIfNeeded } from './sync_to_pg.js';
 import crypto from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
@@ -121,17 +122,53 @@ export function buildSanitizedDatasetFilename({ id, rowIndex = null, blobHash = 
     return `${trimmedBase}${suffix}${ext}`.slice(0, MAX_FILENAME_LEN);
 }
 
-function getCheckpointPath(repoName) {
-    const safeName = String(repoName || 'dataset').replace(/[^a-zA-Z0-9._-]+/g, '_');
-    return path.join(CHECKPOINT_DIR, `${safeName}.json`);
+function sanitizeRepoSegment(raw, fallback, maxLen) {
+    const cleaned = String(raw ?? '')
+        .trim()
+        .replace(/\0/g, '')
+        .replace(/\.\.+/g, '_')
+        .replace(/[/\\]+/g, '__')
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^[._-]+|[._-]+$/g, '');
+    return (cleaned || fallback).slice(0, maxLen).replace(/[._-]+$/, '') || fallback;
 }
 
-async function readCheckpointOffset(repoName) {
-    const cpPath = getCheckpointPath(repoName);
+/**
+ * Derive a deterministic, collision-free repository identity from the full
+ * (dataset, config, split) tuple including the owner segment.
+ */
+export function buildDatasetRepoName(dataset, config = 'default', split = 'train') {
+    const dsStr = String(dataset ?? '').trim();
+    const cfgStr = String(config ?? 'default').trim();
+    const splitStr = String(split ?? 'train').trim();
+    const dsPart = sanitizeRepoSegment(dsStr, 'dataset', 100);
+    const cfgPart = sanitizeRepoSegment(cfgStr, 'default', 40);
+    const splitPart = sanitizeRepoSegment(splitStr, 'train', 30);
+    const tupleHash = crypto.createHash('sha256')
+        .update(JSON.stringify([dsStr, cfgStr, splitStr]))
+        .digest('hex')
+        .slice(0, 10);
+    return `${dsPart}-${cfgPart}-${splitPart}-${tupleHash}`;
+}
+
+export function getCheckpointPath(dataset, config = 'default', split = 'train', checkpointDir = CHECKPOINT_DIR) {
+    const safeName = buildDatasetRepoName(dataset, config, split);
+    return path.join(checkpointDir, `${safeName}.json`);
+}
+
+export async function readCheckpointOffset(dataset, config = 'default', split = 'train', { checkpointDir = CHECKPOINT_DIR } = {}) {
+    const cpPath = getCheckpointPath(dataset, config, split, checkpointDir);
     try {
         const raw = await fs.readFile(cpPath, 'utf-8');
         const parsed = JSON.parse(raw);
-        if (Number.isSafeInteger(parsed?.offset) && parsed.offset >= 0) {
+        if (!parsed || typeof parsed !== 'object') return 0;
+        if (parsed.dataset !== dataset || parsed.config !== config || parsed.split !== split) {
+            console.warn(
+                `[Checkpoint] Tuple mismatch in ${cpPath} (stored=${parsed.dataset}/${parsed.config}/${parsed.split}, expected=${dataset}/${config}/${split}); starting from offset 0.`
+            );
+            return 0;
+        }
+        if (Number.isSafeInteger(parsed.offset) && parsed.offset >= 0) {
             return parsed.offset;
         }
         return 0;
@@ -142,15 +179,26 @@ async function readCheckpointOffset(repoName) {
     }
 }
 
-async function writeCheckpointOffset(repoName, meta) {
-    const cpPath = getCheckpointPath(repoName);
+export async function writeCheckpointOffset(dataset, config = 'default', split = 'train', offset, { checkpointDir = CHECKPOINT_DIR } = {}) {
+    const cpPath = getCheckpointPath(dataset, config, split, checkpointDir);
     await fs.mkdir(path.dirname(cpPath), { recursive: true });
     const tmpPath = `${cpPath}.tmp.${process.pid}`;
-    await fs.writeFile(tmpPath, JSON.stringify({ ...meta, updatedAt: new Date().toISOString() }, null, 2), 'utf-8');
+    const payload = {
+        dataset,
+        config,
+        split,
+        offset,
+        updatedAt: new Date().toISOString()
+    };
+    await fs.writeFile(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
     await fs.rename(tmpPath, cpPath);
 }
 
-export async function ensureDatasetPublishedSnapshot(queryFn, repoId, { hasRepoFiles } = {}) {
+export async function ensureDatasetPublishedSnapshot(
+    queryFn,
+    repoId,
+    { hasRepoFiles, poolImpl = null, seedLegacyFn = seedLegacyBaselineSnapshotIfNeeded } = {}
+) {
     let repoFilesExists = hasRepoFiles;
     if (repoFilesExists === undefined) {
         const regRes = await queryFn(`SELECT to_regclass('public.repo_files') AS tbl`);
@@ -158,6 +206,50 @@ export async function ensureDatasetPublishedSnapshot(queryFn, repoId, { hasRepoF
     }
     if (!repoFilesExists) {
         return { hasRepoFiles: false, snapshotId: null };
+    }
+
+    if (poolImpl) {
+        await seedLegacyFn(poolImpl, repoId);
+        const client = await poolImpl.connect();
+        let rollbackErr = null;
+        try {
+            await client.query('BEGIN');
+            await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1::int)`, [repoId]);
+            const repoRes = await client.query(
+                `SELECT active_snapshot_id FROM repositories WHERE id = $1 FOR UPDATE`,
+                [repoId]
+            );
+            let snapshotId = repoRes?.rows?.[0]?.active_snapshot_id ?? null;
+            if (snapshotId == null) {
+                const snapRes = await client.query(
+                    `INSERT INTO repo_snapshots (repository_id, status, published_at)
+                     VALUES ($1, 'published', CURRENT_TIMESTAMP)
+                     RETURNING id`,
+                    [repoId]
+                );
+                const createdId = snapRes?.rows?.[0]?.id;
+                const updRes = await client.query(
+                    `UPDATE repositories
+                        SET active_snapshot_id = COALESCE(active_snapshot_id, $2)
+                      WHERE id = $1
+                      RETURNING active_snapshot_id`,
+                    [repoId, createdId]
+                );
+                snapshotId = updRes?.rows?.[0]?.active_snapshot_id ?? createdId;
+            }
+            await client.query('COMMIT');
+            return { hasRepoFiles: true, snapshotId };
+        } catch (err) {
+            try {
+                await client.query('ROLLBACK');
+            } catch (rbErr) {
+                rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+                console.error(`[HF Snapshot] Rollback failed for repo ${repoId}: ${rollbackErr.message}`);
+            }
+            throw err;
+        } finally {
+            client.release(rollbackErr || undefined);
+        }
     }
 
     const repoRes = await queryFn(`SELECT active_snapshot_id FROM repositories WHERE id = $1`, [repoId]);
@@ -326,6 +418,94 @@ export async function processRow(rowObj, repoId, datasetSlug, formatter, options
     return { status: existing.rows.length > 0 ? 'deduped' : 'inserted', blobHash, filePath, fileName: safeFileName };
 }
 
+export async function importDatasetBatches({
+    dataset,
+    config,
+    split,
+    limit,
+    concurrent,
+    initialOffset = 0,
+    repoId,
+    datasetSlug,
+    formatter,
+    hasRepoFiles = false,
+    snapshotId = null,
+    batchSize = 100,
+    retryDelayMs = 30_000,
+    checkpointDir = CHECKPOINT_DIR,
+    fetchRowsFn = fetchDatasetRows,
+    processRowFn = processRow
+}) {
+    let offset = initialOffset;
+    let totalProcessed = 0;
+    let failedRows = 0;
+    let fetchFailed = false;
+    const startTime = Date.now();
+
+    while (totalProcessed < limit) {
+        const fetchCount = Math.min(batchSize, limit - totalProcessed);
+        console.log(`Fetching offset ${offset}, length ${fetchCount}...`);
+
+        let rows = [];
+        try {
+            rows = await fetchRowsFn(dataset, config, split, offset, fetchCount);
+        } catch (e) {
+            console.error(`API Error: ${e.message}. Retrying in ${Math.round(retryDelayMs / 1000)}s...`);
+            if (retryDelayMs > 0) {
+                await new Promise(r => setTimeout(r, retryDelayMs));
+            }
+            try {
+                rows = await fetchRowsFn(dataset, config, split, offset, fetchCount);
+            } catch (e2) {
+                console.error(`Retry failed: ${e2.message}. Stopping.`);
+                fetchFailed = true;
+                break;
+            }
+        }
+
+        if (rows.length === 0) {
+            console.log("No more rows returned by API. Dataset complete.");
+            break;
+        }
+
+        // Process concurrently and inspect every settled outcome
+        for (let i = 0; i < rows.length; i += concurrent) {
+            const chunk = rows.slice(i, i + concurrent);
+            const settled = await Promise.allSettled(
+                chunk.map((r, j) => processRowFn(r.row, repoId, datasetSlug, formatter, {
+                    rowIndex: offset + i + j,
+                    hasRepoFiles,
+                    snapshotId
+                }))
+            );
+            for (const outcome of settled) {
+                if (outcome.status === 'rejected') {
+                    failedRows++;
+                    console.error(`Failed processing dataset row: ${outcome.reason?.message || outcome.reason}`);
+                }
+            }
+        }
+
+        totalProcessed += rows.length;
+        offset += rows.length;
+
+        // Only advance the persisted checkpoint watermark while the run remains contiguously failure-free
+        if (failedRows === 0) {
+            await writeCheckpointOffset(dataset, config, split, offset, { checkpointDir });
+        }
+
+        // Progress report every 500 rows
+        if (totalProcessed % 500 < batchSize) {
+            const elapsedMs = Math.max(1, Date.now() - startTime);
+            const elapsed = (elapsedMs / 1000 / 60).toFixed(1);
+            const rate = (totalProcessed / elapsedMs * 60000).toFixed(0);
+            console.log(`── Progress: ${totalProcessed.toLocaleString()} rows | ${elapsed} min | ${rate} rows/min | failed=${failedRows} ──`);
+        }
+    }
+
+    return { totalProcessed, failedRows, fetchFailed, offset, startTime };
+}
+
 async function main() {
     let opts;
     try {
@@ -336,10 +516,8 @@ async function main() {
     }
     const { dataset, config, split, limit, concurrent, offset: cliOffset } = opts;
 
-    // Build a unique repo name from dataset + config + split
-    const repoName = config !== 'default'
-        ? `${dataset.split('/').pop()}-${config}-${split}`
-        : `${dataset.split('/').pop()}-${split}`;
+    // Build a unique repo name from full (dataset, config, split) tuple including owner
+    const repoName = buildDatasetRepoName(dataset, config, split);
 
     const datasetSlug = dataset.replace(/[/\\]+/g, '_');
 
@@ -370,15 +548,16 @@ async function main() {
     );
     const repoId = repoRes.rows[0].id;
 
-    // Ensure repo_files membership targets an active published snapshot when migration 006 is active
-    const { hasRepoFiles, snapshotId } = await ensureDatasetPublishedSnapshot(query, repoId);
+    // Ensure repo_files membership targets an active published snapshot when migration 006 is active,
+    // seeding a legacy baseline snapshot first when pre-existing blobs exist.
+    const { hasRepoFiles, snapshotId } = await ensureDatasetPublishedSnapshot(query, repoId, { poolImpl: pool });
 
     // Resolve source-offset checkpoint (explicit --offset or persisted cursor, not raw blob count)
-    let offset = cliOffset !== null ? cliOffset : await readCheckpointOffset(repoName);
+    const initialOffset = cliOffset !== null ? cliOffset : await readCheckpointOffset(dataset, config, split);
     if (cliOffset !== null) {
-        console.log(`Starting from explicit --offset: ${offset}`);
-    } else if (offset > 0) {
-        console.log(`Resuming from checkpoint offset: ${offset}`);
+        console.log(`Starting from explicit --offset: ${initialOffset}`);
+    } else if (initialOffset > 0) {
+        console.log(`Resuming from checkpoint offset: ${initialOffset}`);
     } else {
         const blobRes = await query(`SELECT count(*)::int as count FROM blobs WHERE repository_id = $1`, [repoId]);
         const existingCount = Number(blobRes?.rows?.[0]?.count || 0);
@@ -387,70 +566,19 @@ async function main() {
         }
     }
 
-    let totalProcessed = 0;
-    let failedRows = 0;
-    let fetchFailed = false;
-    const batchSize = 100;
-    const startTime = Date.now();
-
-    while (totalProcessed < limit) {
-        const fetchCount = Math.min(batchSize, limit - totalProcessed);
-        console.log(`Fetching offset ${offset}, length ${fetchCount}...`);
-
-        let rows = [];
-        try {
-            rows = await fetchDatasetRows(dataset, config, split, offset, fetchCount);
-        } catch (e) {
-            console.error(`API Error: ${e.message}. Retrying in 30s...`);
-            await new Promise(r => setTimeout(r, 30000));
-            try {
-                rows = await fetchDatasetRows(dataset, config, split, offset, fetchCount);
-            } catch (e2) {
-                console.error(`Retry failed: ${e2.message}. Stopping.`);
-                fetchFailed = true;
-                break;
-            }
-        }
-
-        if (rows.length === 0) {
-            console.log("No more rows returned by API. Dataset complete.");
-            break;
-        }
-
-        let batchFailures = 0;
-        // Process concurrently and inspect every settled outcome
-        for (let i = 0; i < rows.length; i += concurrent) {
-            const chunk = rows.slice(i, i + concurrent);
-            const settled = await Promise.allSettled(
-                chunk.map((r, j) => processRow(r.row, repoId, datasetSlug, formatter, {
-                    rowIndex: offset + i + j,
-                    hasRepoFiles,
-                    snapshotId
-                }))
-            );
-            for (const outcome of settled) {
-                if (outcome.status === 'rejected') {
-                    batchFailures++;
-                    failedRows++;
-                    console.error(`Failed processing dataset row: ${outcome.reason?.message || outcome.reason}`);
-                }
-            }
-        }
-
-        totalProcessed += rows.length;
-        offset += rows.length;
-
-        if (batchFailures === 0) {
-            await writeCheckpointOffset(repoName, { offset, dataset, config, split });
-        }
-
-        // Progress report every 500 rows
-        if (totalProcessed % 500 < batchSize) {
-            const elapsed = ((Date.now() - startTime) / 1000 / 60).toFixed(1);
-            const rate = (totalProcessed / (Date.now() - startTime) * 60000).toFixed(0);
-            console.log(`── Progress: ${totalProcessed.toLocaleString()} rows | ${elapsed} min | ${rate} rows/min | failed=${failedRows} ──`);
-        }
-    }
+    const { totalProcessed, failedRows, fetchFailed, startTime } = await importDatasetBatches({
+        dataset,
+        config,
+        split,
+        limit,
+        concurrent,
+        initialOffset,
+        repoId,
+        datasetSlug,
+        formatter,
+        hasRepoFiles,
+        snapshotId
+    });
 
     const totalTime = ((Date.now() - startTime) / 1000 / 60).toFixed(1);
     if (failedRows > 0 || fetchFailed) {

@@ -85,7 +85,7 @@ export function buildBackfillQuery({
                 ORDER BY b.repository_id, b.file_path, COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST, b.id DESC
             ),
             candidates AS (
-                SELECT rf.blob_id AS id, rf.file_name, rf.file_path, b.size, b.summary, b.embed_model, r.name AS repo_name
+                SELECT rf.blob_id AS id, rf.file_name, rf.file_path, b.size, b.summary, b.embed_model, (b.embedding IS NOT NULL) AS had_embedding, r.name AS repo_name
                 FROM repo_files rf
                 JOIN blobs b ON b.id = rf.blob_id
                 JOIN repositories r ON r.id = rf.repository_id
@@ -93,12 +93,12 @@ export function buildBackfillQuery({
                   AND rf.snapshot_id = r.active_snapshot_id
                   AND ${targetPredicate}${repoClause}
                 UNION ALL
-                SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, b.repo_name
+                SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, (b.embedding IS NOT NULL) AS had_embedding, b.repo_name
                 FROM legacy_latest b
                 WHERE b.file_name IS NOT NULL
                   AND ${targetPredicate}
                 UNION ALL
-                SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, r.name AS repo_name
+                SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, (b.embedding IS NOT NULL) AS had_embedding, r.name AS repo_name
                 FROM blobs b
                 JOIN repositories r ON r.id = b.repository_id
                 WHERE r.active_snapshot_id IS NULL
@@ -107,7 +107,7 @@ export function buildBackfillQuery({
                   AND b.file_name IS NOT NULL
                   AND ${targetPredicate}${repoClause}
             )
-            SELECT id, file_name, file_path, size, summary, embed_model, repo_name
+            SELECT id, file_name, file_path, size, summary, embed_model, had_embedding, repo_name
             FROM candidates
             ORDER BY size ASC`;
         return { queryText, params };
@@ -115,7 +115,7 @@ export function buildBackfillQuery({
 
     if (!useLatest && !reembedStaleModel) {
         const queryText = `
-        SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, r.name as repo_name
+        SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, (b.embedding IS NOT NULL) AS had_embedding, r.name as repo_name
         FROM blobs b
         JOIN repositories r ON b.repository_id = r.id
         WHERE b.embedding IS NULL AND b.file_name IS NOT NULL${repoClause}
@@ -164,7 +164,7 @@ export function buildBackfillQuery({
                 WHERE b.file_name IS NOT NULL AND b.file_path IS NULL${repoClause}
             )
         )
-        SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, b.repo_name
+        SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.embed_model, (b.embedding IS NOT NULL) AS had_embedding, b.repo_name
         FROM latest_blobs b
         WHERE ${targetPredicate}
         ORDER BY b.size ASC`;
@@ -182,17 +182,63 @@ export async function detectRepoFilesTable(queryFn = (sql, params) => pool.query
     }
 }
 
-export function dedupeRowsByBlobId(rows = []) {
-    const seen = new Set();
-    const out = [];
+export function groupRowsByBlobId(rows = []) {
+    const groups = new Map();
     for (const row of rows) {
         if (!row || row.id == null) continue;
         const key = String(row.id);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push(row);
+        let list = groups.get(key);
+        if (!list) {
+            list = [];
+            groups.set(key, list);
+        }
+        list.push(row);
+    }
+    return groups;
+}
+
+export function dedupeRowsByBlobId(rows = [], { isEmbeddableFn = isEmbeddable } = {}) {
+    const groups = groupRowsByBlobId(rows);
+    const out = [];
+    for (const candidates of groups.values()) {
+        const eligible = candidates.find((row) => isEmbeddableFn(path.extname(row.file_name || '').toLowerCase()));
+        out.push(eligible || candidates[0]);
     }
     return out;
+}
+
+export async function resolveBlobTextFromCandidates(
+    candidates = [],
+    { readDiskFn, queryFn = (sql, params) => pool.query(sql, params), isEmbeddableFn = isEmbeddable } = {}
+) {
+    const eligible = candidates.filter((row) => isEmbeddableFn(path.extname(row.file_name || '').toLowerCase()));
+    if (eligible.length === 0) {
+        return { row: null, text: '' };
+    }
+    for (const row of eligible) {
+        try {
+            const diskText = await readDiskFn(row);
+            if (typeof diskText === 'string' && diskText.length > 0) {
+                return { row, text: diskText };
+            }
+        } catch (readErr) {
+            if (process.env.DEBUG_BACKFILL === 'true') {
+                console.warn(`[Backfill] Disk miss for ${row.file_path}: ${readErr.message}`);
+            }
+        }
+    }
+    const primary = eligible[0];
+    try {
+        const contentRes = await queryFn(`SELECT content FROM blobs WHERE id = $1`, [primary.id]);
+        const rawContent = contentRes?.rows?.[0]?.content;
+        if (rawContent !== null && rawContent !== undefined) {
+            const text = Buffer.isBuffer(rawContent) ? rawContent.toString('utf-8') : String(rawContent);
+            if (text.length > 0) return { row: primary, text };
+        }
+    } catch (dbErr) {
+        console.warn(`[Backfill] Inline content lookup failed for ${primary.id}: ${dbErr.message}`);
+    }
+    return { row: primary, text: primary.summary || '' };
 }
 
 export async function readFallbackBlobText(row, { readDiskFn, queryFn = (sql, params) => pool.query(sql, params) } = {}) {
@@ -216,14 +262,23 @@ export async function readFallbackBlobText(row, { readDiskFn, queryFn = (sql, pa
     return row.summary || '';
 }
 
-export async function updateBlobEmbeddingGuarded(queryFn, { id, embeddingStr, activeModel, reembedStaleModel = false }) {
+export async function updateBlobEmbeddingGuarded(
+    queryFn,
+    { id, embeddingStr, activeModel, reembedStaleModel = false, observedModel = null, observedHadEmbedding } = {}
+) {
     if (reembedStaleModel) {
+        if (typeof observedHadEmbedding !== 'boolean') {
+            throw new Error(`updateBlobEmbeddingGuarded requires boolean observedHadEmbedding for CAS stale-model update (${id})`);
+        }
         return queryFn(
             `UPDATE blobs
                 SET embedding = $1::vector, embed_model = $2
               WHERE id = $3
+                AND embed_model IS NOT DISTINCT FROM $4
+                AND (($5::boolean = false AND embedding IS NULL)
+                  OR ($5::boolean = true AND embedding IS NOT NULL))
                 AND (embedding IS NULL OR embed_model IS DISTINCT FROM $2)`,
-            [embeddingStr, activeModel, id]
+            [embeddingStr, activeModel, id, observedModel ?? null, observedHadEmbedding]
         );
     }
     return queryFn(
@@ -273,10 +328,10 @@ export async function main(cliArgs = process.argv.slice(2)) {
     });
 
     const missing = await pool.query(queryText, params);
-    const dedupedRows = dedupeRowsByBlobId(missing.rows);
-    console.log(`Found ${dedupedRows.length} unique blobs (${missing.rows.length} candidate rows) ${reembedStaleModel ? 'missing or with stale embeddings' : 'missing embeddings'}.\n`);
+    const blobGroups = groupRowsByBlobId(missing.rows);
+    console.log(`Found ${blobGroups.size} unique blobs (${missing.rows.length} candidate rows) ${reembedStaleModel ? 'missing or with stale embeddings' : 'missing embeddings'}.\n`);
 
-    if (dedupedRows.length === 0) {
+    if (blobGroups.size === 0) {
         console.log('Nothing to backfill!');
         await pool.end();
         return;
@@ -314,7 +369,14 @@ export async function main(cliArgs = process.argv.slice(2)) {
                     const embeddingStr = `[${vec.join(',')}]`;
                     const updRes = await updateBlobEmbeddingGuarded(
                         (sql, p) => pool.query(sql, p),
-                        { id: row.id, embeddingStr, activeModel, reembedStaleModel }
+                        {
+                            id: row.id,
+                            embeddingStr,
+                            activeModel,
+                            reembedStaleModel,
+                            observedModel: row.embed_model ?? null,
+                            observedHadEmbedding: Boolean(row.had_embedding)
+                        }
                     );
                     if ((updRes?.rowCount ?? updRes?.rows?.length ?? 0) > 0) {
                         processed++;
@@ -328,13 +390,7 @@ export async function main(cliArgs = process.argv.slice(2)) {
             }
         };
 
-        for (const row of dedupedRows) {
-            const ext = path.extname(row.file_name || '').toLowerCase();
-            if (!isEmbeddable(ext)) {
-                skipped++;
-                continue;
-            }
-
+        for (const candidates of blobGroups.values()) {
             const readDiskFn = async (targetRow) => {
                 const safeRepoName = path.basename(String(targetRow.repo_name || '').trim());
                 const cleanRel = String(targetRow.file_path || '').replace(/^[/\\]+/, '');
@@ -383,12 +439,12 @@ export async function main(cliArgs = process.argv.slice(2)) {
                 }
             };
 
-            const text = await readFallbackBlobText(row, {
+            const { row, text } = await resolveBlobTextFromCandidates(candidates, {
                 readDiskFn,
                 queryFn: (sql, p) => pool.query(sql, p)
             });
 
-            if (text.length < 10) {
+            if (!row || text.length < 10) {
                 skipped++;
                 continue;
             }
@@ -412,7 +468,14 @@ export async function main(cliArgs = process.argv.slice(2)) {
                 const embeddingStr = `[${vector.join(',')}]`;
                 const updRes = await updateBlobEmbeddingGuarded(
                     (sql, p) => pool.query(sql, p),
-                    { id: row.id, embeddingStr, activeModel, reembedStaleModel }
+                    {
+                        id: row.id,
+                        embeddingStr,
+                        activeModel,
+                        reembedStaleModel,
+                        observedModel: row.embed_model ?? null,
+                        observedHadEmbedding: Boolean(row.had_embedding)
+                    }
                 );
                 if ((updRes?.rowCount ?? updRes?.rows?.length ?? 0) > 0) {
                     processed++;

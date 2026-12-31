@@ -231,7 +231,44 @@ export async function runSyncToPg(dirPath, { spawnImpl = spawn, syncScript = SYN
     });
 }
 
+export async function resolveAndValidateCacheDir(cacheDir = CACHE_DIR) {
+    let lst = null;
+    try {
+        lst = await fs.lstat(cacheDir);
+    } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+    }
+    if (lst) {
+        if (lst.isSymbolicLink()) {
+            throw new Error(`Symlink refused for cache root directory: ${cacheDir}`);
+        }
+        if (!lst.isDirectory()) {
+            throw new Error(`Cache root path is not a directory: ${cacheDir}`);
+        }
+    } else {
+        await fs.mkdir(cacheDir, { recursive: true });
+        const createdStat = await fs.lstat(cacheDir);
+        if (createdStat.isSymbolicLink()) {
+            throw new Error(`Symlink refused for cache root directory: ${cacheDir}`);
+        }
+        if (!createdStat.isDirectory()) {
+            throw new Error(`Cache root path is not a directory: ${cacheDir}`);
+        }
+    }
+    return fs.realpath(cacheDir);
+}
+
 export async function removeCacheDirSafely(repoDir, realCacheDir) {
+    let cacheStat;
+    try {
+        cacheStat = await fs.lstat(realCacheDir);
+    } catch (err) {
+        if (err.code === 'ENOENT') return;
+        throw err;
+    }
+    if (cacheStat.isSymbolicLink()) {
+        throw new Error(`Symlink refused for cache root directory: ${realCacheDir}`);
+    }
     const relToCache = path.relative(realCacheDir, repoDir);
     if (relToCache.startsWith('..') || path.isAbsolute(relToCache) || relToCache === '') {
         throw new Error(`Invalid repository cache directory: ${repoDir}`);
@@ -266,8 +303,7 @@ async function main() {
         process.exit(1);
     }
 
-    await fs.mkdir(CACHE_DIR, { recursive: true });
-    const realCacheDir = await fs.realpath(CACHE_DIR);
+    const realCacheDir = await resolveAndValidateCacheDir(CACHE_DIR);
     let succeeded = 0;
     let failed = 0;
 

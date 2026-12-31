@@ -14,6 +14,8 @@ process.env.SKIP_LLM_SUMMARY = 'true';
 import {
     seedLegacyBaselineSnapshotIfNeeded,
     populateSymbolsAndEdges as syncPopulateSymbolsAndEdges,
+    loadExistingSymbolEmbeddings,
+    resolvePreservedSymbolEmbedding,
     insertBlob,
     generateInlineSummary,
     snapshotDirectory
@@ -21,15 +23,21 @@ import {
 import {
     populateSymbolsAndEdges as importPopulateSymbolsAndEdges,
     resolveGitRepoToplevel,
-    streamGitLogCommits
+    streamGitLogCommits,
+    upsertGitBlobRow
 } from '../scripts/import_github.js';
 import {
     parseArgs as parseHfArgs,
     buildHfApiUrl,
     fetchDatasetRows,
     buildSanitizedDatasetFilename,
+    buildDatasetRepoName,
+    getCheckpointPath,
+    readCheckpointOffset,
+    writeCheckpointOffset,
     ensureDatasetPublishedSnapshot,
-    processRow as processHfRow
+    processRow as processHfRow,
+    importDatasetBatches
 } from '../scripts/import_hf_dataset.js';
 import {
     CONFIG_PATH as EXT_CONFIG_PATH,
@@ -39,6 +47,7 @@ import {
     fetchUrl as fetchExternalUrl,
     chunkMarkdown,
     runSyncToPg,
+    resolveAndValidateCacheDir,
     removeCacheDirSafely
 } from '../scripts/sync_external_docs.js';
 import {
@@ -51,23 +60,32 @@ import {
 import {
     parseSyncAllArgs,
     resolveSingleProjectTask,
+    validateProjectPathContainment,
+    resolveProjectTasks,
     runSyncScriptStreaming
 } from '../scripts/sync_all_projects.js';
 import {
     detectRepoFilesTable as backfillDetectRepoFiles,
+    buildBackfillQuery,
+    groupRowsByBlobId,
     dedupeRowsByBlobId,
+    resolveBlobTextFromCandidates,
     readFallbackBlobText,
     updateBlobEmbeddingGuarded
 } from '../scripts/backfill_embeddings.js';
 import {
     parseMaxSize,
     detectRepoFilesTable as externalBackfillDetectRepoFiles,
-    buildExternalBackfillQuery
+    buildExternalBackfillQuery,
+    groupRowsByBlobId as groupExternalRowsByBlobId,
+    selectEligibleExternalRow
 } from '../scripts/backfill_external.js';
 import {
     classifyTagOutcome as classifyHomelabTagOutcome,
     detectRepoFilesTable as homelabTagDetectRepoFiles,
-    buildHomelabTagQuery
+    buildHomelabTagQuery,
+    groupBlobsById,
+    readEligibleBlobCandidate
 } from '../scripts/generate_homelab_tags.js';
 import {
     classifyTagOutcome as classifyExternalTagOutcome,
@@ -719,10 +737,19 @@ test('Lens3 #9c: backfill & tagger scripts rethrow probe errors, dedupe blob ids
     assert.equal(text, 'inline database body');
 
     let guardSql = '';
-    await updateBlobEmbeddingGuarded(async (sql) => { guardSql = sql; return { rowCount: 1 }; }, { id: 'a', embeddingStr: '[1]', activeModel: 'm', reembedStaleModel: false });
+    let guardParams = null;
+    await updateBlobEmbeddingGuarded(
+        async (sql, p) => { guardSql = sql; guardParams = p; return { rowCount: 1 }; },
+        { id: 'a', embeddingStr: '[1]', activeModel: 'm', reembedStaleModel: false }
+    );
     assert.match(guardSql, /AND embedding IS NULL/i);
-    await updateBlobEmbeddingGuarded(async (sql) => { guardSql = sql; return { rowCount: 1 }; }, { id: 'a', embeddingStr: '[1]', activeModel: 'm', reembedStaleModel: true });
-    assert.match(guardSql, /embed_model IS DISTINCT FROM \$2/i);
+    await updateBlobEmbeddingGuarded(
+        async (sql, p) => { guardSql = sql; guardParams = p; return { rowCount: 1 }; },
+        { id: 'a', embeddingStr: '[1]', activeModel: 'm', reembedStaleModel: true, observedModel: 'old-m', observedHadEmbedding: true }
+    );
+    assert.match(guardSql, /embed_model IS NOT DISTINCT FROM \$4/i);
+    assert.match(guardSql, /\$5::boolean = true AND embedding IS NOT NULL/i);
+    assert.deepEqual(guardParams, ['[1]', 'm', 'a', 'old-m', true]);
 
     assert.throws(() => parseMaxSize('0'), /Invalid --max-size/);
     assert.throws(() => parseMaxSize('abc'), /Invalid --max-size/);
@@ -789,4 +816,453 @@ test('Lens3 #9e: parallel_tagger sends SIGTERM to live siblings on failure and a
     const sibling = children.find((c) => c.repo.includes('sibling-repo'));
     assert.ok(sibling);
     assert.deepEqual(sibling.child.kills, ['SIGTERM']);
+});
+
+// ── Round 2 P0/P1 Regression Tests ─────────────────────────────────────────────
+
+test('R02 #1: HF dataset repo identity & checkpoints isolate owners, configs, and splits and validate tuple metadata', async () => {
+    const repoAlpha = buildDatasetRepoName('alpha/docs', 'default', 'train');
+    const repoBeta = buildDatasetRepoName('beta/docs', 'default', 'train');
+    const repoAlphaNorm = buildDatasetRepoName('alpha__docs', 'default', 'train');
+    const repoAlphaCfg = buildDatasetRepoName('alpha/docs', 'python', 'train');
+    const repoAlphaVal = buildDatasetRepoName('alpha/docs', 'default', 'validation');
+
+    assert.notEqual(repoAlpha, repoBeta);
+    assert.notEqual(repoAlpha, repoAlphaNorm);
+    assert.notEqual(repoAlpha, repoAlphaCfg);
+    assert.notEqual(repoAlpha, repoAlphaVal);
+    assert.ok(repoAlpha.includes('alpha__docs'));
+    assert.ok(repoBeta.includes('beta__docs'));
+
+    const tmpCp = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r02-hf-cp-'));
+    try {
+        const cpAlpha = getCheckpointPath('alpha/docs', 'default', 'train', tmpCp);
+        const cpBeta = getCheckpointPath('beta/docs', 'default', 'train', tmpCp);
+        assert.notEqual(cpAlpha, cpBeta);
+
+        await writeCheckpointOffset('alpha/docs', 'default', 'train', 250, { checkpointDir: tmpCp });
+        assert.equal(await readCheckpointOffset('alpha/docs', 'default', 'train', { checkpointDir: tmpCp }), 250);
+        assert.equal(await readCheckpointOffset('beta/docs', 'default', 'train', { checkpointDir: tmpCp }), 0);
+
+        // Overwrite alpha's checkpoint file with mismatched tuple metadata -> must reject offset
+        await fs.writeFile(cpAlpha, JSON.stringify({ dataset: 'beta/docs', config: 'default', split: 'train', offset: 999 }));
+        assert.equal(await readCheckpointOffset('alpha/docs', 'default', 'train', { checkpointDir: tmpCp }), 0);
+
+        // Legacy checkpoint without tuple fields -> must reject offset
+        await fs.writeFile(cpAlpha, JSON.stringify({ offset: 500 }));
+        assert.equal(await readCheckpointOffset('alpha/docs', 'default', 'train', { checkpointDir: tmpCp }), 0);
+    } finally {
+        await fs.rm(tmpCp, { recursive: true, force: true });
+    }
+});
+
+test('R02 #2: sync_external_docs refuses symlinked CACHE_DIR before deletion', async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r02-cache-'));
+    const outsideDir = path.join(tmpBase, 'outside');
+    const symlinkCache = path.join(tmpBase, 'knowledge-cache');
+    const realCache = path.join(tmpBase, 'real-cache');
+    try {
+        await fs.mkdir(outsideDir, { recursive: true });
+        await fs.writeFile(path.join(outsideDir, 'keep.txt'), 'precious data');
+        await fs.symlink(outsideDir, symlinkCache);
+
+        await assert.rejects(
+            () => resolveAndValidateCacheDir(symlinkCache),
+            /Symlink refused for cache root directory/
+        );
+        await assert.rejects(
+            () => removeCacheDirSafely(path.join(symlinkCache, 'doc'), symlinkCache),
+            /Symlink refused for cache root directory/
+        );
+        assert.equal(await fs.readFile(path.join(outsideDir, 'keep.txt'), 'utf8'), 'precious data');
+
+        const resolvedReal = await resolveAndValidateCacheDir(realCache);
+        assert.equal(resolvedReal, await fs.realpath(realCache));
+    } finally {
+        await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+});
+
+test('R02 #3: sync_all_projects rejects symlinked projects escaping HOMELAB_ROOT in both explicit and auto-discovery modes', async () => {
+    const tmpBase = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r02-syncall-'));
+    const homelabRoot = path.join(tmpBase, 'projects');
+    const outside = path.join(tmpBase, 'outside-secret');
+    const validProj = path.join(homelabRoot, 'valid-app');
+    const allowlistDir = path.join(tmpBase, 'scripts');
+    const allowlistSymlink = path.join(tmpBase, 'lib');
+    try {
+        await fs.mkdir(validProj, { recursive: true });
+        await fs.mkdir(outside, { recursive: true });
+        await fs.mkdir(allowlistDir, { recursive: true });
+        await fs.symlink(outside, path.join(homelabRoot, 'demo'));
+        await fs.symlink(outside, allowlistSymlink);
+
+        const rootDirs = [
+            { name: 'scripts', path: allowlistDir },
+            { name: 'lib', path: allowlistSymlink }
+        ];
+
+        // Explicit --project=demo escaping HOMELAB_ROOT -> MUST reject
+        await assert.rejects(
+            () => resolveProjectTasks({ singleProject: 'demo', homelabRoot, rootDirs, canonicalProjects: [] }),
+            /escapes HOMELAB_ROOT/
+        );
+        await assert.rejects(
+            () => validateProjectPathContainment({ name: 'demo', path: path.join(homelabRoot, 'demo') }, { homelabRoot, rootDirs }),
+            /escapes HOMELAB_ROOT/
+        );
+
+        // Explicit allowlist non-symlink -> preserved
+        const explicitAllow = await resolveProjectTasks({ singleProject: 'scripts', homelabRoot, rootDirs, canonicalProjects: [] });
+        assert.equal(explicitAllow.length, 1);
+        assert.equal(explicitAllow[0].name, 'scripts');
+
+        // Explicit allowlist symlink -> rejected
+        await assert.rejects(
+            () => resolveProjectTasks({ singleProject: 'lib', homelabRoot, rootDirs, canonicalProjects: [] }),
+            /cannot be a symlink/
+        );
+
+        // Auto-discovery skips escaping symlink 'demo' and symlinked allowlist 'lib', keeps 'valid-app' and 'scripts'
+        const discovered = await resolveProjectTasks({ singleProject: null, homelabRoot, rootDirs, canonicalProjects: ['valid-app'] });
+        const names = discovered.map((t) => t.name).sort();
+        assert.deepEqual(names, ['scripts', 'valid-app']);
+    } finally {
+        await fs.rm(tmpBase, { recursive: true, force: true });
+    }
+});
+
+test('R02 #4: HF checkpoint never advances past an earlier failed batch when a later batch succeeds', async () => {
+    const tmpCp = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r02-hf-batch-'));
+    try {
+        const makeBatch = (offset) => [{ row: { id: offset } }, { row: { id: offset + 1 } }];
+        const res = await importDatasetBatches({
+            dataset: 'alpha/docs',
+            config: 'default',
+            split: 'train',
+            limit: 4,
+            concurrent: 2,
+            initialOffset: 0,
+            repoId: 1,
+            datasetSlug: 'alpha_docs',
+            formatter: (r) => ({ text: `row-${r.id}`, id: `r${r.id}` }),
+            batchSize: 2,
+            retryDelayMs: 0,
+            checkpointDir: tmpCp,
+            fetchRowsFn: async (_ds, _cfg, _sp, offset) => makeBatch(offset),
+            processRowFn: async (row) => {
+                // Batch 1 (id=0) fails; Batch 2 (id=2,3) succeeds
+                if (row.id === 0) throw new Error('batch 1 failure');
+                return { status: 'inserted' };
+            }
+        });
+        assert.equal(res.failedRows, 1);
+        assert.equal(res.totalProcessed, 4);
+        assert.equal(await readCheckpointOffset('alpha/docs', 'default', 'train', { checkpointDir: tmpCp }), 0);
+
+        // Clean run advances checkpoint with matching tuple metadata
+        const okRes = await importDatasetBatches({
+            dataset: 'beta/docs',
+            config: 'default',
+            split: 'train',
+            limit: 4,
+            concurrent: 2,
+            initialOffset: 0,
+            repoId: 2,
+            datasetSlug: 'beta_docs',
+            formatter: (r) => ({ text: `row-${r.id}`, id: `r${r.id}` }),
+            batchSize: 2,
+            retryDelayMs: 0,
+            checkpointDir: tmpCp,
+            fetchRowsFn: async (_ds, _cfg, _sp, offset) => makeBatch(offset),
+            processRowFn: async () => ({ status: 'inserted' })
+        });
+        assert.equal(okRes.failedRows, 0);
+        assert.equal(await readCheckpointOffset('beta/docs', 'default', 'train', { checkpointDir: tmpCp }), 4);
+    } finally {
+        await fs.rm(tmpCp, { recursive: true, force: true });
+    }
+});
+
+test('R02 #5: ensureDatasetPublishedSnapshot seeds legacy baseline before activating and serializes under repo publish advisory lock', async () => {
+    const events = [];
+    let activeSnapId = null;
+    const poolImpl = {
+        async connect() {
+            return {
+                async query(sql, params) {
+                    events.push(sql.replace(/\s+/g, ' ').trim());
+                    if (/SELECT active_snapshot_id FROM repositories/i.test(sql)) {
+                        return { rows: [{ active_snapshot_id: activeSnapId }] };
+                    }
+                    if (/INSERT INTO repo_snapshots/i.test(sql)) {
+                        return { rows: [{ id: 555 }] };
+                    }
+                    if (/UPDATE repositories/i.test(sql)) {
+                        activeSnapId = params[1];
+                        return { rows: [{ active_snapshot_id: activeSnapId }] };
+                    }
+                    return { rows: [] };
+                },
+                release() {}
+            };
+        }
+    };
+
+    // Legacy dataset repo: seedLegacyFn populates active_snapshot_id=42 before snapshot creation
+    const legacyRes = await ensureDatasetPublishedSnapshot(
+        async () => ({ rows: [{ tbl: 'repo_files' }] }),
+        7,
+        {
+            poolImpl,
+            seedLegacyFn: async () => {
+                events.push('SEED_LEGACY_BASELINE');
+                activeSnapId = 42;
+                return 42;
+            }
+        }
+    );
+    assert.deepEqual(legacyRes, { hasRepoFiles: true, snapshotId: 42 });
+    assert.equal(events[0], 'SEED_LEGACY_BASELINE');
+    assert.ok(events.some((e) => /pg_advisory_xact_lock\(hashtext\('krusch_git_repo_publish'\), \$1::int\)/i.test(e)));
+    assert.ok(!events.some((e) => /INSERT INTO repo_snapshots/i.test(e)), 'Seeded legacy snapshot must be reused');
+
+    // Empty new repo: no legacy snapshot -> creates published snapshot under lock
+    activeSnapId = null;
+    events.length = 0;
+    const newRes = await ensureDatasetPublishedSnapshot(
+        async () => ({ rows: [{ tbl: 'repo_files' }] }),
+        8,
+        {
+            poolImpl,
+            seedLegacyFn: async () => {
+                events.push('SEED_LEGACY_CHECK');
+                return null;
+            }
+        }
+    );
+    assert.deepEqual(newRes, { hasRepoFiles: true, snapshotId: 555 });
+    assert.equal(events[0], 'SEED_LEGACY_CHECK');
+    assert.ok(events.some((e) => /INSERT INTO repo_snapshots/i.test(e)));
+});
+
+test('R02 #6: import_github upsertGitBlobRow materializes raced pointer rows without clobbering existing metadata', async () => {
+    const calls = [];
+    const queryFn = async (sql, params) => {
+        calls.push({ sql, params });
+        return { rows: [], rowCount: 1 };
+    };
+    const sha = 'c'.repeat(40);
+    const bytes = Buffer.from('export const x = 42;\n');
+
+    await upsertGitBlobRow(queryFn, {
+        blobHash: sha,
+        repoId: 3,
+        content: bytes,
+        fileName: 'x.js',
+        relPath: 'src/x.js',
+        symbolSpine: 'x',
+        embeddingStr: '[0.1,0.2]',
+        activeModel: 'snowflake-arctic-embed2'
+    });
+    await upsertGitBlobRow(queryFn, {
+        blobHash: sha,
+        repoId: 3,
+        content: bytes,
+        fileName: 'x.js',
+        relPath: 'src/x.js',
+        symbolSpine: 'x',
+        embeddingStr: null,
+        activeModel: null
+    });
+
+    assert.equal(calls.length, 2);
+    for (const c of calls) {
+        const updateClause = c.sql.split(/ON CONFLICT \(id\) DO UPDATE SET/i)[1];
+        assert.ok(updateClause, 'Must have ON CONFLICT (id) DO UPDATE SET');
+        assert.match(updateClause, /content = COALESCE\(blobs\.content, EXCLUDED\.content\)/i);
+        assert.match(updateClause, /storage_mode = CASE WHEN blobs\.content IS NULL THEN 'inline' ELSE blobs\.storage_mode END/i);
+        for (const preserved of ['summary', 'embedding', 'embed_model', 'symbol_spine', 'repository_id', 'file_path', 'file_name']) {
+            assert.ok(!new RegExp(`\\b${preserved}\\s*=`, 'i').test(updateClause), `Must not overwrite ${preserved}`);
+        }
+    }
+});
+
+test('R02 #7: duplicate symbol hashes disambiguate via exact identity and refuse ambiguous hash fallback', async () => {
+    const sha = 'd'.repeat(40);
+    const mockClient = {
+        async query() {
+            return {
+                rows: [
+                    { blob_id: sha, symbol_hash: 'dup-hash', symbol_name: 'firstFn', symbol_type: 'function', start_line: 1, embedding: '[1,0]', embed_model: 'm1' },
+                    { blob_id: sha, symbol_hash: 'dup-hash', symbol_name: 'secondFn', symbol_type: 'function', start_line: 20, embedding: '[0,1]', embed_model: 'm2' },
+                    { blob_id: sha, symbol_hash: 'uniq-hash', symbol_name: 'movedFn', symbol_type: 'function', start_line: 50, embedding: '[0.5,0.5]', embed_model: 'm3' }
+                ]
+            };
+        }
+    };
+    const preserved = await loadExistingSymbolEmbeddings(mockClient, 1, 'src/dup.js');
+    assert.deepEqual(
+        resolvePreservedSymbolEmbedding(sha, { type: 'function', startLine: 1 }, 'dup-hash', 'firstFn', preserved),
+        { embedding: '[1,0]', embed_model: 'm1' }
+    );
+    assert.deepEqual(
+        resolvePreservedSymbolEmbedding(sha, { type: 'function', startLine: 20 }, 'dup-hash', 'secondFn', preserved),
+        { embedding: '[0,1]', embed_model: 'm2' }
+    );
+    // Ambiguous duplicate hash with non-matching identity must return null instead of stealing
+    assert.equal(
+        resolvePreservedSymbolEmbedding(sha, { type: 'function', startLine: 99 }, 'dup-hash', 'thirdFn', preserved),
+        null
+    );
+    // Unique hash still falls back cleanly when line moves
+    assert.deepEqual(
+        resolvePreservedSymbolEmbedding(sha, { type: 'function', startLine: 60 }, 'uniq-hash', 'movedFn', preserved),
+        { embedding: '[0.5,0.5]', embed_model: 'm3' }
+    );
+});
+
+test('R02 #8: early blob deduplication preserves eligible shared memberships across backfill and homelab tagger scripts', async () => {
+    // backfill_embeddings: copy.bin + missing.js + present.js sharing blob id
+    const rows = [
+        { id: 'b1', file_name: 'copy.bin', file_path: 'assets/copy.bin', repo_name: 'demo' },
+        { id: 'b1', file_name: 'missing.js', file_path: 'src/missing.js', repo_name: 'demo' },
+        { id: 'b1', file_name: 'source.js', file_path: 'src/source.js', repo_name: 'demo' }
+    ];
+    assert.equal(groupRowsByBlobId(rows).get('b1').length, 3);
+    assert.equal(dedupeRowsByBlobId(rows)[0].file_name, 'missing.js');
+    const resolvedBackfill = await resolveBlobTextFromCandidates(rows, {
+        readDiskFn: async (r) => {
+            if (r.file_name === 'missing.js') throw new Error('ENOENT');
+            return `export const ok = "${r.file_name}";`;
+        },
+        queryFn: async () => ({ rows: [] })
+    });
+    assert.equal(resolvedBackfill.row.file_name, 'source.js');
+    assert.match(resolvedBackfill.text, /source\.js/);
+
+    // backfill_external: skip .env, binary, non-en translation; pick valid sibling
+    const extRows = [
+        { id: 'e1', file_name: '.env', file_path: '.env', repo_name: 'langchain', content: 'SECRET_TOKEN=supersecretvalue123456' },
+        { id: 'e1', file_name: 'guide.md', file_path: 'translations/fr/guide.md', repo_name: 'ai-agents-for-beginners', content: 'Bonjour tout le monde guide content here' },
+        { id: 'e1', file_name: 'img.bin', file_path: 'img.bin', repo_name: 'langchain', content: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC' },
+        { id: 'e1', file_name: 'guide.md', file_path: 'translations/en/guide.md', repo_name: 'ai-agents-for-beginners', content: 'Hello everyone valid english guide content here!' }
+    ];
+    assert.equal(groupExternalRowsByBlobId(extRows).get('e1').length, 4);
+    const extSelected = selectEligibleExternalRow(extRows);
+    assert.ok(extSelected);
+    assert.equal(extSelected.row.file_path, 'translations/en/guide.md');
+
+    // generate_homelab_tags: skip unreadable/sensitive first membership, read valid second membership
+    const tmpMono = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r02-tag-'));
+    try {
+        const projDir = path.join(tmpMono, 'projects', 'demo');
+        await fs.mkdir(projDir, { recursive: true });
+        const validContent = Buffer.from('export function eligibleSharedBlob() { return "hello valid homelab tagger"; }\n');
+        const crypto = await import('node:crypto');
+        const sha = crypto.createHash('sha1').update(`blob ${validContent.length}\0`).update(validContent).digest('hex');
+        await fs.writeFile(path.join(projDir, 'good.js'), validContent);
+
+        const tagCandidates = [
+            { id: sha, repo_name: 'demo', file_path: '.env', file_name: '.env' },
+            { id: sha, repo_name: 'demo', file_path: 'missing.js', file_name: 'missing.js' },
+            { id: sha, repo_name: 'demo', file_path: 'good.js', file_name: 'good.js' }
+        ];
+        assert.equal(groupBlobsById(tagCandidates).get(sha).length, 3);
+        const tagResolved = await readEligibleBlobCandidate(tagCandidates, { monorepoRoot: tmpMono });
+        assert.ok(tagResolved);
+        assert.equal(tagResolved.blob.file_path, 'good.js');
+    } finally {
+        await fs.rm(tmpMono, { recursive: true, force: true });
+    }
+});
+
+test('R02 #9: backfill_embeddings buildBackfillQuery selects had_embedding and updateBlobEmbeddingGuarded enforces strict CAS', async () => {
+    const q1 = buildBackfillQuery({ projectFilter: 'krusch-git', useRepoFiles: true, reembedStaleModel: true });
+    const q2 = buildBackfillQuery({ projectFilter: 'krusch-git', useRepoFiles: false, latestOnly: false });
+    const q3 = buildBackfillQuery({ projectFilter: 'krusch-git', useRepoFiles: false, reembedStaleModel: true });
+    assert.match(q1.queryText, /AS had_embedding/i);
+    assert.match(q2.queryText, /AS had_embedding/i);
+    assert.match(q3.queryText, /AS had_embedding/i);
+
+    await assert.rejects(
+        () => updateBlobEmbeddingGuarded(async () => ({ rowCount: 0 }), {
+            id: 'a',
+            embeddingStr: '[1]',
+            activeModel: 'new-b',
+            reembedStaleModel: true
+        }),
+        /observedHadEmbedding/
+    );
+
+    // Simulate concurrent model update race ('old-a' -> 'newer-c') while backfill writes 'new-b'
+    let rowState = { embed_model: 'newer-c', embedding: '[9,9]' };
+    const casQueryFn = async (_sql, params) => {
+        const [newVec, newModel, _id, observedModel, observedHad] = params;
+        const hadNow = rowState.embedding !== null;
+        if (rowState.embed_model === observedModel && hadNow === observedHad && (!hadNow || rowState.embed_model !== newModel)) {
+            rowState = { embed_model: newModel, embedding: newVec };
+            return { rowCount: 1 };
+        }
+        return { rowCount: 0 };
+    };
+    const raceRes = await updateBlobEmbeddingGuarded(casQueryFn, {
+        id: 'a',
+        embeddingStr: '[2,2]',
+        activeModel: 'new-b',
+        reembedStaleModel: true,
+        observedModel: 'old-a',
+        observedHadEmbedding: true
+    });
+    assert.equal(raceRes.rowCount, 0);
+    assert.deepEqual(rowState, { embed_model: 'newer-c', embedding: '[9,9]' });
+});
+
+test('R02 #10: scaffold_nesting_dolls creates missing sibling workflow files even when close.md/continue.md already exist', async () => {
+    const tmpProj = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r02-scaffold-'));
+    try {
+        const wfDir = path.join(tmpProj, '.agent/workflows');
+        await fs.mkdir(wfDir, { recursive: true });
+        const customClose = '# Custom manual close workflow\n';
+        const customContinue = '# Custom manual continue workflow\n';
+        await fs.writeFile(path.join(wfDir, 'close.md'), customClose);
+        await fs.writeFile(path.join(wfDir, 'continue.md'), customContinue);
+
+        // Both close.md and continue.md exist, commit.md is missing -> MUST still write commit.md and preserve customized files
+        const res = scaffoldProjectWorkflows('demo', tmpProj, { force: false, remote: 'https://github.com/org/demo.git' });
+        assert.equal(res.status, 'written');
+        assert.deepEqual(res.written, ['commit.md']);
+        assert.deepEqual(res.preserved, ['close.md', 'continue.md']);
+        assert.equal(await fs.readFile(path.join(wfDir, 'close.md'), 'utf8'), customClose);
+        assert.equal(await fs.readFile(path.join(wfDir, 'continue.md'), 'utf8'), customContinue);
+        assert.ok((await fs.readFile(path.join(wfDir, 'commit.md'), 'utf8')).includes(SCAFFOLD_MARKER));
+
+        // Second run: all 3 exist -> skipped with customized_existing
+        const res2 = scaffoldProjectWorkflows('demo', tmpProj, { force: false, remote: 'https://github.com/org/demo.git' });
+        assert.equal(res2.status, 'skipped');
+        assert.equal(res2.reason, 'customized_existing');
+        assert.deepEqual(res2.preserved, ['close.md', 'continue.md', 'commit.md']);
+
+        // Partial scaffolded close.md only -> creates missing continue.md & commit.md
+        const tmpProj2 = await fs.mkdtemp(path.join(os.tmpdir(), 'kg-r02-scaffold2-'));
+        try {
+            const wfDir2 = path.join(tmpProj2, '.agent/workflows');
+            await fs.mkdir(wfDir2, { recursive: true });
+            const origClose = `${SCAFFOLD_MARKER}\n# Existing close\n`;
+            await fs.writeFile(path.join(wfDir2, 'close.md'), origClose);
+            const res3 = scaffoldProjectWorkflows('demo2', tmpProj2, { force: false, remote: 'https://github.com/org/demo2.git' });
+            assert.equal(res3.status, 'written');
+            assert.deepEqual(res3.written, ['continue.md', 'commit.md']);
+            assert.deepEqual(res3.preserved, ['close.md']);
+            assert.equal(await fs.readFile(path.join(wfDir2, 'close.md'), 'utf8'), origClose);
+        } finally {
+            await fs.rm(tmpProj2, { recursive: true, force: true });
+        }
+
+        // Verify main() no longer exits early via isAlreadyUpdated
+        const src = await fs.readFile(path.join(PROJECT_ROOT, 'scripts/scaffold_nesting_dolls.js'), 'utf8');
+        assert.ok(!src.includes('isAlreadyUpdated'), 'Project-wide isAlreadyUpdated early return must be removed');
+    } finally {
+        await fs.rm(tmpProj, { recursive: true, force: true });
+    }
 });

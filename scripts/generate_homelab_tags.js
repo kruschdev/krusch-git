@@ -215,6 +215,110 @@ export async function generateTags(content, fileName, options = {}) {
     });
 }
 
+export function groupBlobsById(blobs = []) {
+    const groups = new Map();
+    for (const blob of blobs) {
+        if (!blob || blob.id == null) continue;
+        const key = String(blob.id);
+        let list = groups.get(key);
+        if (!list) {
+            list = [];
+            groups.set(key, list);
+        }
+        list.push(blob);
+    }
+    return groups;
+}
+
+const isSensitiveTagPath = (p) => String(p || '').replace(/\\/g, '/').split('/').some((seg) => {
+    const lower = seg.toLowerCase();
+    return (
+        lower === '.env' ||
+        lower.startsWith('.env.') ||
+        lower.endsWith('.env') ||
+        lower === '.git' ||
+        lower === '.credentials' ||
+        lower === '.secrets' ||
+        lower === 'id_rsa' ||
+        lower === 'id_ed25519' ||
+        lower.endsWith('.pem') ||
+        lower.endsWith('.key')
+    );
+});
+
+export async function readEligibleBlobCandidate(candidates = [], { monorepoRoot = MONOREPO_ROOT } = {}) {
+    const rootDirs = ['scripts', 'lib', 'lib-py', '.agent'];
+    const MAX_TAG_READ_BYTES = 128 * 1024;
+    for (const blob of candidates) {
+        if (!blob) continue;
+        const rawRepoName = String(blob.repo_name || '').trim();
+        const safeRepoName = path.basename(rawRepoName);
+        const cleanRel = String(blob.file_path || '').replace(/^[/\\]+/, '');
+        if (
+            !rawRepoName ||
+            rawRepoName !== safeRepoName ||
+            /[/\\]/.test(rawRepoName) ||
+            safeRepoName === '.' ||
+            safeRepoName === '..' ||
+            !cleanRel ||
+            cleanRel.includes('\0') ||
+            rawRepoName.includes('\0') ||
+            isSensitiveTagPath(cleanRel)
+        ) {
+            continue;
+        }
+        const baseDir = rootDirs.includes(safeRepoName)
+            ? path.resolve(monorepoRoot, safeRepoName)
+            : path.resolve(monorepoRoot, 'projects', safeRepoName);
+        const fullPath = path.resolve(baseDir, cleanRel);
+        const relToBase = path.relative(baseDir, fullPath);
+        if (relToBase === '..' || relToBase.startsWith('..' + path.sep) || path.isAbsolute(relToBase) || relToBase === '') {
+            continue;
+        }
+        let content = '';
+        try {
+            const realBaseDir = await fs.realpath(baseDir);
+            const realFullPath = await fs.realpath(fullPath);
+            const relReal = path.relative(realBaseDir, realFullPath);
+            if (relReal === '..' || relReal.startsWith('..' + path.sep) || path.isAbsolute(relReal) || relReal === '' || isSensitiveTagPath(relReal)) {
+                continue;
+            }
+            const stat = await fs.stat(realFullPath);
+            if (!stat.isFile()) {
+                continue;
+            }
+            const handle = await fs.open(realFullPath, 'r');
+            try {
+                if (stat.size === 0) {
+                    content = '';
+                } else {
+                    const { prefix, sha } = await readPrefixAndHashHandle(handle, stat.size, MAX_TAG_READ_BYTES);
+                    if (/^[0-9a-f]{40}$/i.test(String(blob.id || '')) && sha !== String(blob.id).toLowerCase()) {
+                        console.warn(`[Tagger] Skipping stale blob ${blob.repo_name}/${blob.file_path}: disk SHA-1 mismatch`);
+                        continue;
+                    }
+                    content = prefix.toString('utf-8');
+                }
+            } finally {
+                await handle.close();
+            }
+        } catch (err) {
+            console.warn(`[Tagger] Skipping unreadable file ${blob.repo_name}/${blob.file_path}: ${err.message}`);
+            continue;
+        }
+
+        if (!content || content.length < 40) {
+            continue;
+        }
+        // Skip binary lookalikes
+        if (/[\x00-\x08\x0e-\x1f]/.test(content.substring(0, 200))) {
+            continue;
+        }
+        return { blob, content };
+    }
+    return null;
+}
+
 async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
     let processed = 0;
     let skipped = 0;
@@ -227,120 +331,29 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
         return ` | D3: ${s.firstChair} | Q4: ${s.secondChair} | Q4-yield: ${s.secondChairYielded} | Q4-fb: ${s.secondChairFallbacks} | Q4-rescue: ${s.secondChairRescues}/${s.secondChairEscalations}`;
     };
 
-    console.log(`[Tagger] Spawning ${concurrency} parallel workers to optimize ${blobs.length} blobs...\n`);
+    const queue = Array.from(groupBlobsById(blobs).values());
+    const totalBlobs = Math.max(1, queue.length);
+    console.log(`[Tagger] Spawning ${concurrency} parallel workers to optimize ${queue.length} unique blobs (${blobs.length} candidate rows)...\n`);
 
     const logInterval = setInterval(() => {
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         const rate = processed > 0 ? (processed / (Date.now() - startTime) * 1000).toFixed(2) : '0';
-        const pct = ((processed + skipped + denied + failed) / blobs.length * 100).toFixed(1);
+        const pct = ((processed + skipped + denied + failed) / totalBlobs * 100).toFixed(1);
         console.log(`[${elapsed}s] Optimized: ${processed} | Denied: ${denied} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s${formatChairStats()}`);
     }, 15_000);
     logInterval.unref?.();
 
-    const seenIds = new Set();
-    const queue = [];
-    for (const blob of blobs) {
-        if (!blob || blob.id == null) continue;
-        const key = String(blob.id);
-        if (seenIds.has(key)) continue;
-        seenIds.add(key);
-        queue.push(blob);
-    }
     const workers = Array.from({ length: concurrency }, async () => {
         while (queue.length > 0) {
-            const blob = queue.shift();
-            if (!blob) break;
+            const candidateGroup = queue.shift();
+            if (!candidateGroup) break;
 
-            // Resolve local path with strict containment guard
-            const rootDirs = ['scripts', 'lib', 'lib-py', '.agent'];
-            const rawRepoName = String(blob.repo_name || '').trim();
-            const safeRepoName = path.basename(rawRepoName);
-            const cleanRel = String(blob.file_path || '').replace(/^[/\\]+/, '');
-            if (
-                !rawRepoName ||
-                rawRepoName !== safeRepoName ||
-                /[/\\]/.test(rawRepoName) ||
-                safeRepoName === '.' ||
-                safeRepoName === '..' ||
-                !cleanRel ||
-                cleanRel.includes('\0') ||
-                rawRepoName.includes('\0')
-            ) {
+            const resolved = await readEligibleBlobCandidate(candidateGroup, { monorepoRoot: MONOREPO_ROOT });
+            if (!resolved) {
                 skipped++;
                 continue;
             }
-            const baseDir = rootDirs.includes(safeRepoName)
-                ? path.resolve(MONOREPO_ROOT, safeRepoName)
-                : path.resolve(MONOREPO_ROOT, 'projects', safeRepoName);
-            const fullPath = path.resolve(baseDir, cleanRel);
-            const relToBase = path.relative(baseDir, fullPath);
-            if (relToBase === '..' || relToBase.startsWith('..' + path.sep) || path.isAbsolute(relToBase) || relToBase === '') {
-                skipped++;
-                continue;
-            }
-
-            let content = '';
-            const MAX_TAG_READ_BYTES = 128 * 1024;
-            try {
-                const isSensitive = (p) => String(p || '').replace(/\\/g, '/').split('/').some((seg) => {
-                    const lower = seg.toLowerCase();
-                    return (
-                        lower === '.env' ||
-                        lower.startsWith('.env.') ||
-                        lower.endsWith('.env') ||
-                        lower === '.git' ||
-                        lower === '.credentials' ||
-                        lower === '.secrets' ||
-                        lower === 'id_rsa' ||
-                        lower === 'id_ed25519' ||
-                        lower.endsWith('.pem') ||
-                        lower.endsWith('.key')
-                    );
-                });
-                const realBaseDir = await fs.realpath(baseDir);
-                const realFullPath = await fs.realpath(fullPath);
-                const relReal = path.relative(realBaseDir, realFullPath);
-                if (relReal === '..' || relReal.startsWith('..' + path.sep) || path.isAbsolute(relReal) || relReal === '' || isSensitive(relReal)) {
-                    skipped++;
-                    continue;
-                }
-                const stat = await fs.stat(realFullPath);
-                if (!stat.isFile()) {
-                    skipped++;
-                    continue;
-                }
-                const handle = await fs.open(realFullPath, 'r');
-                try {
-                    if (stat.size === 0) {
-                        content = '';
-                    } else {
-                        const { prefix, sha } = await readPrefixAndHashHandle(handle, stat.size, MAX_TAG_READ_BYTES);
-                        if (/^[0-9a-f]{40}$/i.test(String(blob.id || '')) && sha !== String(blob.id).toLowerCase()) {
-                            console.warn(`[Tagger] Skipping stale blob ${blob.repo_name}/${blob.file_path}: disk SHA-1 mismatch`);
-                            skipped++;
-                            continue;
-                        }
-                        content = prefix.toString('utf-8');
-                    }
-                } finally {
-                    await handle.close();
-                }
-            } catch (err) {
-                console.warn(`[Tagger] Skipping unreadable file ${blob.repo_name}/${blob.file_path}: ${err.message}`);
-                skipped++;
-                continue;
-            }
-
-            if (!content || content.length < 40) {
-                skipped++;
-                continue;
-            }
-
-            // Skip binary lookalikes
-            if (/[\x00-\x08\x0e-\x1f]/.test(content.substring(0, 200))) {
-                skipped++;
-                continue;
-            }
+            const { blob, content } = resolved;
 
             try {
                 const outcome = await generateTags(content, blob.file_name || 'unknown', { verifier });

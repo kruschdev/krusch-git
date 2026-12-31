@@ -126,17 +126,46 @@ export function buildExternalBackfillQuery({
     return { queryText, params };
 }
 
-function dedupeByBlobId(rows = []) {
-    const seen = new Set();
-    const out = [];
+export function groupRowsByBlobId(rows = []) {
+    const groups = new Map();
     for (const row of rows) {
         if (!row || row.id == null) continue;
         const key = String(row.id);
-        if (seen.has(key)) continue;
-        seen.add(key);
-        out.push(row);
+        let list = groups.get(key);
+        if (!list) {
+            list = [];
+            groups.set(key, list);
+        }
+        list.push(row);
     }
-    return out;
+    return groups;
+}
+
+export function selectEligibleExternalRow(candidates = []) {
+    for (const row of candidates) {
+        if (!row) continue;
+        if (isSensitiveRepoPath(row.file_path) || isSensitiveRepoPath(row.file_name)) {
+            continue;
+        }
+        // Skip translation duplicates for ai-agents-for-beginners
+        if (row.repo_name === 'ai-agents-for-beginners' && row.file_path) {
+            const fp = row.file_path;
+            if (fp.startsWith('translations/') && !fp.startsWith('translations/en/')) {
+                continue;
+            }
+            if (fp.startsWith('translated_images/')) {
+                continue;
+            }
+        }
+        const content = typeof row.content === 'string'
+            ? row.content
+            : (row.content ? row.content.toString('utf-8') : '');
+        if (isLikelyBinary(content)) {
+            continue;
+        }
+        return { row, content };
+    }
+    return null;
 }
 
 async function main() {
@@ -176,10 +205,11 @@ async function main() {
     });
 
     const missing = await pool.query(queryText, params);
-    const rows = dedupeByBlobId(missing.rows);
-    console.log(`Found ${rows.length} unique blobs (${missing.rows.length} candidate rows) to process.\n`);
+    const blobGroups = groupRowsByBlobId(missing.rows);
+    const totalGroups = blobGroups.size;
+    console.log(`Found ${totalGroups} unique blobs (${missing.rows.length} candidate rows) to process.\n`);
 
-    if (rows.length === 0) {
+    if (totalGroups === 0) {
         console.log('Nothing to backfill!');
         await pool.end();
         return;
@@ -193,38 +223,19 @@ async function main() {
     const logInterval = setInterval(() => {
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         const rate = processed > 0 ? (processed / (Date.now() - startTime) * 1000).toFixed(1) : '0';
-        const pct = ((processed + skipped + failed) / rows.length * 100).toFixed(1);
+        const pct = ((processed + skipped + failed) / totalGroups * 100).toFixed(1);
         console.log(`[${elapsed}s] Embedded: ${processed} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s`);
     }, 15_000);
     logInterval.unref?.();
 
     try {
-        for (const row of rows) {
-            if (isSensitiveRepoPath(row.file_path) || isSensitiveRepoPath(row.file_name)) {
+        for (const candidates of blobGroups.values()) {
+            const selected = selectEligibleExternalRow(candidates);
+            if (!selected) {
                 skipped++;
                 continue;
             }
-            const content = typeof row.content === 'string' ? row.content : row.content.toString('utf-8');
-
-            // Skip binary/non-embeddable content
-            if (isLikelyBinary(content)) {
-                skipped++;
-                continue;
-            }
-
-            // Skip translation duplicates for ai-agents-for-beginners
-            if (row.repo_name === 'ai-agents-for-beginners' && row.file_path) {
-                const fp = row.file_path;
-                // Keep only English originals and translations/en — skip other languages
-                if (fp.startsWith('translations/') && !fp.startsWith('translations/en/')) {
-                    skipped++;
-                    continue;
-                }
-                if (fp.startsWith('translated_images/')) {
-                    skipped++;
-                    continue;
-                }
-            }
+            const { row, content } = selected;
 
             // Use chunked centroid with context header grounding
             const text = content.substring(0, 20000); // Cap at 20KB to prevent context explosion
