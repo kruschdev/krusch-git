@@ -33,13 +33,29 @@ function buildNodes() {
 export const NODES = buildNodes();
 const nodes = NODES;
 
-export async function runForNode(nodeConfig) {
+function signalLiveChildren(activeChildren, signal = 'SIGTERM') {
+    for (const child of activeChildren) {
+        if (!child || child.killed) continue;
+        try {
+            child.kill(signal);
+        } catch (err) {
+            if (err?.code !== 'ESRCH') {
+                console.warn(`[parallel_tagger] Failed sending ${signal} to child pid=${child.pid}: ${err.message}`);
+            }
+        }
+    }
+}
+
+export async function runForNode(nodeConfig, { activeChildren = new Set(), signal = null, spawnImpl = spawn, scriptPathOverride = scriptPath } = {}) {
     const sysOne = resolveSystemOneConfig();
     const tagModel = resolveTagModel();
     for (const repo of nodeConfig.repos) {
+        if (signal?.aborted) {
+            break;
+        }
         console.log(`Starting ${repo} on ${nodeConfig.host} (model=${tagModel}, verify=${sysOne.mode})`);
         await new Promise((resolve, reject) => {
-            const child = spawn(process.execPath, [scriptPath, `--project=${repo}`], {
+            const child = spawnImpl(process.execPath, [scriptPathOverride, `--project=${repo}`], {
                 env: {
                     ...process.env,
                     TAG_OLLAMA_HOST: nodeConfig.host,
@@ -51,12 +67,20 @@ export async function runForNode(nodeConfig) {
                 },
                 stdio: ['ignore', 'inherit', 'inherit']
             });
-            child.on('error', reject);
-            child.on('close', (code, signal) => {
+            activeChildren.add(child);
+            const cleanup = () => {
+                activeChildren.delete(child);
+            };
+            child.on('error', (err) => {
+                cleanup();
+                reject(err);
+            });
+            child.on('close', (code, exitSignal) => {
+                cleanup();
                 if (code === 0) {
                     resolve();
                 } else {
-                    reject(new Error(`generate_tags.js exited abnormally for ${repo} (code=${code}, signal=${signal || 'none'})`));
+                    reject(new Error(`generate_tags.js exited abnormally for ${repo} (code=${code}, signal=${exitSignal || 'none'})`));
                 }
             });
         });
@@ -64,9 +88,61 @@ export async function runForNode(nodeConfig) {
     }
 }
 
+export async function runParallelTaggers(nodeConfigs = nodes, { spawnImpl = spawn, scriptPathOverride = scriptPath, processRef = process } = {}) {
+    const activeChildren = new Set();
+    const abortController = new AbortController();
+    let firstError = null;
+    let receivedSignal = null;
+
+    const handleTerminationSignal = (sig) => {
+        if (!receivedSignal) receivedSignal = sig;
+        if (!abortController.signal.aborted) {
+            abortController.abort(new Error(`Received ${sig}`));
+        }
+        signalLiveChildren(activeChildren, 'SIGTERM');
+    };
+
+    const onSigTerm = () => handleTerminationSignal('SIGTERM');
+    const onSigInt = () => handleTerminationSignal('SIGINT');
+    processRef.on('SIGTERM', onSigTerm);
+    processRef.on('SIGINT', onSigInt);
+
+    try {
+        const tasks = nodeConfigs.map((cfg) =>
+            runForNode(cfg, {
+                activeChildren,
+                signal: abortController.signal,
+                spawnImpl,
+                scriptPathOverride
+            }).catch((err) => {
+                if (!firstError) {
+                    firstError = err;
+                }
+                if (!abortController.signal.aborted) {
+                    abortController.abort(err);
+                }
+                signalLiveChildren(activeChildren, 'SIGTERM');
+                throw err;
+            })
+        );
+
+        await Promise.allSettled(tasks);
+    } finally {
+        processRef.off('SIGTERM', onSigTerm);
+        processRef.off('SIGINT', onSigInt);
+    }
+
+    if (receivedSignal) {
+        throw new Error(`parallel_tagger terminated by ${receivedSignal}`);
+    }
+    if (firstError) {
+        throw firstError;
+    }
+}
+
 async function main() {
     console.log('Starting parallel taggers...');
-    await Promise.all(nodes.map(runForNode));
+    await runParallelTaggers(nodes);
     console.log('All nodes finished!');
 }
 

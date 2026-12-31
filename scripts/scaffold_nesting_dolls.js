@@ -55,16 +55,32 @@ function hasOwnGitRemote(projPath) {
   } catch { return null; }
 }
 
+export const SCAFFOLD_MARKER = '<!-- krusch-git-scaffold:v1 -->';
+
+function hasScaffoldSignature(content) {
+  return content.includes(SCAFFOLD_MARKER) || content.includes('krusch-git') || content.includes('pg-git');
+}
+
 function isAlreadyUpdated(projPath) {
   const closePath = path.join(projPath, '.agent/workflows/close.md');
   if (!fs.existsSync(closePath)) return false;
-  return fs.readFileSync(closePath, 'utf-8').includes('pg-git');
+  return hasScaffoldSignature(fs.readFileSync(closePath, 'utf-8'));
 }
 
-function generateClose(name) {
+export function canWriteWorkflowFile(filePath, { force = false } = {}) {
+  if (force || !fs.existsSync(filePath)) return { allowed: true, reason: 'missing_or_forced' };
+  const existing = fs.readFileSync(filePath, 'utf-8');
+  if (hasScaffoldSignature(existing)) {
+    return { allowed: false, reason: 'already_scaffolded' };
+  }
+  return { allowed: false, reason: 'customized_existing' };
+}
+
+export function generateClose(name) {
   return `---
 description: Pause ${name} and save semantic state
 ---
+${SCAFFOLD_MARKER}
 
 # /close — ${name}
 
@@ -90,10 +106,11 @@ description: Pause ${name} and save semantic state
 `;
 }
 
-function generateContinue(name) {
+export function generateContinue(name) {
   return `---
 description: Resume ${name} development with project-scoped context
 ---
+${SCAFFOLD_MARKER}
 
 # /continue — ${name}
 
@@ -112,10 +129,11 @@ description: Resume ${name} development with project-scoped context
 `;
 }
 
-function generateCommit(name, remote) {
+export function generateCommit(name, remote) {
   return `---
 description: Commit ${name} changes and push to GitHub
 ---
+${SCAFFOLD_MARKER}
 
 # /commit — ${name}
 
@@ -158,12 +176,57 @@ git push origin main
 `;
 }
 
-function main() {
+export function scaffoldProjectWorkflows(name, projPath, { force = false, remote = null } = {}) {
+  const wfDir = path.join(projPath, '.agent/workflows');
+  const closePath = path.join(wfDir, 'close.md');
+  const continuePath = path.join(wfDir, 'continue.md');
+  const commitPath = path.join(wfDir, 'commit.md');
+
+  const closeCheck = canWriteWorkflowFile(closePath, { force });
+  const continueCheck = canWriteWorkflowFile(continuePath, { force });
+
+  if (!closeCheck.allowed && !continueCheck.allowed) {
+    return { status: 'skipped', reason: closeCheck.reason === 'customized_existing' || continueCheck.reason === 'customized_existing' ? 'customized_existing' : 'already_scaffolded', written: [], preserved: ['close.md', 'continue.md'] };
+  }
+
+  const written = [];
+  const preserved = [];
+  fs.mkdirSync(wfDir, { recursive: true });
+
+  if (closeCheck.allowed) {
+    fs.writeFileSync(closePath, generateClose(name));
+    written.push('close.md');
+  } else {
+    preserved.push('close.md');
+  }
+
+  if (continueCheck.allowed) {
+    fs.writeFileSync(continuePath, generateContinue(name));
+    written.push('continue.md');
+  } else {
+    preserved.push('continue.md');
+  }
+
+  if (remote) {
+    const commitCheck = canWriteWorkflowFile(commitPath, { force });
+    if (commitCheck.allowed) {
+      fs.writeFileSync(commitPath, generateCommit(name, remote));
+      written.push('commit.md');
+    } else {
+      preserved.push('commit.md');
+    }
+  }
+
+  return { status: written.length > 0 ? 'written' : 'skipped', reason: written.length > 0 ? 'ok' : 'preserved', written, preserved };
+}
+
+function main(cliArgs = process.argv.slice(2)) {
+  const force = cliArgs.includes('--force');
   let created = 0, skipped = 0;
 
   for (const name of ACTIVE_PROJECTS) {
     if (SKIP.has(name)) { skipped++; continue; }
-    
+
     const projPath = path.join(PROJECTS_DIR, name);
     if (!fs.existsSync(projPath)) {
       console.log(`⏭️  ${name} — directory not found, skipping`);
@@ -171,28 +234,26 @@ function main() {
       continue;
     }
 
-    if (isAlreadyUpdated(projPath)) {
+    if (!force && isAlreadyUpdated(projPath)) {
       console.log(`✅ ${name} — already up-to-date`);
       skipped++;
       continue;
     }
 
-    const wfDir = path.join(projPath, '.agent/workflows');
-    fs.mkdirSync(wfDir, { recursive: true });
-
-    // Always create close + continue
-    fs.writeFileSync(path.join(wfDir, 'close.md'), generateClose(name));
-    fs.writeFileSync(path.join(wfDir, 'continue.md'), generateContinue(name));
-    
-    // Only create commit.md if project has own git remote
     const remote = hasOwnGitRemote(projPath);
-    if (remote) {
-      fs.writeFileSync(path.join(wfDir, 'commit.md'), generateCommit(name, remote));
-      console.log(`📦 ${name} — close + continue + commit (remote: ${remote})`);
+    const res = scaffoldProjectWorkflows(name, projPath, { force, remote });
+    if (res.status === 'skipped') {
+      if (res.reason === 'customized_existing') {
+        console.log(`🛡️  ${name} — preserved customized workflows (${res.preserved.join(', ')}); pass --force to overwrite`);
+      } else {
+        console.log(`✅ ${name} — already up-to-date`);
+      }
+      skipped++;
     } else {
-      console.log(`📦 ${name} — close + continue (monorepo)`);
+      const preservedNote = res.preserved.length > 0 ? ` (preserved: ${res.preserved.join(', ')})` : '';
+      console.log(`📦 ${name} — wrote ${res.written.join(' + ')}${remote ? ` (remote: ${remote})` : ' (monorepo)'}${preservedNote}`);
+      created++;
     }
-    created++;
   }
 
   console.log(`\n✅ Done. Created: ${created}, Skipped: ${skipped}`);

@@ -4,61 +4,259 @@ import fs from 'fs/promises';
 import path from 'path';
 import { spawn } from 'child_process';
 import https from 'https';
+import { fileURLToPath } from 'url';
 
-const CONFIG_PATH = path.join(process.cwd(), 'config/external_docs.json');
-const CACHE_DIR = path.join(process.cwd(), 'knowledge-cache');
-const MAX_CHUNK_CHARS = 25000; // Half of MAX_EMBED_CHARS to be safe
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+export const CONFIG_PATH = path.join(PROJECT_ROOT, 'config/external_docs.json');
+export const CACHE_DIR = path.join(PROJECT_ROOT, 'knowledge-cache');
+export const SYNC_SCRIPT = path.join(__dirname, 'sync_to_pg.js');
 
-async function fetchUrl(url) {
+const MAX_CHUNK_CHARS = 25000; // Soft header split threshold
+export const MAX_CHUNK_BYTES = 450 * 1024; // Hard byte ceiling <= 450 KiB
+const DEFAULT_MAX_REDIRECTS = 5;
+const DEFAULT_TIMEOUT_MS = 30_000;
+const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
+
+export async function fetchUrl(
+    url,
+    {
+        maxRedirects = DEFAULT_MAX_REDIRECTS,
+        timeoutMs = DEFAULT_TIMEOUT_MS,
+        maxBytes = DEFAULT_MAX_BYTES,
+        redirectCount = 0,
+        httpsGet = https.get
+    } = {}
+) {
+    let parsedUrl;
+    try {
+        parsedUrl = new URL(url);
+    } catch {
+        throw new Error(`Invalid URL: ${url}`);
+    }
+    if (parsedUrl.protocol !== 'https:') {
+        throw new Error(`Refusing non-HTTPS URL: ${parsedUrl.href}`);
+    }
+
     return new Promise((resolve, reject) => {
-        https.get(url, (res) => {
-            if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
-                return resolve(fetchUrl(res.headers.location));
+        let settled = false;
+        const done = (fn, val) => {
+            if (settled) return;
+            settled = true;
+            fn(val);
+        };
+
+        const req = httpsGet(parsedUrl, { timeout: timeoutMs }, (res) => {
+            const status = res.statusCode || 0;
+            if (status >= 300 && status < 400 && res.headers.location) {
+                res.resume();
+                if (redirectCount >= maxRedirects) {
+                    return done(reject, new Error(`Too many redirects (${redirectCount + 1}) fetching ${parsedUrl.href}`));
+                }
+                let nextUrl;
+                try {
+                    nextUrl = new URL(res.headers.location, parsedUrl.href).href;
+                } catch {
+                    return done(reject, new Error(`Invalid redirect location "${res.headers.location}" from ${parsedUrl.href}`));
+                }
+                return fetchUrl(nextUrl, {
+                    maxRedirects,
+                    timeoutMs,
+                    maxBytes,
+                    redirectCount: redirectCount + 1,
+                    httpsGet
+                }).then((val) => done(resolve, val), (err) => done(reject, err));
             }
-            if (res.statusCode !== 200) {
-                return reject(new Error(`Failed to fetch ${url}: ${res.statusCode}`));
+            if (status !== 200) {
+                res.resume();
+                return done(reject, new Error(`Failed to fetch ${parsedUrl.href}: ${status}`));
             }
-            let data = '';
-            res.on('data', chunk => data += chunk);
-            res.on('end', () => resolve(data));
-        }).on('error', reject);
+
+            const chunks = [];
+            let totalBytes = 0;
+            res.on('data', (chunk) => {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                totalBytes += buf.length;
+                if (totalBytes > maxBytes) {
+                    req.destroy();
+                    res.destroy();
+                    return done(reject, new Error(`Response exceeded max byte limit (${maxBytes}) for ${parsedUrl.href}`));
+                }
+                chunks.push(buf);
+            });
+            res.on('aborted', () => {
+                done(reject, new Error(`Response aborted while fetching ${parsedUrl.href}`));
+            });
+            res.on('error', (err) => done(reject, err));
+            res.on('end', () => {
+                if (settled) return;
+                done(resolve, Buffer.concat(chunks, totalBytes).toString('utf-8'));
+            });
+        });
+
+        req.on('timeout', () => {
+            req.destroy(new Error(`Request timed out after ${timeoutMs}ms for ${parsedUrl.href}`));
+        });
+        req.on('error', (err) => done(reject, err));
     });
 }
 
-function chunkMarkdown(content) {
+function splitUtf8ByMaxBytes(text, maxBytes) {
+    const pieces = [];
+    let current = '';
+    let currentBytes = 0;
+    for (const ch of text) {
+        const chBytes = Buffer.byteLength(ch, 'utf-8');
+        if (currentBytes + chBytes > maxBytes && current.length > 0) {
+            pieces.push(current);
+            current = ch;
+            currentBytes = chBytes;
+        } else {
+            current += ch;
+            currentBytes += chBytes;
+        }
+    }
+    if (current.length > 0) {
+        pieces.push(current);
+    }
+    return pieces;
+}
+
+function pushBoundedText(chunks, text, maxBytes) {
+    if (!text || text.trim().length === 0) return;
+    if (Buffer.byteLength(text, 'utf-8') <= maxBytes) {
+        chunks.push(text);
+        return;
+    }
+    // Secondary split on paragraphs
+    const paragraphs = text.split(/(\n\n+)/);
+    let buf = '';
+    let bufBytes = 0;
+    for (const part of paragraphs) {
+        const partBytes = Buffer.byteLength(part, 'utf-8');
+        if (partBytes > maxBytes) {
+            if (buf.trim().length > 0) {
+                chunks.push(buf);
+                buf = '';
+                bufBytes = 0;
+            }
+            // Tertiary split on lines, then UTF-8 codepoint boundary
+            const lines = part.split('\n');
+            for (const line of lines) {
+                const candidate = line + '\n';
+                const candBytes = Buffer.byteLength(candidate, 'utf-8');
+                if (candBytes > maxBytes) {
+                    if (buf.trim().length > 0) {
+                        chunks.push(buf);
+                        buf = '';
+                        bufBytes = 0;
+                    }
+                    for (const slice of splitUtf8ByMaxBytes(candidate, maxBytes)) {
+                        if (slice.trim().length > 0) chunks.push(slice);
+                    }
+                } else if (bufBytes + candBytes > maxBytes) {
+                    if (buf.trim().length > 0) chunks.push(buf);
+                    buf = candidate;
+                    bufBytes = candBytes;
+                } else {
+                    buf += candidate;
+                    bufBytes += candBytes;
+                }
+            }
+            continue;
+        }
+        if (bufBytes + partBytes > maxBytes) {
+            if (buf.trim().length > 0) chunks.push(buf);
+            buf = part;
+            bufBytes = partBytes;
+        } else {
+            buf += part;
+            bufBytes += partBytes;
+        }
+    }
+    if (buf.trim().length > 0) {
+        chunks.push(buf);
+    }
+}
+
+export function chunkMarkdown(content, maxChunkBytes = MAX_CHUNK_BYTES) {
+    if (typeof content !== 'string' || content.trim().length === 0) {
+        return [];
+    }
     const lines = content.split('\n');
     const chunks = [];
     let currentChunk = '';
+    let currentBytes = 0;
 
     for (const line of lines) {
-        // If we hit a header and the current chunk is getting large, split it
+        const lineWithNl = line + '\n';
+        const lineBytes = Buffer.byteLength(lineWithNl, 'utf-8');
+        // Soft header split when chunk grows past MAX_CHUNK_CHARS
         if ((line.startsWith('## ') || line.startsWith('# ')) && currentChunk.length > MAX_CHUNK_CHARS) {
-            chunks.push(currentChunk);
+            pushBoundedText(chunks, currentChunk, maxChunkBytes);
             currentChunk = '';
+            currentBytes = 0;
         }
-        currentChunk += line + '\n';
+        // Hard byte ceiling enforcement before appending
+        if (currentBytes > 0 && currentBytes + lineBytes > maxChunkBytes) {
+            pushBoundedText(chunks, currentChunk, maxChunkBytes);
+            currentChunk = '';
+            currentBytes = 0;
+        }
+        if (lineBytes > maxChunkBytes) {
+            pushBoundedText(chunks, lineWithNl, maxChunkBytes);
+            continue;
+        }
+        currentChunk += lineWithNl;
+        currentBytes += lineBytes;
     }
-    
+
     if (currentChunk.trim().length > 0) {
-        chunks.push(currentChunk);
+        pushBoundedText(chunks, currentChunk, maxChunkBytes);
     }
     return chunks;
 }
 
-async function runSyncToPg(dirPath) {
+export async function runSyncToPg(dirPath, { spawnImpl = spawn, syncScript = SYNC_SCRIPT } = {}) {
     return new Promise((resolve, reject) => {
-        const syncScript = path.join(process.cwd(), 'scripts/sync_to_pg.js');
-        const child = spawn('node', [syncScript, dirPath], { stdio: 'inherit' });
-        child.on('close', code => {
+        const child = spawnImpl(process.execPath, [syncScript, dirPath], {
+            stdio: 'inherit',
+            env: { ...process.env, STORAGE_MODE: 'inline' }
+        });
+        child.on('error', reject);
+        child.on('close', (code, signal) => {
             if (code === 0) resolve();
-            else reject(new Error(`sync_to_pg.js exited with code ${code}`));
+            else reject(new Error(`sync_to_pg.js exited with code ${code} (signal=${signal || 'none'})`));
         });
     });
 }
 
+export async function removeCacheDirSafely(repoDir, realCacheDir) {
+    const relToCache = path.relative(realCacheDir, repoDir);
+    if (relToCache.startsWith('..') || path.isAbsolute(relToCache) || relToCache === '') {
+        throw new Error(`Invalid repository cache directory: ${repoDir}`);
+    }
+    let lst;
+    try {
+        lst = await fs.lstat(repoDir);
+    } catch (err) {
+        if (err.code === 'ENOENT') return;
+        throw err;
+    }
+    if (lst.isSymbolicLink()) {
+        throw new Error(`Symlink refused for repository cache directory: ${repoDir}`);
+    }
+    const realRepoDir = await fs.realpath(repoDir);
+    const relReal = path.relative(realCacheDir, realRepoDir);
+    if (relReal.startsWith('..') || path.isAbsolute(relReal) || relReal === '') {
+        throw new Error(`Symlink escape detected for ${repoDir}`);
+    }
+    await fs.rm(realRepoDir, { recursive: true, force: true });
+}
+
 async function main() {
     console.log('Starting external documentation sync pipeline...');
-    
+
     let configData;
     try {
         const fileContent = await fs.readFile(CONFIG_PATH, 'utf-8');
@@ -70,37 +268,31 @@ async function main() {
 
     await fs.mkdir(CACHE_DIR, { recursive: true });
     const realCacheDir = await fs.realpath(CACHE_DIR);
+    let succeeded = 0;
+    let failed = 0;
 
     for (const doc of configData) {
-        const safeDocName = path.basename(String(doc?.name || '').trim());
-        if (!safeDocName || safeDocName === '.' || safeDocName === '..' || safeDocName.includes('\0')) {
+        const rawDocName = String(doc?.name || '').trim();
+        const safeDocName = path.basename(rawDocName);
+        if (!safeDocName || safeDocName !== rawDocName || safeDocName === '.' || safeDocName === '..' || safeDocName.includes('\0')) {
             console.error(`Skipping invalid doc.name: ${doc?.name}`);
+            failed++;
             continue;
         }
         console.log(`\nFetching ${safeDocName} from ${doc.url}...`);
         try {
             const content = await fetchUrl(doc.url);
             console.log(`Fetched ${content.length} characters.`);
-            
-            const repoDir = path.resolve(realCacheDir, safeDocName);
-            const relToCache = path.relative(realCacheDir, repoDir);
-            if (relToCache.startsWith('..') || path.isAbsolute(relToCache) || relToCache === '') {
-                throw new Error(`Invalid repository cache directory: ${repoDir}`);
-            }
-            try {
-                const realRepoDir = await fs.realpath(repoDir);
-                const relReal = path.relative(realCacheDir, realRepoDir);
-                if (relReal.startsWith('..') || path.isAbsolute(relReal) || relReal === '') {
-                    throw new Error(`Symlink escape detected for ${repoDir}`);
-                }
-                await fs.rm(realRepoDir, { recursive: true, force: true });
-            } catch (err) {
-                if (err.code !== 'ENOENT') throw err;
-            }
-            await fs.mkdir(repoDir, { recursive: true });
 
             const chunks = chunkMarkdown(content);
             console.log(`Split into ${chunks.length} chunks.`);
+            if (chunks.length === 0) {
+                throw new Error(`Fetched content for ${safeDocName} produced 0 non-empty chunks; aborting sync.`);
+            }
+
+            const repoDir = path.resolve(realCacheDir, safeDocName);
+            await removeCacheDirSafely(repoDir, realCacheDir);
+            await fs.mkdir(repoDir, { recursive: true });
 
             for (let i = 0; i < chunks.length; i++) {
                 const chunkPath = path.join(repoDir, `part${i + 1}.md`);
@@ -110,15 +302,25 @@ async function main() {
             console.log(`Starting sync for ${safeDocName}...`);
             await runSyncToPg(repoDir);
             console.log(`Finished processing ${safeDocName}.`);
+            succeeded++;
         } catch (e) {
             console.error(`Failed to process ${safeDocName}:`, e.message);
+            failed++;
         }
     }
 
-    console.log('\nAll external docs synchronized successfully!');
+    if (failed > 0) {
+        console.error(`\n⚠ External docs sync finished with errors (${succeeded} succeeded, ${failed} failed).`);
+        process.exitCode = 1;
+    } else {
+        console.log(`\nAll ${succeeded} external docs synchronized successfully!`);
+    }
 }
 
-main().catch(err => {
-    console.error('Pipeline failed:', err);
-    process.exit(1);
-});
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isDirectRun) {
+    main().catch(err => {
+        console.error('Pipeline failed:', err);
+        process.exit(1);
+    });
+}

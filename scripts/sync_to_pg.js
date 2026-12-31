@@ -137,13 +137,17 @@ export async function generateInlineSummary(text, fileName, options = {}) {
                         }
                         return candidate;
                     }
-                } else {
-                    console.warn(`[Summary] Non-OK HTTP ${response.status} from ${host} for ${fileName}, falling back to default summary.`);
+                    return defaultSummary;
                 }
+                if (response.status >= 500) {
+                    console.warn(`[Summary] HTTP ${response.status} from ${host} for ${fileName}, escalating for retry/cooldown.`);
+                    throw new Error(`Ollama summary HTTP ${response.status} from ${host}`);
+                }
+                console.warn(`[Summary] Non-OK HTTP ${response.status} from ${host} for ${fileName}, falling back to default summary.`);
                 return defaultSummary;
             } catch (err) {
                 console.warn(`[Summary] Request to ${host} failed for ${fileName}: ${err.message}`);
-                return defaultSummary;
+                throw err;
             } finally {
                 clearTimeout(timeout);
             }
@@ -163,6 +167,158 @@ export async function generateInlineSummary(text, fileName, options = {}) {
     } catch (e) {
         console.error(`[Summary] Failed for ${fileName}, falling back to substring. Error: ${e.message}`);
         return defaultSummary;
+    }
+}
+
+/**
+ * Load existing non-null symbol embeddings for `(repository_id, file_path)` before replacing
+ * AST rows so ordinary re-syncs preserve verified embeddings.
+ */
+export async function loadExistingSymbolEmbeddings(client, repoId, filePath) {
+    const byHash = new Map();
+    const byIdentity = new Map();
+    const res = await client.query(
+        `SELECT blob_id, symbol_hash, symbol_name, symbol_type, start_line, embedding::text AS embedding, embed_model
+           FROM code_symbols
+          WHERE repository_id = $1
+            AND file_path = $2
+            AND embedding IS NOT NULL`,
+        [repoId, filePath]
+    );
+    for (const row of (res?.rows || [])) {
+        if (!row || !row.embedding) continue;
+        const entry = { embedding: row.embedding, embed_model: row.embed_model ?? null };
+        if (row.symbol_hash) {
+            byHash.set(`${row.blob_id}\0${row.symbol_hash}`, entry);
+        }
+        byIdentity.set(`${row.blob_id}\0${row.symbol_name}\0${row.symbol_type}\0${row.start_line}`, entry);
+    }
+    return { byHash, byIdentity };
+}
+
+export function resolvePreservedSymbolEmbedding(sha, sym, symHash, safeSymName, preservedMaps) {
+    if (!preservedMaps) return null;
+    if (symHash) {
+        const hit = preservedMaps.byHash.get(`${sha}\0${symHash}`);
+        if (hit) return hit;
+    }
+    return preservedMaps.byIdentity.get(`${sha}\0${safeSymName}\0${sym.type}\0${sym.startLine}`) || null;
+}
+
+/**
+ * Protect populated legacy repos (active_snapshot_id IS NULL, no repo_snapshots yet,
+ * and pre-existing blobs with file_path IS NOT NULL) by seeding a baseline published
+ * snapshot BEFORE the first staging snapshot is created.
+ * Brand-new empty repos stay active_snapshot_id IS NULL until their first publish succeeds.
+ */
+export async function seedLegacyBaselineSnapshotIfNeeded(poolImpl, repoId) {
+    const client = await poolImpl.connect();
+    let rollbackErr = null;
+    try {
+        await client.query('BEGIN');
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
+
+        const repoCheck = await client.query(
+            `SELECT id FROM repositories WHERE id = $1 AND active_snapshot_id IS NULL FOR UPDATE`,
+            [repoId]
+        );
+        if (!repoCheck?.rows?.length) {
+            await client.query('COMMIT');
+            return null;
+        }
+
+        const existingSnap = await client.query(
+            `SELECT 1 FROM repo_snapshots WHERE repository_id = $1 LIMIT 1`,
+            [repoId]
+        );
+        if (existingSnap?.rows?.length) {
+            await client.query('COMMIT');
+            return null;
+        }
+
+        const legacyBlob = await client.query(
+            `SELECT 1 FROM blobs WHERE repository_id = $1 AND file_path IS NOT NULL LIMIT 1`,
+            [repoId]
+        );
+        if (!legacyBlob?.rows?.length) {
+            await client.query('COMMIT');
+            return null;
+        }
+
+        const branchSnapRes = await client.query(
+            `INSERT INTO repo_snapshots (repository_id, status, root_tree_id, commit_id, published_at)
+             SELECT $1, 'published', c.tree_id, c.id, CURRENT_TIMESTAMP
+               FROM branches br
+               JOIN commits c ON c.id = br.commit_id
+              WHERE br.repository_id = $1 AND br.name = 'main'
+              LIMIT 1
+             RETURNING id`,
+            [repoId]
+        );
+        let baselineSnapshotId = branchSnapRes?.rows?.[0]?.id ?? null;
+        if (baselineSnapshotId == null) {
+            const fallbackSnapRes = await client.query(
+                `INSERT INTO repo_snapshots (repository_id, status, published_at)
+                 VALUES ($1, 'published', CURRENT_TIMESTAMP)
+                 RETURNING id`,
+                [repoId]
+            );
+            baselineSnapshotId = fallbackSnapRes?.rows?.[0]?.id;
+        }
+
+        await client.query(
+            `INSERT INTO repo_files (repository_id, file_path, file_name, blob_id, snapshot_id, last_seen_at)
+             SELECT DISTINCT ON (b.repository_id, b.file_path)
+                    b.repository_id,
+                    b.file_path,
+                    COALESCE(b.file_name, b.id),
+                    b.id,
+                    $2,
+                    COALESCE(b.last_seen_at, b.created_at, CURRENT_TIMESTAMP)
+               FROM blobs b
+              WHERE b.repository_id = $1
+                AND b.file_path IS NOT NULL
+              ORDER BY b.repository_id, b.file_path,
+                       COALESCE(b.last_seen_at, b.created_at) DESC NULLS LAST,
+                       b.id DESC
+             ON CONFLICT (repository_id, file_path) DO NOTHING`,
+            [repoId, baselineSnapshotId]
+        );
+
+        await client.query(
+            `INSERT INTO repo_trees (repository_id, tree_id, snapshot_id, last_seen_at)
+             SELECT DISTINCT t.repository_id, t.id, $2, COALESCE(t.created_at, CURRENT_TIMESTAMP)
+               FROM trees t
+              WHERE t.repository_id = $1
+             ON CONFLICT (repository_id, tree_id) DO NOTHING`,
+            [repoId, baselineSnapshotId]
+        );
+
+        await client.query(
+            `UPDATE repo_files SET snapshot_id = $2 WHERE repository_id = $1 AND snapshot_id IS NULL`,
+            [repoId, baselineSnapshotId]
+        );
+        await client.query(
+            `UPDATE repo_trees SET snapshot_id = $2 WHERE repository_id = $1 AND snapshot_id IS NULL`,
+            [repoId, baselineSnapshotId]
+        );
+        await client.query(
+            `UPDATE repositories SET active_snapshot_id = $2 WHERE id = $1`,
+            [repoId, baselineSnapshotId]
+        );
+
+        await client.query('COMMIT');
+        return baselineSnapshotId;
+    } catch (err) {
+        try {
+            await client.query('ROLLBACK');
+        } catch (rbErr) {
+            rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+            console.error(`[sync_to_pg] Legacy baseline snapshot rollback failed for repo ${repoId}: ${rollbackErr.message}`);
+        }
+        throw err;
+    } finally {
+        client.release(rollbackErr || undefined);
     }
 }
 
@@ -225,15 +381,17 @@ export async function populateSymbolsAndEdges(sha, repoId, buffer, relativePath,
     }
 
     const client = await activePool.connect();
+    let rollbackErr = null;
     try {
         await client.query('BEGIN');
         const { symbols, imports } = preExtracted || extractFn(text, relativePath);
         const symbolSpine = buildSymbolSpine(symbols);
+        const preservedMaps = await loadExistingSymbolEmbeddings(client, repoId, relativePath);
         // Always purge stale symbols & edges scoped strictly to (repository_id, file_path)
         // so identical-content sibling files sharing a SHA never wipe each other.
         await client.query(`DELETE FROM code_symbols WHERE repository_id = $1 AND file_path = $2`, [repoId, relativePath]);
         await client.query(`DELETE FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2`, [repoId, relativePath]);
-        await client.query('UPDATE blobs SET symbol_spine = $2 WHERE id = $1', [sha, symbolSpine || null]);
+        await client.query(`UPDATE blobs SET symbol_spine = COALESCE(NULLIF($2, ''), symbol_spine) WHERE id = $1`, [sha, symbolSpine || null]);
 
         if (symbols && symbols.length > 0) {
             const usePointerTokens = process.env.SYMBOL_STORAGE_MODE !== 'full';
@@ -244,18 +402,40 @@ export async function populateSymbolsAndEdges(sha, repoId, buffer, relativePath,
                 const params = [];
                 let pIdx = 1;
 
-                if (shouldEmbedSymbols) {
-                    const symbolVectors = precomputedVectors[batchIdx++] || [];
+                const symbolVectors = shouldEmbedSymbols ? (precomputedVectors[batchIdx++] || []) : [];
+                let hasAnyEmbedding = shouldEmbedSymbols;
+                const rowEmbeddings = [];
+                if (!hasAnyEmbedding) {
+                    for (let sIdx = 0; sIdx < batch.length; sIdx++) {
+                        const sym = batch[sIdx];
+                        const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
+                        const safeSymName = String(sym.name || '').slice(0, 255);
+                        const preserved = resolvePreservedSymbolEmbedding(sha, sym, symHash, safeSymName, preservedMaps);
+                        rowEmbeddings.push(preserved);
+                        if (preserved?.embedding) hasAnyEmbedding = true;
+                    }
+                }
+
+                if (hasAnyEmbedding) {
                     for (let sIdx = 0; sIdx < batch.length; sIdx++) {
                         const sym = batch[sIdx];
                         const storedContent = usePointerTokens
                             ? `[POINTER_TOKENS]\n${extractCompactSymbolTokens(sym.content, sym.signature)}`
                             : sym.content;
                         const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
-                        const vec = symbolVectors?.[sIdx];
-                        const vecStr = Array.isArray(vec) && vec.length > 0 ? `[${vec.join(',')}]` : null;
-                        const symEmbedModel = vecStr ? activeModel : null;
                         const safeSymName = String(sym.name || '').slice(0, 255);
+                        const vec = shouldEmbedSymbols ? symbolVectors?.[sIdx] : null;
+                        let vecStr = Array.isArray(vec) && vec.length > 0 ? `[${vec.join(',')}]` : null;
+                        let symEmbedModel = vecStr ? activeModel : null;
+                        if (!vecStr) {
+                            const preserved = shouldEmbedSymbols
+                                ? resolvePreservedSymbolEmbedding(sha, sym, symHash, safeSymName, preservedMaps)
+                                : rowEmbeddings[sIdx];
+                            if (preserved?.embedding) {
+                                vecStr = preserved.embedding;
+                                symEmbedModel = preserved.embed_model;
+                            }
+                        }
                         values.push(`($${pIdx}, $${pIdx+1}, $${pIdx+2}, $${pIdx+3}, $${pIdx+4}, $${pIdx+5}, $${pIdx+6}, $${pIdx+7}, $${pIdx+8}, $${pIdx+9}, $${pIdx+10}::vector, $${pIdx+11})`);
                         params.push(sha, repoId, relativePath, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, storedContent, symHash, vecStr, symEmbedModel);
                         pIdx += 12;
@@ -325,13 +505,14 @@ export async function populateSymbolsAndEdges(sha, repoId, buffer, relativePath,
     } catch (err) {
         try {
             await client.query('ROLLBACK');
-        } catch (rollbackErr) {
+        } catch (rbErr) {
+            rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
             console.error(`[Symbols] Rollback failed for ${relativePath}: ${rollbackErr.message}`);
         }
         console.error(`[Symbols] Failed extracting symbols for ${relativePath}: ${err.message}`);
         throw err;
     } finally {
-        client.release();
+        client.release(rollbackErr || undefined);
     }
 }
 
@@ -348,6 +529,8 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
     const activeModel = canonicalizeEmbedModel(options.embedModel || getActiveEmbedModel());
     const resolvedRepoName = repoName || path.basename(path.resolve(String(rootDir || '')));
     
+    const useInlineStorage = (options.storageMode || process.env.STORAGE_MODE) === 'inline';
+    const storageMode = useInlineStorage ? 'inline' : 'pointer';
     // Helper: renew staging lease conditionally; throws if expired/aborted
     const activePool = options.poolImpl || pool;
     let existing;
@@ -369,7 +552,7 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
                  VALUES ($1, 'blob', $2) ON CONFLICT DO NOTHING`,
                 [options.snapshotId, sha]
             );
-            existing = await pinClient.query(`SELECT id, embedding, embed_model, symbol_spine, summary FROM blobs WHERE id = $1`, [sha]);
+            existing = await pinClient.query(`SELECT id, embedding, embed_model, symbol_spine, summary, (content IS NULL) AS content_is_null FROM blobs WHERE id = $1`, [sha]);
             await pinClient.query('COMMIT');
         } catch (pinErr) {
             try {
@@ -380,26 +563,62 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
             }
             throw pinErr;
         } finally {
-            pinClient.release(rollbackErr);
+            pinClient.release(rollbackErr || undefined);
         }
     } else {
-        existing = await queryFn(`SELECT id, embedding, embed_model, symbol_spine, summary FROM blobs WHERE id = $1`, [sha]);
+        existing = await queryFn(`SELECT id, embedding, embed_model, symbol_spine, summary, (content IS NULL) AS content_is_null FROM blobs WHERE id = $1`, [sha]);
     }
     let existingSummary = null;
     if (existing.rows.length > 0) {
         const existingRow = existing.rows[0];
         existingSummary = existingRow.summary || null;
-        await queryFn(
-            `UPDATE blobs SET last_seen_at = CURRENT_TIMESTAMP, file_name = COALESCE(file_name, $2), file_path = COALESCE(file_path, $3) WHERE id = $1`,
-            [sha, fileName, relativePath]
-        );
+        if (useInlineStorage && existingRow.content_is_null === true) {
+            await queryFn(
+                `UPDATE blobs SET content = $2, size = COALESCE(size, $3), storage_mode = 'inline', last_seen_at = CURRENT_TIMESTAMP, file_name = COALESCE(file_name, $4), file_path = COALESCE(file_path, $5) WHERE id = $1 AND content IS NULL`,
+                [sha, buffer, buffer.length, fileName, relativePath]
+            );
+        } else {
+            await queryFn(
+                `UPDATE blobs SET last_seen_at = CURRENT_TIMESTAMP, file_name = COALESCE(file_name, $2), file_path = COALESCE(file_path, $3) WHERE id = $1`,
+                [sha, fileName, relativePath]
+            );
+        }
 
-        const hasSubstantiveText = isEmbeddable(ext) && buffer.length > 0 && buffer.toString('utf-8').trim().length > 0;
+        const isEmptyText = isEmbeddable(ext) && buffer.toString('utf-8').trim().length === 0;
+        const hasSubstantiveText = isEmbeddable(ext) && buffer.length > 0 && !isEmptyText;
         const staleModelReembed = process.env.REEMBED_STALE_MODEL === 'true' && existingRow.embed_model !== activeModel;
         const shouldReembed = hasSubstantiveText && (existingRow.embedding === null || staleModelReembed);
 
         if (!shouldReembed) {
-            if (hasSubstantiveText) {
+            if (isEmptyText) {
+                if (options.stageOnly === true && Array.isArray(options.stagedAst)) {
+                    options.stagedAst.push({
+                        sha,
+                        repoId,
+                        relativePath,
+                        symbolSpine: '',
+                        symbols: [],
+                        imports: [],
+                        precomputedVectors: [],
+                        shouldEmbedSymbols: false,
+                        activeModel: null,
+                        usePointerTokens: process.env.SYMBOL_STORAGE_MODE !== 'full',
+                        repoName: resolvedRepoName,
+                        summary: existingSummary || '',
+                        hydraClient: options.hydraClient || null
+                    });
+                } else {
+                    await populateSymbolsAndEdges(sha, repoId, buffer, relativePath, ext, {
+                        progress,
+                        poolImpl: options.poolImpl,
+                        extractFn: () => ({ symbols: [], imports: [] }),
+                        embedSymbols: false,
+                        repoName: resolvedRepoName,
+                        summary: existingSummary || '',
+                        hydraClient: options.hydraClient
+                    });
+                }
+            } else if (hasSubstantiveText) {
                 // In stageOnly mode, always stage HEAD AST so concurrent publishes cannot invalidate skip decisions
                 let shouldPopulate = options.stageOnly === true;
                 if (!shouldPopulate) {
@@ -464,20 +683,34 @@ export async function insertBlob(repoId, buffer, filePath, rootDir, progress = c
         }
     }
 
-    // Pointer-based storage: summary + file_path + embed_model, no full content
+    // Pointer-based storage by default; honor STORAGE_MODE=inline (e.g., external docs)
     // Preserve existing verified summaries on re-embed / conflict
     // (Staging pin was already recorded under krusch_git_gc lock at the start of insertBlob.)
     if (embeddingStr) {
-        await queryFn(
-            `INSERT INTO blobs (id, repository_id, size, embedding, embed_model, file_name, file_path, summary, storage_mode) VALUES ($1, $2, $3, $4::vector, $5, $6, $7, $8, 'pointer') ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding, embed_model = EXCLUDED.embed_model, file_name = COALESCE(blobs.file_name, EXCLUDED.file_name), file_path = COALESCE(blobs.file_path, EXCLUDED.file_path), summary = COALESCE(blobs.summary, EXCLUDED.summary), last_seen_at = CURRENT_TIMESTAMP`,
-            [sha, repoId, buffer.length, embeddingStr, activeModel, fileName, relativePath, summary]
-        );
+        if (useInlineStorage) {
+            await queryFn(
+                `INSERT INTO blobs (id, repository_id, content, size, embedding, embed_model, file_name, file_path, summary, storage_mode) VALUES ($1, $2, $3, $4, $5::vector, $6, $7, $8, $9, 'inline') ON CONFLICT (id) DO UPDATE SET content = COALESCE(blobs.content, EXCLUDED.content), storage_mode = CASE WHEN blobs.content IS NULL THEN 'inline' ELSE blobs.storage_mode END, embedding = EXCLUDED.embedding, embed_model = EXCLUDED.embed_model, file_name = COALESCE(blobs.file_name, EXCLUDED.file_name), file_path = COALESCE(blobs.file_path, EXCLUDED.file_path), summary = COALESCE(blobs.summary, EXCLUDED.summary), last_seen_at = CURRENT_TIMESTAMP`,
+                [sha, repoId, buffer, buffer.length, embeddingStr, activeModel, fileName, relativePath, summary]
+            );
+        } else {
+            await queryFn(
+                `INSERT INTO blobs (id, repository_id, size, embedding, embed_model, file_name, file_path, summary, storage_mode) VALUES ($1, $2, $3, $4::vector, $5, $6, $7, $8, 'pointer') ON CONFLICT (id) DO UPDATE SET embedding = EXCLUDED.embedding, embed_model = EXCLUDED.embed_model, file_name = COALESCE(blobs.file_name, EXCLUDED.file_name), file_path = COALESCE(blobs.file_path, EXCLUDED.file_path), summary = COALESCE(blobs.summary, EXCLUDED.summary), last_seen_at = CURRENT_TIMESTAMP`,
+                [sha, repoId, buffer.length, embeddingStr, activeModel, fileName, relativePath, summary]
+            );
+        }
         progress.embedded++;
     } else {
-        await queryFn(
-            `INSERT INTO blobs (id, repository_id, size, file_name, file_path, summary, storage_mode) VALUES ($1, $2, $3, $4, $5, $6, 'pointer') ON CONFLICT (id) DO UPDATE SET file_name = COALESCE(blobs.file_name, EXCLUDED.file_name), file_path = COALESCE(blobs.file_path, EXCLUDED.file_path), summary = COALESCE(blobs.summary, EXCLUDED.summary), last_seen_at = CURRENT_TIMESTAMP`,
-            [sha, repoId, buffer.length, fileName, relativePath, summary]
-        );
+        if (useInlineStorage) {
+            await queryFn(
+                `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, summary, storage_mode) VALUES ($1, $2, $3, $4, $5, $6, $7, 'inline') ON CONFLICT (id) DO UPDATE SET content = COALESCE(blobs.content, EXCLUDED.content), storage_mode = CASE WHEN blobs.content IS NULL THEN 'inline' ELSE blobs.storage_mode END, file_name = COALESCE(blobs.file_name, EXCLUDED.file_name), file_path = COALESCE(blobs.file_path, EXCLUDED.file_path), summary = COALESCE(blobs.summary, EXCLUDED.summary), last_seen_at = CURRENT_TIMESTAMP`,
+                [sha, repoId, buffer, buffer.length, fileName, relativePath, summary]
+            );
+        } else {
+            await queryFn(
+                `INSERT INTO blobs (id, repository_id, size, file_name, file_path, summary, storage_mode) VALUES ($1, $2, $3, $4, $5, $6, 'pointer') ON CONFLICT (id) DO UPDATE SET file_name = COALESCE(blobs.file_name, EXCLUDED.file_name), file_path = COALESCE(blobs.file_path, EXCLUDED.file_path), summary = COALESCE(blobs.summary, EXCLUDED.summary), last_seen_at = CURRENT_TIMESTAMP`,
+                [sha, repoId, buffer.length, fileName, relativePath, summary]
+            );
+        }
     }
 
     // Populate code symbols, dependency edges & blobs.symbol_spine
@@ -738,6 +971,10 @@ export async function snapshotDirectory(targetDir, options = {}) {
     );
     const repoId = repoRes.rows[0].id;
 
+    // Protect populated legacy repos by seeding a baseline published snapshot BEFORE
+    // inserting the first staging snapshot (brand-new repos stay unmanaged on failure).
+    await seedLegacyBaselineSnapshotIfNeeded(poolImpl, repoId);
+
     // Create staging snapshot row (no active_snapshot_id / repo_files changes yet)
     const snapRes = await queryFn(
         `INSERT INTO repo_snapshots (repository_id, status, lease_expires_at)
@@ -777,6 +1014,7 @@ export async function snapshotDirectory(targetDir, options = {}) {
         const client = await poolImpl.connect();
         let rootCommitSha = null;
         let deletedCount = 0;
+        let publishRollbackErr = null;
         try {
             await client.query('BEGIN');
             await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
@@ -865,9 +1103,10 @@ export async function snapshotDirectory(targetDir, options = {}) {
             // Apply staged symbols & edges atomically inside publish tx
             const AST_BATCH = 50;
             for (const entry of collector.stagedAst) {
+                const preservedMaps = await loadExistingSymbolEmbeddings(client, entry.repoId, entry.relativePath);
                 await client.query(`DELETE FROM code_symbols WHERE repository_id = $1 AND file_path = $2`, [entry.repoId, entry.relativePath]);
                 await client.query(`DELETE FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2`, [entry.repoId, entry.relativePath]);
-                await client.query(`UPDATE blobs SET symbol_spine = $2 WHERE id = $1`, [entry.sha, entry.symbolSpine || null]);
+                await client.query(`UPDATE blobs SET symbol_spine = COALESCE(NULLIF($2, ''), symbol_spine) WHERE id = $1`, [entry.sha, entry.symbolSpine || null]);
 
                 if (entry.symbols && entry.symbols.length > 0) {
                     let batchIdx = 0;
@@ -876,18 +1115,39 @@ export async function snapshotDirectory(targetDir, options = {}) {
                         const values = [];
                         const params = [];
                         let pIdx = 1;
-                        if (entry.shouldEmbedSymbols) {
-                            const symbolVectors = entry.precomputedVectors[batchIdx++] || [];
+                        const symbolVectors = entry.shouldEmbedSymbols ? (entry.precomputedVectors[batchIdx++] || []) : [];
+                        let hasAnyEmbedding = entry.shouldEmbedSymbols;
+                        const rowEmbeddings = [];
+                        if (!hasAnyEmbedding) {
+                            for (let sIdx = 0; sIdx < batch.length; sIdx++) {
+                                const sym = batch[sIdx];
+                                const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
+                                const safeSymName = truncateSymbolName(sym.name);
+                                const preserved = resolvePreservedSymbolEmbedding(entry.sha, sym, symHash, safeSymName, preservedMaps);
+                                rowEmbeddings.push(preserved);
+                                if (preserved?.embedding) hasAnyEmbedding = true;
+                            }
+                        }
+                        if (hasAnyEmbedding) {
                             for (let sIdx = 0; sIdx < batch.length; sIdx++) {
                                 const sym = batch[sIdx];
                                 const storedContent = entry.usePointerTokens
                                     ? `[POINTER_TOKENS]\n${extractCompactSymbolTokens(sym.content, sym.signature)}`
                                     : sym.content;
                                 const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
-                                const vec = symbolVectors?.[sIdx];
-                                const vecStr = Array.isArray(vec) && vec.length > 0 ? `[${vec.join(',')}]` : null;
-                                const symEmbedModel = vecStr ? entry.activeModel : null;
                                 const safeSymName = truncateSymbolName(sym.name);
+                                const vec = entry.shouldEmbedSymbols ? symbolVectors?.[sIdx] : null;
+                                let vecStr = Array.isArray(vec) && vec.length > 0 ? `[${vec.join(',')}]` : null;
+                                let symEmbedModel = vecStr ? entry.activeModel : null;
+                                if (!vecStr) {
+                                    const preserved = entry.shouldEmbedSymbols
+                                        ? resolvePreservedSymbolEmbedding(entry.sha, sym, symHash, safeSymName, preservedMaps)
+                                        : rowEmbeddings[sIdx];
+                                    if (preserved?.embedding) {
+                                        vecStr = preserved.embedding;
+                                        symEmbedModel = preserved.embed_model;
+                                    }
+                                }
                                 values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9}, $${pIdx + 10}::vector, $${pIdx + 11})`);
                                 params.push(entry.sha, entry.repoId, entry.relativePath, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, storedContent, symHash, vecStr, symEmbedModel);
                                 pIdx += 12;
@@ -954,8 +1214,12 @@ export async function snapshotDirectory(targetDir, options = {}) {
                 }
                 if (!unchanged) {
                     const commitMessage = `Automated snapshot at ${new Date().toISOString()}`;
-                    const commitContent = `tree ${rootTreeSha}\nmessage ${commitMessage}`;
-                    commitSha = crypto.createHash('sha1').update(`commit ${commitContent.length}\0${commitContent}`).digest('hex');
+                    const commitLines = [`tree ${rootTreeSha}`];
+                    if (parentId) commitLines.push(`parent ${parentId}`);
+                    commitLines.push(`repository ${repoId}`);
+                    commitLines.push(`message ${commitMessage}`);
+                    const commitContent = commitLines.join('\n');
+                    commitSha = crypto.createHash('sha1').update(`commit ${Buffer.byteLength(commitContent, 'utf8')}\0${commitContent}`).digest('hex');
                     await client.query(
                         `INSERT INTO commits (id, repository_id, tree_id, parent_id, message, author)
                          VALUES ($1, $2, $3, $4, $5, $6)
@@ -1003,11 +1267,12 @@ export async function snapshotDirectory(targetDir, options = {}) {
             try {
                 await client.query('ROLLBACK');
             } catch (rbErr) {
-                console.error(`[sync_to_pg] Publish rollback failed for ${repoName}: ${rbErr.message}`);
+                publishRollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+                console.error(`[sync_to_pg] Publish rollback failed for ${repoName}: ${publishRollbackErr.message}`);
             }
             throw txErr;
         } finally {
-            client.release();
+            client.release(publishRollbackErr || undefined);
         }
 
         // Run post-commit progress accounting and HydraDB sync AFTER releasing the DB client

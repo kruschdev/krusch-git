@@ -207,6 +207,7 @@ export async function migrateEligibleBlobs({
 
     if (doApply && verified.length > 0) {
         const client = await connectFn();
+        let rollbackErr = null;
         try {
             await client.query('BEGIN');
             for (let i = 0; i < verified.length; i += batchSize) {
@@ -258,11 +259,12 @@ export async function migrateEligibleBlobs({
             try {
                 await client.query('ROLLBACK');
             } catch (rbErr) {
-                console.error('[migrate_to_pointer] Rollback failed:', rbErr.message);
+                rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+                console.error('[migrate_to_pointer] Rollback failed:', rollbackErr.message);
             }
             throw err;
         } finally {
-            client.release();
+            client.release(rollbackErr || undefined);
         }
     }
 

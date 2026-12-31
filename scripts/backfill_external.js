@@ -13,7 +13,7 @@
  */
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { getChunkedCentroidEmbedding, getActiveEmbedModel, ollamaQueue } from '../lib/embedding.js';
+import { getChunkedCentroidEmbedding, getActiveEmbedModel, formatChunkHeader, PRIORITY, ollamaQueue } from '../lib/embedding.js';
 import { isSensitiveRepoPath } from '../server/git-engine.js';
 import { pool } from '../db/pool.js';
 
@@ -45,50 +45,141 @@ function isLikelyBinary(content) {
     return false;
 }
 
+export function parseMaxSize(raw, fallback = 100000) {
+    if (raw === undefined || raw === null) return fallback;
+    const str = String(raw).trim();
+    if (!/^\d+$/.test(str)) {
+        throw new Error(`Invalid --max-size value "${str}": expected a positive safe integer.`);
+    }
+    const n = Number(str);
+    if (!Number.isSafeInteger(n) || n <= 0) {
+        throw new Error(`Invalid --max-size value "${str}": expected a positive safe integer.`);
+    }
+    return n;
+}
+
+export async function detectRepoFilesTable(queryFn = (sql, params) => pool.query(sql, params)) {
+    try {
+        const regRes = await queryFn(`SELECT to_regclass('public.repo_files') AS tbl`);
+        return Boolean(regRes?.rows?.[0]?.tbl);
+    } catch (err) {
+        console.error(`[ExternalBackfill] Failed probing public.repo_files: ${err.message}`);
+        throw err;
+    }
+}
+
+export function buildExternalBackfillQuery({
+    projectFilter = null,
+    allExternal = false,
+    maxSize = 100000,
+    useRepoFiles = false
+} = {}) {
+    const params = [maxSize];
+    let repoClause = '';
+    if (projectFilter) {
+        params.push(projectFilter);
+        repoClause = ` AND r.name = $${params.length}`;
+    } else if (allExternal) {
+        params.push([...EXTERNAL_REPOS]);
+        repoClause = ` AND r.name = ANY($${params.length})`;
+    }
+
+    if (useRepoFiles) {
+        const queryText = `
+            WITH candidates AS (
+                SELECT rf.blob_id AS id, b.content, b.size, rf.file_name, rf.file_path, r.name AS repo_name
+                FROM repo_files rf
+                JOIN blobs b ON b.id = rf.blob_id
+                JOIN repositories r ON r.id = rf.repository_id
+                WHERE r.active_snapshot_id IS NOT NULL
+                  AND rf.snapshot_id = r.active_snapshot_id
+                  AND b.embedding IS NULL
+                  AND b.content IS NOT NULL
+                  AND b.size < $1
+                  AND b.size > 20${repoClause}
+                UNION ALL
+                SELECT b.id, b.content, b.size, b.file_name, b.file_path, r.name AS repo_name
+                FROM blobs b
+                JOIN repositories r ON r.id = b.repository_id
+                WHERE r.active_snapshot_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                  AND b.embedding IS NULL
+                  AND b.content IS NOT NULL
+                  AND b.size < $1
+                  AND b.size > 20${repoClause}
+            )
+            SELECT id, content, size, file_name, file_path, repo_name
+            FROM candidates
+            ORDER BY size ASC`;
+        return { queryText, params };
+    }
+
+    const queryText = `
+        SELECT b.id, b.content, b.size, b.file_name, b.file_path, r.name as repo_name
+        FROM blobs b
+        JOIN repositories r ON b.repository_id = r.id
+        WHERE b.embedding IS NULL
+          AND b.content IS NOT NULL
+          AND b.size < $1
+          AND b.size > 20${repoClause}
+        ORDER BY b.size ASC`;
+    return { queryText, params };
+}
+
+function dedupeByBlobId(rows = []) {
+    const seen = new Set();
+    const out = [];
+    for (const row of rows) {
+        if (!row || row.id == null) continue;
+        const key = String(row.id);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(row);
+    }
+    return out;
+}
+
 async function main() {
     const args = process.argv.slice(2);
     const projectFlag = args.find(a => a.startsWith('--project='));
-    const projectFilter = projectFlag ? projectFlag.split('=')[1] : null;
+    const projectFilter = projectFlag ? projectFlag.slice('--project='.length).trim() : null;
     const allExternal = args.includes('--all-external');
-    const maxSize = parseInt(args.find(a => a.startsWith('--max-size='))?.split('=')[1] || '100000'); // 100KB default
+    const maxSizeFlag = args.find(a => a.startsWith('--max-size='));
+    let maxSize;
+    try {
+        maxSize = parseMaxSize(maxSizeFlag ? maxSizeFlag.slice('--max-size='.length) : undefined, 100000);
+    } catch (err) {
+        console.error(`❌ ${err.message}`);
+        await pool.end();
+        process.exit(1);
+    }
 
     console.log('PG-Git External Repo Backfill');
     console.log('=============================');
-    
+
     if (!projectFilter && !allExternal) {
-        console.log('Usage: --project=NAME or --all-external');
+        console.log('Usage: --project=NAME or --all-external [--max-size=N]');
         console.log('Available:', [...EXTERNAL_REPOS].join(', '));
         await pool.end();
         return;
     }
 
-    let queryText = `
-        SELECT b.id, b.content, b.size, b.file_name, b.file_path, r.name as repo_name
-        FROM blobs b
-        JOIN repositories r ON b.repository_id = r.id
-        WHERE b.embedding IS NULL 
-          AND b.content IS NOT NULL 
-          AND b.size < $1
-          AND b.size > 20
-    `;
-    const params = [maxSize];
+    if (projectFilter) console.log(`Filter: project=${projectFilter}`);
+    else if (allExternal) console.log('Filter: all external repos');
 
-    if (projectFilter) {
-        queryText += ` AND r.name = $2`;
-        params.push(projectFilter);
-        console.log(`Filter: project=${projectFilter}`);
-    } else if (allExternal) {
-        queryText += ` AND r.name = ANY($2)`;
-        params.push([...EXTERNAL_REPOS]);
-        console.log('Filter: all external repos');
-    }
-
-    queryText += ` ORDER BY b.size ASC`;
+    const useRepoFiles = await detectRepoFilesTable((sql, p) => pool.query(sql, p));
+    const { queryText, params } = buildExternalBackfillQuery({
+        projectFilter,
+        allExternal,
+        maxSize,
+        useRepoFiles
+    });
 
     const missing = await pool.query(queryText, params);
-    console.log(`Found ${missing.rows.length} blobs to process.\n`);
+    const rows = dedupeByBlobId(missing.rows);
+    console.log(`Found ${rows.length} unique blobs (${missing.rows.length} candidate rows) to process.\n`);
 
-    if (missing.rows.length === 0) {
+    if (rows.length === 0) {
         console.log('Nothing to backfill!');
         await pool.end();
         return;
@@ -102,13 +193,13 @@ async function main() {
     const logInterval = setInterval(() => {
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
         const rate = processed > 0 ? (processed / (Date.now() - startTime) * 1000).toFixed(1) : '0';
-        const pct = ((processed + skipped + failed) / missing.rows.length * 100).toFixed(1);
+        const pct = ((processed + skipped + failed) / rows.length * 100).toFixed(1);
         console.log(`[${elapsed}s] Embedded: ${processed} | Skipped: ${skipped} | Failed: ${failed} | Progress: ${pct}% | Rate: ${rate}/s`);
     }, 15_000);
     logInterval.unref?.();
 
     try {
-        for (const row of missing.rows) {
+        for (const row of rows) {
             if (isSensitiveRepoPath(row.file_path) || isSensitiveRepoPath(row.file_name)) {
                 skipped++;
                 continue;
@@ -135,17 +226,22 @@ async function main() {
                 }
             }
 
-            // Use chunked centroid for quality
+            // Use chunked centroid with context header grounding
             const text = content.substring(0, 20000); // Cap at 20KB to prevent context explosion
-            const vector = await getChunkedCentroidEmbedding(text);
+            const contextHeader = formatChunkHeader(row.repo_name, row.file_path);
+            const vector = await getChunkedCentroidEmbedding(text, PRIORITY.LOW, { contextHeader });
 
             if (vector) {
                 const embeddingStr = `[${vector.join(',')}]`;
-                await pool.query(
-                    'UPDATE blobs SET embedding = $1::vector, embed_model = $2 WHERE id = $3',
+                const updRes = await pool.query(
+                    'UPDATE blobs SET embedding = $1::vector, embed_model = $2 WHERE id = $3 AND embedding IS NULL',
                     [embeddingStr, activeModel, row.id]
                 );
-                processed++;
+                if ((updRes?.rowCount ?? updRes?.rows?.length ?? 0) > 0) {
+                    processed++;
+                } else {
+                    skipped++;
+                }
             } else {
                 failed++;
                 if (failed <= 5) console.warn(`Failed: ${row.file_path || row.file_name || row.id} (${row.repo_name}, ${row.size}B)`);

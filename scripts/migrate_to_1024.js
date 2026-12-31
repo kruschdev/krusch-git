@@ -62,7 +62,11 @@ export async function migrateVectorColumn({ client, force = false } = {}) {
         try {
             await client.query('ROLLBACK');
         } catch (rbErr) {
-            console.error('[migrate_to_1024] Rollback failed:', rbErr.message);
+            const rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+            if (err && typeof err === 'object') {
+                err.rollbackError = rollbackErr;
+            }
+            console.error('[migrate_to_1024] Rollback failed:', rollbackErr.message);
         }
         throw err;
     }
@@ -72,6 +76,7 @@ async function migrate(cliArgs = process.argv.slice(2)) {
     const force = cliArgs.includes('--force');
     console.log('Connecting to database...');
     let client = null;
+    let rollbackErr = null;
     try {
         client = await pool.connect();
         const result = await migrateVectorColumn({ client, force });
@@ -81,11 +86,14 @@ async function migrate(cliArgs = process.argv.slice(2)) {
             console.log(`✅ Migrated blobs.embedding (${result.previousType || 'absent'} -> vector(1024)).`);
         }
     } catch (err) {
+        if (err && typeof err === 'object' && err.rollbackError) {
+            rollbackErr = err.rollbackError;
+        }
         console.error('❌ Migration failed:', err.message);
         process.exitCode = 1;
     } finally {
         if (client) {
-            client.release();
+            client.release(rollbackErr || undefined);
         }
         await pool.end();
     }

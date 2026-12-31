@@ -1,14 +1,21 @@
 #!/usr/bin/env node
 
-import { execFile } from 'child_process';
+import { execFile, spawn } from 'child_process';
+import fs from 'fs/promises';
 import util from 'util';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { query, pool } from '../db/pool.js';
 import { getEmbedding, getActiveEmbedModel, isEmbeddable, MAX_EMBED_CHARS } from '../lib/embedding.js';
 import { computeSymbolHash } from '../lib/ast-chunker.js';
-import { extractHybridSymbolsAndImports } from '../lib/treesitter-chunker.js';
+import { initKruschGitTreeSitter, extractHybridSymbolsAndImports } from '../lib/treesitter-chunker.js';
 import { isSensitiveRepoPath } from '../server/git-engine.js';
+import {
+    buildSymbolSpine,
+    seedLegacyBaselineSnapshotIfNeeded,
+    loadExistingSymbolEmbeddings,
+    resolvePreservedSymbolEmbedding
+} from './sync_to_pg.js';
 
 const execFilePromise = util.promisify(execFile);
 const HEX_SHA_RE = /^[0-9a-f]{40}$/i;
@@ -19,25 +26,113 @@ function assertValidSha(sha, label = 'Git object SHA') {
     }
 }
 
-async function isGitRepo(targetDir) {
+export async function resolveGitRepoToplevel(targetDir, { execFileImpl = execFilePromise, realpathImpl = fs.realpath } = {}) {
+    let stdout;
     try {
-        await execFilePromise('git', ['rev-parse', '--is-inside-work-tree'], { cwd: targetDir });
-        return true;
+        const res = await execFileImpl('git', ['rev-parse', '--show-toplevel'], { cwd: targetDir });
+        stdout = res.stdout;
     } catch {
-        return false;
+        throw new Error(`Directory is not a valid git repository: ${targetDir}`);
     }
+    const toplevel = String(stdout || '').trim();
+    if (!toplevel) {
+        throw new Error(`Unable to determine git repository toplevel for: ${targetDir}`);
+    }
+    const realTarget = await realpathImpl(targetDir);
+    const realTopLevel = await realpathImpl(toplevel);
+    if (realTarget !== realTopLevel) {
+        throw new Error(`Refusing subdirectory import: ${realTarget} is not git repository root (${realTopLevel}). Pass the repository root.`);
+    }
+    return realTopLevel;
+}
+
+export async function streamGitLogCommits(repoRoot, { spawnImpl = spawn } = {}) {
+    const args = ['log', '--topo-order', '--reverse', '--format=%H%x00%P%x00%an%x00%s%x1e'];
+    return new Promise((resolve, reject) => {
+        const child = spawnImpl('git', args, {
+            cwd: repoRoot,
+            stdio: ['ignore', 'pipe', 'pipe']
+        });
+        const commits = [];
+        let stderrText = '';
+
+        const parseRecord = (rawBuf) => {
+            const cleaned = rawBuf.toString('utf8').replace(/^[\r\n]+|[\r\n]+$/g, '');
+            if (!cleaned) return;
+            const parts = cleaned.split('\0');
+            if (parts.length < 4) {
+                throw new Error(`Malformed git log record: expected 4 NUL-separated fields, got ${parts.length}`);
+            }
+            const hash = parts[0];
+            assertValidSha(hash, 'commit SHA');
+            const parentHash = parts[1] ? parts[1].trim().split(' ')[0] : null;
+            if (parentHash) assertValidSha(parentHash, 'parent commit SHA');
+            const author = parts[2] || 'Unknown';
+            const message = parts.slice(3).join('\0') || 'No message';
+            commits.push({ hash, parentHash, author, message });
+        };
+
+        let remainder = Buffer.alloc(0);
+        let settled = false;
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+        };
+
+        child.on('error', fail);
+        child.stdout.on('data', (chunk) => {
+            try {
+                const buf = remainder.length > 0 ? Buffer.concat([remainder, chunk]) : chunk;
+                let start = 0;
+                while (start < buf.length) {
+                    const rsIdx = buf.indexOf(0x1e, start);
+                    if (rsIdx === -1) break;
+                    parseRecord(buf.subarray(start, rsIdx));
+                    start = rsIdx + 1;
+                }
+                remainder = start < buf.length ? Buffer.from(buf.subarray(start)) : Buffer.alloc(0);
+            } catch (parseErr) {
+                child.kill('SIGTERM');
+                fail(parseErr);
+            }
+        });
+        child.stderr.on('data', (chunk) => {
+            stderrText += chunk.toString('utf8');
+        });
+        child.on('close', (code, signal) => {
+            if (settled) return;
+            if (code !== 0) {
+                return fail(new Error(`git log failed (code=${code}, signal=${signal || 'none'}): ${stderrText.trim()}`));
+            }
+            try {
+                if (remainder.length > 0) {
+                    parseRecord(remainder);
+                }
+                settled = true;
+                resolve(commits);
+            } catch (parseErr) {
+                fail(parseErr);
+            }
+        });
+    });
 }
 
 function truncateSymbolName(name) {
     return Array.from(String(name || '')).slice(0, 255).join('');
 }
 
-export async function populateSymbolsAndEdges(blobHash, repoId, name, parsedSymbols, parsedImports) {
-    const client = await pool.connect();
+export async function populateSymbolsAndEdges(blobHash, repoId, name, parsedSymbols, parsedImports, options = {}) {
+    const activePool = options.poolImpl || pool;
+    const client = await activePool.connect();
+    let rollbackErr = null;
     try {
         await client.query('BEGIN');
+        const symbolSpine = buildSymbolSpine(parsedSymbols);
+        const preservedMaps = await loadExistingSymbolEmbeddings(client, repoId, name);
         await client.query(`DELETE FROM code_symbols WHERE repository_id = $1 AND file_path = $2`, [repoId, name]);
         await client.query(`DELETE FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2`, [repoId, name]);
+        await client.query(`UPDATE blobs SET symbol_spine = COALESCE(NULLIF($2, ''), symbol_spine) WHERE id = $1`, [blobHash, symbolSpine || null]);
 
         if (parsedSymbols && parsedSymbols.length > 0) {
             const BATCH_SIZE = 50;
@@ -46,17 +141,41 @@ export async function populateSymbolsAndEdges(blobHash, repoId, name, parsedSymb
                 const values = [];
                 const params = [];
                 let pIdx = 1;
-                for (const sym of batch) {
+                const rowEmbeddings = batch.map((sym) => {
                     const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
                     const safeSymName = truncateSymbolName(sym.name);
-                    values.push(`($${pIdx}, $${pIdx+1}, $${pIdx+2}, $${pIdx+3}, $${pIdx+4}, $${pIdx+5}, $${pIdx+6}, $${pIdx+7}, $${pIdx+8}, $${pIdx+9})`);
-                    params.push(blobHash, repoId, name, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash);
-                    pIdx += 10;
+                    return resolvePreservedSymbolEmbedding(blobHash, sym, symHash, safeSymName, preservedMaps);
+                });
+                const hasAnyEmbedding = rowEmbeddings.some((e) => Boolean(e?.embedding));
+                if (hasAnyEmbedding) {
+                    for (let sIdx = 0; sIdx < batch.length; sIdx++) {
+                        const sym = batch[sIdx];
+                        const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
+                        const safeSymName = truncateSymbolName(sym.name);
+                        const preserved = rowEmbeddings[sIdx];
+                        const vecStr = preserved?.embedding || null;
+                        const symEmbedModel = vecStr ? preserved.embed_model : null;
+                        values.push(`($${pIdx}, $${pIdx+1}, $${pIdx+2}, $${pIdx+3}, $${pIdx+4}, $${pIdx+5}, $${pIdx+6}, $${pIdx+7}, $${pIdx+8}, $${pIdx+9}, $${pIdx+10}::vector, $${pIdx+11})`);
+                        params.push(blobHash, repoId, name, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash, vecStr, symEmbedModel);
+                        pIdx += 12;
+                    }
+                    await client.query(`
+                        INSERT INTO code_symbols (blob_id, repository_id, file_path, symbol_name, symbol_type, start_line, end_line, signature, content, symbol_hash, embedding, embed_model)
+                        VALUES ${values.join(', ')}
+                    `, params);
+                } else {
+                    for (const sym of batch) {
+                        const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
+                        const safeSymName = truncateSymbolName(sym.name);
+                        values.push(`($${pIdx}, $${pIdx+1}, $${pIdx+2}, $${pIdx+3}, $${pIdx+4}, $${pIdx+5}, $${pIdx+6}, $${pIdx+7}, $${pIdx+8}, $${pIdx+9})`);
+                        params.push(blobHash, repoId, name, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash);
+                        pIdx += 10;
+                    }
+                    await client.query(`
+                        INSERT INTO code_symbols (blob_id, repository_id, file_path, symbol_name, symbol_type, start_line, end_line, signature, content, symbol_hash)
+                        VALUES ${values.join(', ')}
+                    `, params);
                 }
-                await client.query(`
-                    INSERT INTO code_symbols (blob_id, repository_id, file_path, symbol_name, symbol_type, start_line, end_line, signature, content, symbol_hash)
-                    VALUES ${values.join(', ')}
-                `, params);
             }
         }
 
@@ -83,12 +202,13 @@ export async function populateSymbolsAndEdges(blobHash, repoId, name, parsedSymb
     } catch (err) {
         try {
             await client.query('ROLLBACK');
-        } catch (rollbackErr) {
+        } catch (rbErr) {
+            rollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
             console.error(`[Import] Rollback failed for ${name}: ${rollbackErr.message}`);
         }
         throw err;
     } finally {
-        client.release();
+        client.release(rollbackErr || undefined);
     }
 }
 
@@ -175,7 +295,7 @@ async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = nu
                  VALUES ($1, 'blob', $2) ON CONFLICT DO NOTHING`,
                 [snapshotId, blobHash]
             );
-            existing = await pinClient.query(`SELECT id FROM blobs WHERE id = $1`, [blobHash]);
+            existing = await pinClient.query(`SELECT id, (content IS NULL) AS content_is_null FROM blobs WHERE id = $1`, [blobHash]);
             await pinClient.query('COMMIT');
         } catch (pinErr) {
             try {
@@ -186,29 +306,52 @@ async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = nu
             }
             throw pinErr;
         } finally {
-            pinClient.release(rollbackErr);
+            pinClient.release(rollbackErr || undefined);
         }
     } else {
-        existing = await query(`SELECT id FROM blobs WHERE id = $1`, [blobHash]);
+        existing = await query(`SELECT id, (content IS NULL) AS content_is_null FROM blobs WHERE id = $1`, [blobHash]);
     }
 
     if (existing.rows.length > 0) {
-        await query(`UPDATE blobs SET last_seen_at = CURRENT_TIMESTAMP WHERE id = $1`, [blobHash]);
-        // Only stage AST for HEAD (never mutate live AST from historical commits or skip under concurrency)
-        if (extractAst && isEmbeddable(ext) && Array.isArray(stagedAst)) {
-            const { stdout } = await execFilePromise('git', ['cat-file', '-p', blobHash], {
+        const needsContentMaterialization = existing.rows[0].content_is_null === true;
+        const needsAstRead = extractAst && isEmbeddable(ext) && Array.isArray(stagedAst);
+        let blobStdout = null;
+        if (needsContentMaterialization || needsAstRead) {
+            const catRes = await execFilePromise('git', ['cat-file', '-p', blobHash], {
                 cwd: targetDir,
                 encoding: 'buffer',
                 maxBuffer: 1024 * 1024 * 50
             });
-            const text = stdout.toString('utf-8');
+            blobStdout = catRes.stdout;
+        }
+        if (needsContentMaterialization) {
+            // Materialize inline content without clobbering existing summary/embedding/embed_model/symbol_spine
+            await query(
+                `UPDATE blobs
+                    SET content = $2,
+                        size = COALESCE(size, $3),
+                        storage_mode = 'inline',
+                        last_seen_at = CURRENT_TIMESTAMP
+                  WHERE id = $1
+                    AND content IS NULL`,
+                [blobHash, blobStdout, blobStdout.length]
+            );
+        } else {
+            await query(`UPDATE blobs SET last_seen_at = CURRENT_TIMESTAMP WHERE id = $1`, [blobHash]);
+        }
+        // Only stage AST for HEAD (never mutate live AST from historical commits or skip under concurrency)
+        if (needsAstRead) {
+            const text = blobStdout.toString('utf-8');
             const extracted = extractHybridSymbolsAndImports(text, relPath);
+            const syms = extracted.symbols || [];
+            const imps = extracted.imports || [];
             stagedAst.push({
                 blobHash,
                 repoId,
                 relPath,
-                syms: extracted.symbols || [],
-                imps: extracted.imports || []
+                symbolSpine: buildSymbolSpine(syms),
+                syms,
+                imps
             });
         }
         return;
@@ -235,38 +378,36 @@ async function processBlob(blobHash, relPath, repoId, targetDir, snapshotId = nu
         }
 
         if (extractAst) {
-            try {
-                const extracted = extractHybridSymbolsAndImports(text, relPath);
-                parsedSymbols = extracted.symbols || [];
-                parsedImports = extracted.imports || [];
-            } catch (err) {
-                console.warn(`[AST] Symbol extraction skipped for ${relPath} (${blobHash.substring(0, 7)}): ${err.message}`);
-            }
+            // Propagate AST extraction failures on HEAD so we never stage empty [] that wipes prior AST
+            const extracted = extractHybridSymbolsAndImports(text, relPath);
+            parsedSymbols = extracted.symbols || [];
+            parsedImports = extracted.imports || [];
         }
     }
 
     const fileName = path.basename(relPath);
+    const symbolSpine = extractAst ? buildSymbolSpine(parsedSymbols) : '';
     if (embeddingStr) {
         // Never overwrite an existing winning embedding's embed_model without also updating the vector
         await query(
-            `INSERT INTO blobs (id, repository_id, content, size, embedding, embed_model, file_name, file_path, storage_mode)
-             VALUES ($1, $2, $3, $4, $5::vector, $6, $7, $8, 'direct')
+            `INSERT INTO blobs (id, repository_id, content, size, embedding, embed_model, file_name, file_path, symbol_spine, storage_mode)
+             VALUES ($1, $2, $3, $4, $5::vector, $6, $7, $8, NULLIF($9, ''), 'direct')
              ON CONFLICT (id) DO UPDATE SET last_seen_at = CURRENT_TIMESTAMP`,
-            [blobHash, repoId, stdout, stdout.length, embeddingStr, activeModel, fileName, relPath]
+            [blobHash, repoId, stdout, stdout.length, embeddingStr, activeModel, fileName, relPath, symbolSpine]
         );
     } else {
         await query(
-            `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, storage_mode)
-             VALUES ($1, $2, $3, $4, $5, $6, 'direct')
+            `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, symbol_spine, storage_mode)
+             VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), 'direct')
              ON CONFLICT (id) DO UPDATE SET last_seen_at = CURRENT_TIMESTAMP`,
-            [blobHash, repoId, stdout, stdout.length, fileName, relPath]
+            [blobHash, repoId, stdout, stdout.length, fileName, relPath, symbolSpine]
         );
     }
 
     // Only stage AST for HEAD; historical commits never mutate live code_symbols/code_symbol_edges
     if (extractAst && isEmbeddable(ext)) {
         if (Array.isArray(stagedAst)) {
-            stagedAst.push({ blobHash, repoId, relPath, syms: parsedSymbols, imps: parsedImports });
+            stagedAst.push({ blobHash, repoId, relPath, symbolSpine, syms: parsedSymbols, imps: parsedImports });
         } else {
             await populateSymbolsAndEdges(blobHash, repoId, relPath, parsedSymbols, parsedImports);
         }
@@ -397,15 +538,13 @@ async function processTree(treeHash, repoId, targetDir, prefix = '', tracker = n
 }
 
 async function main() {
-    const targetDir = process.argv[2] ? path.resolve(process.argv[2]) : process.cwd();
-    
-    if (!(await isGitRepo(targetDir))) {
-        console.error(`Error: Directory is not a valid git repository: ${targetDir}`);
-        process.exit(1);
-    }
+    const rawTargetDir = process.argv[2] ? path.resolve(process.argv[2]) : process.cwd();
+    const targetDir = await resolveGitRepoToplevel(rawTargetDir);
 
+    const tsReady = await initKruschGitTreeSitter();
     const repoName = path.basename(targetDir);
     console.log(`Starting GitHub Import for: ${repoName}`);
+    console.log(`AST Engine: ${tsReady ? 'web-tree-sitter-wasm (10 languages) + ast-chunker' : 'ast-chunker'}`);
 
     // Atomic Get or Create Repo (prevents concurrent first-import UNIQUE race)
     const repoRes = await query(
@@ -416,6 +555,10 @@ async function main() {
         [repoName, `Imported from git repository`]
     );
     const repoId = repoRes.rows[0].id;
+
+    // Protect populated legacy repos by seeding a baseline published snapshot BEFORE
+    // creating the first staging snapshot.
+    await seedLegacyBaselineSnapshotIfNeeded(pool, repoId);
 
     // Register staging snapshot before traversal so concurrent GC never deletes staged objects
     const snapRes = await query(
@@ -428,10 +571,8 @@ async function main() {
 
     let published = false;
     try {
-        // Fetch Commits
-        // Format: Hash|ParentHash|AuthorName|CommitMessage
-        const { stdout: logOut } = await execFilePromise('git', ['log', '--reverse', '--format=%H|%P|%an|%s'], { cwd: targetDir });
-        const commits = logOut.trim().split('\n').filter(l => l.length > 0);
+        // Stream commits in topological parent-first order with NUL/RS delimiters (no 1 MB maxBuffer limit)
+        const commits = await streamGitLogCommits(targetDir);
 
         console.log(`Found ${commits.length} commits to process...`);
 
@@ -444,15 +585,7 @@ async function main() {
         let lastLeaseRenewAt = Date.now();
 
         for (let i = 0; i < commits.length; i++) {
-            const line = commits[i];
-            const parts = line.split('|');
-            const hash = parts[0];
-            assertValidSha(hash, 'commit SHA');
-            // Git log parent hashes are space separated. Take the first one for simplicity.
-            const parentHash = parts[1] ? parts[1].split(' ')[0] : null;
-            if (parentHash) assertValidSha(parentHash, 'parent commit SHA');
-            const author = parts[2] || 'Unknown';
-            const message = parts.slice(3).join('|') || 'No message';
+            const { hash, parentHash, author, message } = commits[i];
 
             await renewStagingLease(snapshotId);
             lastLeaseRenewAt = Date.now();
@@ -547,6 +680,7 @@ async function main() {
         const branchName = branchOut.trim() || 'main';
 
         const client = await pool.connect();
+        let publishRollbackErr = null;
         try {
             await client.query('BEGIN');
             await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_repo_publish'), $1)`, [repoId]);
@@ -606,26 +740,54 @@ async function main() {
 
             // Apply staged HEAD symbols & edges inside publish tx
             for (const entry of stagedAst) {
+                const preservedMaps = await loadExistingSymbolEmbeddings(client, entry.repoId, entry.relPath);
+                const spine = entry.symbolSpine ?? buildSymbolSpine(entry.syms);
                 await client.query(`DELETE FROM code_symbols WHERE repository_id = $1 AND file_path = $2`, [entry.repoId, entry.relPath]);
                 await client.query(`DELETE FROM code_symbol_edges WHERE repository_id = $1 AND source_path = $2`, [entry.repoId, entry.relPath]);
+                await client.query(`UPDATE blobs SET symbol_spine = COALESCE(NULLIF($2, ''), symbol_spine) WHERE id = $1`, [entry.blobHash, spine || null]);
                 if (entry.syms && entry.syms.length > 0) {
                     for (let i = 0; i < entry.syms.length; i += AST_BATCH) {
                         const batch = entry.syms.slice(i, i + AST_BATCH);
                         const values = [];
                         const params = [];
                         let pIdx = 1;
-                        for (const sym of batch) {
+                        const rowEmbeddings = batch.map((sym) => {
                             const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
                             const safeSymName = truncateSymbolName(sym.name);
-                            values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9})`);
-                            params.push(entry.blobHash, entry.repoId, entry.relPath, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash);
-                            pIdx += 10;
+                            return resolvePreservedSymbolEmbedding(entry.blobHash, sym, symHash, safeSymName, preservedMaps);
+                        });
+                        const hasAnyEmbedding = rowEmbeddings.some((e) => Boolean(e?.embedding));
+                        if (hasAnyEmbedding) {
+                            for (let sIdx = 0; sIdx < batch.length; sIdx++) {
+                                const sym = batch[sIdx];
+                                const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
+                                const safeSymName = truncateSymbolName(sym.name);
+                                const preserved = rowEmbeddings[sIdx];
+                                const vecStr = preserved?.embedding || null;
+                                const symEmbedModel = vecStr ? preserved.embed_model : null;
+                                values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9}, $${pIdx + 10}::vector, $${pIdx + 11})`);
+                                params.push(entry.blobHash, entry.repoId, entry.relPath, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash, vecStr, symEmbedModel);
+                                pIdx += 12;
+                            }
+                            await client.query(
+                                `INSERT INTO code_symbols (blob_id, repository_id, file_path, symbol_name, symbol_type, start_line, end_line, signature, content, symbol_hash, embedding, embed_model)
+                                 VALUES ${values.join(', ')}`,
+                                params
+                            );
+                        } else {
+                            for (const sym of batch) {
+                                const symHash = sym.symbol_hash || sym.symbolHash || computeSymbolHash(sym.content || sym.signature || sym.name);
+                                const safeSymName = truncateSymbolName(sym.name);
+                                values.push(`($${pIdx}, $${pIdx + 1}, $${pIdx + 2}, $${pIdx + 3}, $${pIdx + 4}, $${pIdx + 5}, $${pIdx + 6}, $${pIdx + 7}, $${pIdx + 8}, $${pIdx + 9})`);
+                                params.push(entry.blobHash, entry.repoId, entry.relPath, safeSymName, sym.type, sym.startLine, sym.endLine, sym.signature, sym.content, symHash);
+                                pIdx += 10;
+                            }
+                            await client.query(
+                                `INSERT INTO code_symbols (blob_id, repository_id, file_path, symbol_name, symbol_type, start_line, end_line, signature, content, symbol_hash)
+                                 VALUES ${values.join(', ')}`,
+                                params
+                            );
                         }
-                        await client.query(
-                            `INSERT INTO code_symbols (blob_id, repository_id, file_path, symbol_name, symbol_type, start_line, end_line, signature, content, symbol_hash)
-                             VALUES ${values.join(', ')}`,
-                            params
-                        );
                     }
                 }
                 if (entry.imps && entry.imps.length > 0) {
@@ -675,6 +837,14 @@ async function main() {
                      ON CONFLICT (repository_id, name) DO UPDATE SET commit_id = EXCLUDED.commit_id`,
                     [repoId, branchName, latestCommitSha]
                 );
+                if (branchName !== 'main') {
+                    await client.query(
+                        `INSERT INTO branches (repository_id, name, commit_id)
+                         VALUES ($1, 'main', $2)
+                         ON CONFLICT (repository_id, name) DO UPDATE SET commit_id = EXCLUDED.commit_id`,
+                        [repoId, latestCommitSha]
+                    );
+                }
             }
 
             const pubRes = await client.query(
@@ -700,11 +870,12 @@ async function main() {
             try {
                 await client.query('ROLLBACK');
             } catch (rbErr) {
-                console.error(`[Import] Publish rollback failed: ${rbErr.message}`);
+                publishRollbackErr = rbErr instanceof Error ? rbErr : new Error(String(rbErr));
+                console.error(`[Import] Publish rollback failed: ${publishRollbackErr.message}`);
             }
             throw err;
         } finally {
-            client.release();
+            client.release(publishRollbackErr || undefined);
         }
         if (latestCommitSha) {
             console.log(`✅ Import complete! Branch '${branchName}' updated to point to ${latestCommitSha.substring(0, 7)}`);

@@ -172,6 +172,69 @@ export function buildBackfillQuery({
     return { queryText, params };
 }
 
+export async function detectRepoFilesTable(queryFn = (sql, params) => pool.query(sql, params)) {
+    try {
+        const regRes = await queryFn(`SELECT to_regclass('public.repo_files') AS tbl`);
+        return Boolean(regRes?.rows?.[0]?.tbl);
+    } catch (err) {
+        console.error(`[Backfill] Failed probing public.repo_files: ${err.message}`);
+        throw err;
+    }
+}
+
+export function dedupeRowsByBlobId(rows = []) {
+    const seen = new Set();
+    const out = [];
+    for (const row of rows) {
+        if (!row || row.id == null) continue;
+        const key = String(row.id);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(row);
+    }
+    return out;
+}
+
+export async function readFallbackBlobText(row, { readDiskFn, queryFn = (sql, params) => pool.query(sql, params) } = {}) {
+    try {
+        return await readDiskFn(row);
+    } catch (readErr) {
+        if (process.env.DEBUG_BACKFILL === 'true') {
+            console.warn(`[Backfill] Disk miss for ${row.file_path}: ${readErr.message}`);
+        }
+    }
+    try {
+        const contentRes = await queryFn(`SELECT content FROM blobs WHERE id = $1`, [row.id]);
+        const rawContent = contentRes?.rows?.[0]?.content;
+        if (rawContent !== null && rawContent !== undefined) {
+            const text = Buffer.isBuffer(rawContent) ? rawContent.toString('utf-8') : String(rawContent);
+            if (text.length > 0) return text;
+        }
+    } catch (dbErr) {
+        console.warn(`[Backfill] Inline content lookup failed for ${row.id}: ${dbErr.message}`);
+    }
+    return row.summary || '';
+}
+
+export async function updateBlobEmbeddingGuarded(queryFn, { id, embeddingStr, activeModel, reembedStaleModel = false }) {
+    if (reembedStaleModel) {
+        return queryFn(
+            `UPDATE blobs
+                SET embedding = $1::vector, embed_model = $2
+              WHERE id = $3
+                AND (embedding IS NULL OR embed_model IS DISTINCT FROM $2)`,
+            [embeddingStr, activeModel, id]
+        );
+    }
+    return queryFn(
+        `UPDATE blobs
+            SET embedding = $1::vector, embed_model = $2
+          WHERE id = $3
+            AND embedding IS NULL`,
+        [embeddingStr, activeModel, id]
+    );
+}
+
 export async function main(cliArgs = process.argv.slice(2)) {
     const args = Array.isArray(cliArgs) ? cliArgs : [];
     if (args.includes('--help') || args.includes('-h')) {
@@ -198,13 +261,7 @@ export async function main(cliArgs = process.argv.slice(2)) {
     if (reembedStaleModel) console.log('Mode: --reembed-stale-model (latest blobs missing or != active model)');
     else if (latestOnly) console.log('Mode: --latest-only (latest blobs missing embeddings)');
 
-    let useRepoFiles = false;
-    try {
-        const regRes = await pool.query(`SELECT to_regclass('public.repo_files') AS tbl`);
-        useRepoFiles = Boolean(regRes.rows?.[0]?.tbl);
-    } catch {
-        useRepoFiles = false;
-    }
+    const useRepoFiles = await detectRepoFilesTable((sql, params) => pool.query(sql, params));
 
     const { queryText, params } = buildBackfillQuery({
         allRepos,
@@ -216,9 +273,10 @@ export async function main(cliArgs = process.argv.slice(2)) {
     });
 
     const missing = await pool.query(queryText, params);
-    console.log(`Found ${missing.rows.length} blobs ${reembedStaleModel ? 'missing or with stale embeddings' : 'missing embeddings'}.\n`);
+    const dedupedRows = dedupeRowsByBlobId(missing.rows);
+    console.log(`Found ${dedupedRows.length} unique blobs (${missing.rows.length} candidate rows) ${reembedStaleModel ? 'missing or with stale embeddings' : 'missing embeddings'}.\n`);
 
-    if (missing.rows.length === 0) {
+    if (dedupedRows.length === 0) {
         console.log('Nothing to backfill!');
         await pool.end();
         return;
@@ -254,11 +312,15 @@ export async function main(cliArgs = process.argv.slice(2)) {
                 const row = batch[i].row;
                 if (vec && vec.length > 0) {
                     const embeddingStr = `[${vec.join(',')}]`;
-                    await pool.query(
-                        'UPDATE blobs SET embedding = $1::vector, embed_model = $2 WHERE id = $3',
-                        [embeddingStr, activeModel, row.id]
+                    const updRes = await updateBlobEmbeddingGuarded(
+                        (sql, p) => pool.query(sql, p),
+                        { id: row.id, embeddingStr, activeModel, reembedStaleModel }
                     );
-                    processed++;
+                    if ((updRes?.rowCount ?? updRes?.rows?.length ?? 0) > 0) {
+                        processed++;
+                    } else {
+                        skipped++;
+                    }
                 } else {
                     failed++;
                     if (failed <= 5) console.warn(`Failed to embed: ${row.file_path} (${row.repo_name})`);
@@ -266,17 +328,16 @@ export async function main(cliArgs = process.argv.slice(2)) {
             }
         };
 
-        for (const row of missing.rows) {
+        for (const row of dedupedRows) {
             const ext = path.extname(row.file_name || '').toLowerCase();
             if (!isEmbeddable(ext)) {
                 skipped++;
                 continue;
             }
 
-            let text = '';
-            try {
-                const safeRepoName = path.basename(String(row.repo_name || '').trim());
-                const cleanRel = String(row.file_path || '').replace(/^[/\\]+/, '');
+            const readDiskFn = async (targetRow) => {
+                const safeRepoName = path.basename(String(targetRow.repo_name || '').trim());
+                const cleanRel = String(targetRow.file_path || '').replace(/^[/\\]+/, '');
                 if (!safeRepoName || safeRepoName === '.' || safeRepoName === '..' || !cleanRel || cleanRel.includes('\0') || safeRepoName.includes('\0')) {
                     throw new Error('Invalid repository or file path');
                 }
@@ -303,8 +364,8 @@ export async function main(cliArgs = process.argv.slice(2)) {
                     try {
                         if (stat.size === 0) return '';
                         const { prefix, sha } = await readPrefixAndHashHandle(handle, stat.size, MAX_READ_BYTES);
-                        if (/^[0-9a-f]{40}$/i.test(String(row.id || '')) && sha !== String(row.id).toLowerCase()) {
-                            throw new Error(`Disk SHA-1 mismatch for blob ${row.id}`);
+                        if (/^[0-9a-f]{40}$/i.test(String(targetRow.id || '')) && sha !== String(targetRow.id).toLowerCase()) {
+                            throw new Error(`Disk SHA-1 mismatch for blob ${targetRow.id}`);
                         }
                         return prefix.toString('utf-8');
                     } finally {
@@ -313,21 +374,20 @@ export async function main(cliArgs = process.argv.slice(2)) {
                 };
 
                 try {
-                    text = await readContained(projectBase, cleanRel);
+                    return await readContained(projectBase, cleanRel);
                 } catch (primaryErr) {
                     if (process.env.DEBUG_BACKFILL === 'true') {
                         console.warn(`[Backfill] Primary lookup miss for ${cleanRel}: ${primaryErr.message}`);
                     }
-                    text = await readContained(monorepoBase, cleanRel);
+                    return await readContained(monorepoBase, cleanRel);
                 }
-            } catch (readErr) {
-                if (process.env.DEBUG_BACKFILL === 'true') {
-                    console.warn(`[Backfill] Falling back to summary for ${row.file_path}: ${readErr.message}`);
-                }
-                // Fall back to summary if reading file from disk fails
-                text = row.summary || '';
-            }
-            
+            };
+
+            const text = await readFallbackBlobText(row, {
+                readDiskFn,
+                queryFn: (sql, p) => pool.query(sql, p)
+            });
+
             if (text.length < 10) {
                 skipped++;
                 continue;
@@ -350,11 +410,15 @@ export async function main(cliArgs = process.argv.slice(2)) {
 
             if (vector && vector.length > 0) {
                 const embeddingStr = `[${vector.join(',')}]`;
-                await pool.query(
-                    'UPDATE blobs SET embedding = $1::vector, embed_model = $2 WHERE id = $3',
-                    [embeddingStr, activeModel, row.id]
+                const updRes = await updateBlobEmbeddingGuarded(
+                    (sql, p) => pool.query(sql, p),
+                    { id: row.id, embeddingStr, activeModel, reembedStaleModel }
                 );
-                processed++;
+                if ((updRes?.rowCount ?? updRes?.rows?.length ?? 0) > 0) {
+                    processed++;
+                } else {
+                    skipped++;
+                }
             } else {
                 failed++;
                 if (failed <= 5) console.warn(`Failed to embed: ${row.file_path} (${row.repo_name})`);

@@ -51,6 +51,111 @@ Rules:
 Example output:
 {"summary":"Express middleware for JWT authentication with role-based access control","tags":["auth","jwt","middleware","express","rbac"]}`;
 
+const OPERATIONAL_VERIFIER_REASONS = new Set([
+    'systemone_error',
+    'invalid_systemone_response',
+    'second_chair_error',
+    'second_chair_busy',
+    'verifier_unavailable',
+    'verifier_disabled'
+]);
+
+export function classifyTagOutcome(outcome) {
+    if (!outcome) return 'failed';
+    if ((outcome.status === 'approved' || outcome.status === 'unverified') && outcome.result) {
+        return 'processed';
+    }
+    const v = outcome.verification;
+    const reason = outcome.reason || outcome.errorReason || v?.reason || v?.errorReason;
+    if (
+        outcome.isOperationalError === true ||
+        v?.isOperationalError === true ||
+        (reason && OPERATIONAL_VERIFIER_REASONS.has(reason))
+    ) {
+        return 'failed';
+    }
+    if (outcome.status === 'denied') return 'denied';
+    return 'failed';
+}
+
+export async function detectRepoFilesTable(queryFn = (sql, params) => pool.query(sql, params)) {
+    try {
+        const regRes = await queryFn(`SELECT to_regclass('public.repo_files') AS tbl`);
+        return Boolean(regRes?.rows?.[0]?.tbl);
+    } catch (err) {
+        console.error(`[ExternalTagger] Failed probing public.repo_files: ${err.message}`);
+        throw err;
+    }
+}
+
+export function buildExternalTagQuery({
+    projectFilter = null,
+    allExternal = false,
+    limit = null,
+    useRepoFiles = false
+} = {}) {
+    const params = [];
+    let repoClause = '';
+    if (projectFilter) {
+        params.push(projectFilter);
+        repoClause = ` AND r.name = $${params.length}`;
+    } else if (allExternal) {
+        params.push([...EXTERNAL_REPOS]);
+        repoClause = ` AND r.name = ANY($${params.length})`;
+    }
+
+    let queryText;
+    if (useRepoFiles) {
+        queryText = `
+            WITH candidates AS (
+                SELECT rf.blob_id AS id, b.content, rf.file_name, b.size, r.name AS repo_name
+                FROM repo_files rf
+                JOIN blobs b ON b.id = rf.blob_id
+                JOIN repositories r ON r.id = rf.repository_id
+                WHERE r.active_snapshot_id IS NOT NULL
+                  AND rf.snapshot_id = r.active_snapshot_id
+                  AND b.summary IS NULL
+                  AND b.content IS NOT NULL
+                  AND b.size > 30
+                  AND b.size < 50000${repoClause}
+                UNION ALL
+                SELECT b.id, b.content, b.file_name, b.size, r.name AS repo_name
+                FROM blobs b
+                JOIN repositories r ON r.id = b.repository_id
+                WHERE r.active_snapshot_id IS NULL
+                  AND NOT EXISTS (SELECT 1 FROM repo_snapshots rs WHERE rs.repository_id = r.id)
+                  AND b.summary IS NULL
+                  AND b.content IS NOT NULL
+                  AND b.size > 30
+                  AND b.size < 50000${repoClause}
+            )
+            SELECT id, content, file_name, size, repo_name
+            FROM candidates
+            ORDER BY
+                CASE WHEN file_name ~ '\\.(ts|js|tsx|jsx|py|md)$' THEN 0 ELSE 1 END,
+                size ASC`;
+    } else {
+        queryText = `
+            SELECT b.id, b.content, b.file_name, b.size, r.name as repo_name
+            FROM blobs b
+            JOIN repositories r ON b.repository_id = r.id
+            WHERE b.summary IS NULL
+              AND b.content IS NOT NULL
+              AND b.size > 30
+              AND b.size < 50000${repoClause}
+            ORDER BY
+                CASE WHEN b.file_name ~ '\\.(ts|js|tsx|jsx|py|md)$' THEN 0 ELSE 1 END,
+                b.size ASC`;
+    }
+
+    if (limit) {
+        params.push(limit);
+        queryText += ` LIMIT $${params.length}`;
+    }
+
+    return { queryText, params };
+}
+
 /**
  * Call Ollama generate endpoint (with optional System-1 approve/deny verification).
  */
@@ -89,8 +194,16 @@ async function processBatch(blobs, verifier) {
     }, 30_000);
     logInterval.unref?.();
 
-    // Process with concurrency limiter
-    const queue = [...blobs];
+    // Process with concurrency limiter (deduplicated by blob.id)
+    const seenIds = new Set();
+    const queue = [];
+    for (const blob of blobs) {
+        if (!blob || blob.id == null) continue;
+        const key = String(blob.id);
+        if (seenIds.has(key)) continue;
+        seenIds.add(key);
+        queue.push(blob);
+    }
     const workers = Array.from({ length: CONCURRENCY }, async () => {
         while (queue.length > 0) {
             const blob = queue.shift();
@@ -113,14 +226,19 @@ async function processBatch(blobs, verifier) {
 
             try {
                 const outcome = await generateTags(content, blob.file_name || 'unknown', { verifier });
-                if ((outcome.status === 'approved' || outcome.status === 'unverified') && outcome.result) {
+                const classification = classifyTagOutcome(outcome);
+                if (classification === 'processed') {
                     const taggedSummary = `${outcome.result.summary} [${outcome.result.tags.join(', ')}]`;
-                    await pool.query(
-                        `UPDATE blobs SET summary = $1 WHERE id = $2`,
+                    const updRes = await pool.query(
+                        `UPDATE blobs SET summary = $1 WHERE id = $2 AND summary IS NULL`,
                         [taggedSummary, blob.id]
                     );
-                    processed++;
-                } else if (outcome.status === 'denied') {
+                    if ((updRes?.rowCount ?? updRes?.rows?.length ?? 0) > 0) {
+                        processed++;
+                    } else {
+                        skipped++;
+                    }
+                } else if (classification === 'denied') {
                     denied++;
                     if (denied <= 5) {
                         const v = outcome.verification || {};
@@ -128,6 +246,10 @@ async function processBatch(blobs, verifier) {
                     }
                 } else {
                     failed++;
+                    if (failed <= 5) {
+                        const v = outcome?.verification || {};
+                        console.warn(`Failed ${blob.file_name}: reason=${outcome?.reason || outcome?.errorReason || v.reason || v.errorReason || outcome?.status}`);
+                    }
                 }
             } catch (e) {
                 failed++;
@@ -243,38 +365,17 @@ async function main() {
         ? createChairVerifierPool({ systemOne: systemOneCfg, secondChair: secondChairCfg })
         : { enabled: false };
 
-    // Query blobs that have content but no summary
-    let queryText = `
-        SELECT b.id, b.content, b.file_name, b.size, r.name as repo_name
-        FROM blobs b
-        JOIN repositories r ON b.repository_id = r.id
-        WHERE b.summary IS NULL
-          AND b.content IS NOT NULL
-          AND b.size > 30
-          AND b.size < 50000
-    `;
-    const params = [];
+    if (projectFilter) console.log(`Filter: project=${projectFilter}`);
+    else if (allExternal) console.log('Filter: all external repos');
+    if (limit) console.log(`Limit: ${limit}`);
 
-    if (projectFilter) {
-        queryText += ` AND r.name = $1`;
-        params.push(projectFilter);
-        console.log(`Filter: project=${projectFilter}`);
-    } else if (allExternal) {
-        queryText += ` AND r.name = ANY($1)`;
-        params.push([...EXTERNAL_REPOS]);
-        console.log('Filter: all external repos');
-    }
-
-    // Prioritize embeddable source code files
-    queryText += ` ORDER BY 
-        CASE WHEN b.file_name ~ '\\.(ts|js|tsx|jsx|py|md)$' THEN 0 ELSE 1 END,
-        b.size ASC`;
-
-    if (limit) {
-        params.push(limit);
-        queryText += ` LIMIT $${params.length}`;
-        console.log(`Limit: ${limit}`);
-    }
+    const useRepoFiles = await detectRepoFilesTable((sql, p) => pool.query(sql, p));
+    const { queryText, params } = buildExternalTagQuery({
+        projectFilter,
+        allExternal,
+        limit,
+        useRepoFiles
+    });
 
     const result = await pool.query(queryText, params);
     console.log(`Found ${result.rows.length} blobs to tag.\n`);

@@ -15,35 +15,171 @@
 import { query, pool } from '../db/pool.js';
 import { getEmbedding, getActiveEmbedModel, MAX_EMBED_CHARS } from '../lib/embedding.js';
 import crypto from 'crypto';
+import fs from 'fs/promises';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const CHECKPOINT_DIR = path.resolve(__dirname, '../.hf-checkpoints');
 const HF_API_BASE = 'https://datasets-server.huggingface.co/rows';
+const MAX_FILENAME_LEN = 255;
 
 function hashContent(buffer) {
     const header = `blob ${buffer.length}\0`;
     return crypto.createHash('sha1').update(header).update(buffer).digest('hex');
 }
 
-function parseArgs() {
-    const args = process.argv.slice(2);
-    const get = (flag, fallback) => {
-        const idx = args.indexOf(flag);
-        return idx !== -1 && args[idx + 1] ? args[idx + 1] : fallback;
-    };
-    return {
-        dataset: get('--dataset', 'princeton-nlp/SWE-bench'),
-        config: get('--config', 'default'),
-        split: get('--split', 'train'),
-        limit: parseInt(get('--limit', '10000'), 10),
-        concurrent: parseInt(get('--concurrent', '15'), 10)
-    };
+export function parsePositiveSafeInt(raw, flagName) {
+    const str = String(raw ?? '').trim();
+    if (!/^\d+$/.test(str)) {
+        throw new Error(`Invalid ${flagName} value "${str}": expected a positive safe integer.`);
+    }
+    const n = Number(str);
+    if (!Number.isSafeInteger(n) || n <= 0) {
+        throw new Error(`Invalid ${flagName} value "${str}": expected a positive safe integer.`);
+    }
+    return n;
 }
 
-async function fetchDatasetRows(dataset, config, split, offset, length) {
-    const url = `${HF_API_BASE}?dataset=${encodeURIComponent(dataset)}&config=${encodeURIComponent(config)}&split=${split}&offset=${offset}&length=${length}`;
-    const res = await fetch(url);
+export function parseNonNegativeSafeInt(raw, flagName) {
+    const str = String(raw ?? '').trim();
+    if (!/^\d+$/.test(str)) {
+        throw new Error(`Invalid ${flagName} value "${str}": expected a non-negative safe integer.`);
+    }
+    const n = Number(str);
+    if (!Number.isSafeInteger(n) || n < 0) {
+        throw new Error(`Invalid ${flagName} value "${str}": expected a non-negative safe integer.`);
+    }
+    return n;
+}
+
+export function parseArgs(argv = process.argv.slice(2)) {
+    const get = (flag, fallback, required = false) => {
+        const eqArg = argv.find((a) => a.startsWith(`${flag}=`));
+        if (eqArg !== undefined) {
+            const val = eqArg.slice(flag.length + 1);
+            if (!val && required) throw new Error(`Missing value for ${flag}`);
+            return val;
+        }
+        const idx = argv.indexOf(flag);
+        if (idx === -1) return fallback;
+        const next = argv[idx + 1];
+        if (next === undefined || next.startsWith('--')) {
+            throw new Error(`Missing value for ${flag}`);
+        }
+        return next;
+    };
+
+    const dataset = get('--dataset', 'princeton-nlp/SWE-bench', true);
+    const config = get('--config', 'default', true);
+    const split = get('--split', 'train', true);
+    const limit = parsePositiveSafeInt(get('--limit', '10000', true), '--limit');
+    const concurrent = parsePositiveSafeInt(get('--concurrent', '15', true), '--concurrent');
+    const rawOffset = get('--offset', null, false);
+    const offset = rawOffset === null ? null : parseNonNegativeSafeInt(rawOffset, '--offset');
+
+    return { dataset, config, split, limit, concurrent, offset };
+}
+
+export function buildHfApiUrl(dataset, config, split, offset, length) {
+    const url = new URL(HF_API_BASE);
+    url.searchParams.set('dataset', String(dataset));
+    url.searchParams.set('config', String(config));
+    url.searchParams.set('split', String(split));
+    url.searchParams.set('offset', String(offset));
+    url.searchParams.set('length', String(length));
+    return url.toString();
+}
+
+export async function fetchDatasetRows(dataset, config, split, offset, length, { fetchImpl = globalThis.fetch, timeoutMs = 30_000 } = {}) {
+    const url = buildHfApiUrl(dataset, config, split, offset, length);
+    const res = await fetchImpl(url, { signal: AbortSignal.timeout(timeoutMs) });
     if (!res.ok) throw new Error(`HF API ${res.status} ${res.statusText}`);
     const data = await res.json();
-    return data.rows || [];
+    return Array.isArray(data?.rows) ? data.rows : [];
+}
+
+/**
+ * Produce a sanitized, collision-free filename bounded to <= 255 characters.
+ * Strips '/', '\\', '..', NUL bytes, and unsafe characters, incorporating rowIndex and short SHA.
+ */
+export function buildSanitizedDatasetFilename({ id, rowIndex = null, blobHash = '' } = {}) {
+    const ext = '.md';
+    const shaSuffix = String(blobHash || '').replace(/[^a-fA-F0-9]/g, '').toLowerCase().slice(0, 12);
+    const idxPart = Number.isSafeInteger(rowIndex) && rowIndex >= 0 ? `r${rowIndex}` : '';
+    const rawId = String(id || 'row')
+        .replace(/\0/g, '')
+        .replace(/\.\.+/g, '_')
+        .replace(/[/\\]+/g, '_')
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^[._-]+|[._-]+$/g, '') || 'row';
+
+    const suffixParts = [idxPart, shaSuffix].filter(Boolean);
+    const suffix = suffixParts.length > 0 ? `_${suffixParts.join('_')}` : '';
+    const maxBaseLen = Math.max(1, MAX_FILENAME_LEN - ext.length - suffix.length);
+    const trimmedBase = rawId.slice(0, maxBaseLen).replace(/[._-]+$/, '') || 'row';
+    return `${trimmedBase}${suffix}${ext}`.slice(0, MAX_FILENAME_LEN);
+}
+
+function getCheckpointPath(repoName) {
+    const safeName = String(repoName || 'dataset').replace(/[^a-zA-Z0-9._-]+/g, '_');
+    return path.join(CHECKPOINT_DIR, `${safeName}.json`);
+}
+
+async function readCheckpointOffset(repoName) {
+    const cpPath = getCheckpointPath(repoName);
+    try {
+        const raw = await fs.readFile(cpPath, 'utf-8');
+        const parsed = JSON.parse(raw);
+        if (Number.isSafeInteger(parsed?.offset) && parsed.offset >= 0) {
+            return parsed.offset;
+        }
+        return 0;
+    } catch (err) {
+        if (err.code === 'ENOENT') return 0;
+        console.warn(`[Checkpoint] Could not read ${cpPath}: ${err.message}`);
+        return 0;
+    }
+}
+
+async function writeCheckpointOffset(repoName, meta) {
+    const cpPath = getCheckpointPath(repoName);
+    await fs.mkdir(path.dirname(cpPath), { recursive: true });
+    const tmpPath = `${cpPath}.tmp.${process.pid}`;
+    await fs.writeFile(tmpPath, JSON.stringify({ ...meta, updatedAt: new Date().toISOString() }, null, 2), 'utf-8');
+    await fs.rename(tmpPath, cpPath);
+}
+
+export async function ensureDatasetPublishedSnapshot(queryFn, repoId, { hasRepoFiles } = {}) {
+    let repoFilesExists = hasRepoFiles;
+    if (repoFilesExists === undefined) {
+        const regRes = await queryFn(`SELECT to_regclass('public.repo_files') AS tbl`);
+        repoFilesExists = Boolean(regRes?.rows?.[0]?.tbl);
+    }
+    if (!repoFilesExists) {
+        return { hasRepoFiles: false, snapshotId: null };
+    }
+
+    const repoRes = await queryFn(`SELECT active_snapshot_id FROM repositories WHERE id = $1`, [repoId]);
+    let snapshotId = repoRes?.rows?.[0]?.active_snapshot_id ?? null;
+    if (snapshotId == null) {
+        const snapRes = await queryFn(
+            `INSERT INTO repo_snapshots (repository_id, status, published_at)
+             VALUES ($1, 'published', CURRENT_TIMESTAMP)
+             RETURNING id`,
+            [repoId]
+        );
+        const createdId = snapRes?.rows?.[0]?.id;
+        const updRes = await queryFn(
+            `UPDATE repositories
+                SET active_snapshot_id = COALESCE(active_snapshot_id, $2)
+              WHERE id = $1
+              RETURNING active_snapshot_id`,
+            [repoId, createdId]
+        );
+        snapshotId = updRes?.rows?.[0]?.active_snapshot_id ?? createdId;
+    }
+    return { hasRepoFiles: true, snapshotId };
 }
 
 // ── Row formatters ──────────────────────────────────────────────────────────────
@@ -124,64 +260,88 @@ function genericFormatter(row) {
     return { text: parts.join('\n\n'), fileName: `row_${id}.md`, id };
 }
 
-async function processRow(rowObj, repoId, datasetSlug, formatter) {
-    const parsed = formatter(rowObj);
-    if (!parsed) return;
+export async function processRow(rowObj, repoId, datasetSlug, formatter, options = {}) {
+    const queryFn = options.queryFn || query;
+    const embedFn = options.embedFn || getEmbedding;
+    const activeModel = options.activeModel || getActiveEmbedModel();
+    const snapshotId = options.snapshotId ?? null;
+    const hasRepoFiles = options.hasRepoFiles === true;
+    const rowIndex = options.rowIndex ?? null;
 
-    const { text, fileName, id } = parsed;
+    const parsed = formatter(rowObj);
+    if (!parsed) return { status: 'skipped' };
+
+    const { text, id } = parsed;
     const contentBuffer = Buffer.from(text, 'utf-8');
     const blobHash = hashContent(contentBuffer);
+    const safeFileName = buildSanitizedDatasetFilename({ id, rowIndex, blobHash });
+    const safeDatasetSlug = String(datasetSlug || 'dataset').replace(/\0/g, '').replace(/\.\.+/g, '_').replace(/[/\\]+/g, '_');
+    const filePath = `datasets/${safeDatasetSlug}/${safeFileName}`;
 
-    const existing = await query(`SELECT id FROM blobs WHERE id = $1`, [blobHash]);
+    const existing = await queryFn(`SELECT id FROM blobs WHERE id = $1`, [blobHash]);
     if (existing.rows.length > 0) {
-        await query(`UPDATE blobs SET last_seen_at = CURRENT_TIMESTAMP WHERE id = $1`, [blobHash]);
-        return;
-    }
-
-    try {
+        await queryFn(`UPDATE blobs SET last_seen_at = CURRENT_TIMESTAMP WHERE id = $1`, [blobHash]);
+    } else {
         let embeddingStr = null;
         const embedText = text.substring(0, MAX_EMBED_CHARS);
 
         if (embedText.length > 20) {
             console.log(`[Embed] ${id}`);
-            const vector = await getEmbedding(embedText);
+            const vector = await embedFn(embedText);
             if (vector) {
                 embeddingStr = `[${vector.join(',')}]`;
             }
         }
 
-        const filePath = `datasets/${datasetSlug}/${fileName}`;
         if (embeddingStr) {
-            const activeModel = getActiveEmbedModel();
-            await query(
-                `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, embedding, embed_model)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7::vector, $8)
+            await queryFn(
+                `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, embedding, embed_model, storage_mode)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7::vector, $8, 'inline')
                  ON CONFLICT (id) DO NOTHING`,
-                [blobHash, repoId, contentBuffer, contentBuffer.length, fileName, filePath, embeddingStr, activeModel]
+                [blobHash, repoId, contentBuffer, contentBuffer.length, safeFileName, filePath, embeddingStr, activeModel]
             );
         } else {
-            await query(
-                `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path)
-                 VALUES ($1, $2, $3, $4, $5, $6)
+            await queryFn(
+                `INSERT INTO blobs (id, repository_id, content, size, file_name, file_path, storage_mode)
+                 VALUES ($1, $2, $3, $4, $5, $6, 'inline')
                  ON CONFLICT (id) DO NOTHING`,
-                [blobHash, repoId, contentBuffer, contentBuffer.length, fileName, filePath]
+                [blobHash, repoId, contentBuffer, contentBuffer.length, safeFileName, filePath]
             );
         }
-    } catch (e) {
-        console.error(`Failed to process ${id}:`, e.message);
     }
+
+    if (hasRepoFiles && snapshotId != null) {
+        await queryFn(
+            `INSERT INTO repo_files (repository_id, file_path, file_name, blob_id, snapshot_id, last_seen_at)
+             VALUES ($1, $2, $3, $4, $5, CURRENT_TIMESTAMP)
+             ON CONFLICT (repository_id, file_path) DO UPDATE SET
+                 file_name = EXCLUDED.file_name,
+                 blob_id = EXCLUDED.blob_id,
+                 snapshot_id = EXCLUDED.snapshot_id,
+                 last_seen_at = CURRENT_TIMESTAMP`,
+            [repoId, filePath, safeFileName, blobHash, snapshotId]
+        );
+    }
+
+    return { status: existing.rows.length > 0 ? 'deduped' : 'inserted', blobHash, filePath, fileName: safeFileName };
 }
 
 async function main() {
-    const opts = parseArgs();
-    const { dataset, config, split, limit, concurrent } = opts;
+    let opts;
+    try {
+        opts = parseArgs();
+    } catch (argErr) {
+        console.error(`❌ ${argErr.message}`);
+        process.exit(1);
+    }
+    const { dataset, config, split, limit, concurrent, offset: cliOffset } = opts;
 
     // Build a unique repo name from dataset + config + split
     const repoName = config !== 'default'
         ? `${dataset.split('/').pop()}-${config}-${split}`
         : `${dataset.split('/').pop()}-${split}`;
 
-    const datasetSlug = dataset.replace('/', '_');
+    const datasetSlug = dataset.replace(/[/\\]+/g, '_');
 
     console.log(`\n╔══════════════════════════════════════════════════╗`);
     console.log(`║  Hugging Face Dataset Ingestion Tool             ║`);
@@ -200,28 +360,36 @@ async function main() {
         console.warn(`⚠ No custom formatter for "${dataset}". Using generic key:value concatenation.`);
     }
 
-    // Get or Create Repo
-    let repoId;
-    const res = await query(`SELECT id FROM repositories WHERE name = $1`, [repoName]);
-    if (res.rows.length > 0) {
-        repoId = res.rows[0].id;
-    } else {
-        const inserted = await query(
-            `INSERT INTO repositories (name, description) VALUES ($1, $2) RETURNING id`,
-            [repoName, `HF dataset: ${dataset} (config: ${config}, split: ${split})`]
-        );
-        repoId = inserted.rows[0].id;
-    }
+    // Atomic Get or Create Repo (prevents concurrent first-import UNIQUE race)
+    const repoRes = await query(
+        `INSERT INTO repositories (name, description)
+         VALUES ($1, $2)
+         ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+         RETURNING id`,
+        [repoName, `HF dataset: ${dataset} (config: ${config}, split: ${split})`]
+    );
+    const repoId = repoRes.rows[0].id;
 
-    // Auto-resume from existing row count
-    let offset = 0;
-    const offsetRes = await query(`SELECT count(*) as count FROM blobs WHERE repository_id = $1`, [repoId]);
-    if (offsetRes.rows.length > 0) {
-        offset = parseInt(offsetRes.rows[0].count, 10);
-        if (offset > 0) console.log(`Resuming from database offset: ${offset}`);
+    // Ensure repo_files membership targets an active published snapshot when migration 006 is active
+    const { hasRepoFiles, snapshotId } = await ensureDatasetPublishedSnapshot(query, repoId);
+
+    // Resolve source-offset checkpoint (explicit --offset or persisted cursor, not raw blob count)
+    let offset = cliOffset !== null ? cliOffset : await readCheckpointOffset(repoName);
+    if (cliOffset !== null) {
+        console.log(`Starting from explicit --offset: ${offset}`);
+    } else if (offset > 0) {
+        console.log(`Resuming from checkpoint offset: ${offset}`);
+    } else {
+        const blobRes = await query(`SELECT count(*)::int as count FROM blobs WHERE repository_id = $1`, [repoId]);
+        const existingCount = Number(blobRes?.rows?.[0]?.count || 0);
+        if (existingCount > 0) {
+            console.warn(`⚠ Found ${existingCount} existing blobs for ${repoName} without a checkpoint file. Starting from offset 0 (pass --offset=N to resume from a specific source row).`);
+        }
     }
 
     let totalProcessed = 0;
+    let failedRows = 0;
+    let fetchFailed = false;
     const batchSize = 100;
     const startTime = Date.now();
 
@@ -239,6 +407,7 @@ async function main() {
                 rows = await fetchDatasetRows(dataset, config, split, offset, fetchCount);
             } catch (e2) {
                 console.error(`Retry failed: ${e2.message}. Stopping.`);
+                fetchFailed = true;
                 break;
             }
         }
@@ -248,30 +417,55 @@ async function main() {
             break;
         }
 
-        // Process concurrently
+        let batchFailures = 0;
+        // Process concurrently and inspect every settled outcome
         for (let i = 0; i < rows.length; i += concurrent) {
             const chunk = rows.slice(i, i + concurrent);
-            const promises = chunk.map(r => processRow(r.row, repoId, datasetSlug, formatter));
-            await Promise.allSettled(promises);
+            const settled = await Promise.allSettled(
+                chunk.map((r, j) => processRow(r.row, repoId, datasetSlug, formatter, {
+                    rowIndex: offset + i + j,
+                    hasRepoFiles,
+                    snapshotId
+                }))
+            );
+            for (const outcome of settled) {
+                if (outcome.status === 'rejected') {
+                    batchFailures++;
+                    failedRows++;
+                    console.error(`Failed processing dataset row: ${outcome.reason?.message || outcome.reason}`);
+                }
+            }
         }
 
         totalProcessed += rows.length;
         offset += rows.length;
 
+        if (batchFailures === 0) {
+            await writeCheckpointOffset(repoName, { offset, dataset, config, split });
+        }
+
         // Progress report every 500 rows
         if (totalProcessed % 500 < batchSize) {
             const elapsed = ((Date.now() - startTime) / 1000 / 60).toFixed(1);
             const rate = (totalProcessed / (Date.now() - startTime) * 60000).toFixed(0);
-            console.log(`── Progress: ${totalProcessed.toLocaleString()} rows | ${elapsed} min | ${rate} rows/min ──`);
+            console.log(`── Progress: ${totalProcessed.toLocaleString()} rows | ${elapsed} min | ${rate} rows/min | failed=${failedRows} ──`);
         }
     }
 
     const totalTime = ((Date.now() - startTime) / 1000 / 60).toFixed(1);
-    console.log(`\n✅ Import complete! Processed ${totalProcessed.toLocaleString()} rows in ${totalTime} min.`);
+    if (failedRows > 0 || fetchFailed) {
+        console.error(`\n⚠ Import finished with errors! Processed ${totalProcessed.toLocaleString()} rows in ${totalTime} min (failedRows=${failedRows}, fetchFailed=${fetchFailed}).`);
+        process.exitCode = 1;
+    } else {
+        console.log(`\n✅ Import complete! Processed ${totalProcessed.toLocaleString()} rows in ${totalTime} min.`);
+    }
     await pool.end();
 }
 
-main().catch(err => {
-    console.error('Fatal Error:', err);
-    process.exit(1);
-});
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isDirectRun) {
+    main().catch(err => {
+        console.error('Fatal Error:', err);
+        process.exit(1);
+    });
+}

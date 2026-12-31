@@ -60,6 +60,43 @@ export const EXCLUDED_ALL_REPOS = [
     'openai-cookbook', 'beeai-framework', 'GenAI_Agents'
 ];
 
+const OPERATIONAL_VERIFIER_REASONS = new Set([
+    'systemone_error',
+    'invalid_systemone_response',
+    'second_chair_error',
+    'second_chair_busy',
+    'verifier_unavailable',
+    'verifier_disabled'
+]);
+
+export function classifyTagOutcome(outcome) {
+    if (!outcome) return 'failed';
+    if ((outcome.status === 'approved' || outcome.status === 'unverified') && outcome.result) {
+        return 'processed';
+    }
+    const v = outcome.verification;
+    const reason = outcome.reason || outcome.errorReason || v?.reason || v?.errorReason;
+    if (
+        outcome.isOperationalError === true ||
+        v?.isOperationalError === true ||
+        (reason && OPERATIONAL_VERIFIER_REASONS.has(reason))
+    ) {
+        return 'failed';
+    }
+    if (outcome.status === 'denied') return 'denied';
+    return 'failed';
+}
+
+export async function detectRepoFilesTable(queryFn = (sql, params) => pool.query(sql, params)) {
+    try {
+        const regRes = await queryFn(`SELECT to_regclass('public.repo_files') AS tbl`);
+        return Boolean(regRes?.rows?.[0]?.tbl);
+    } catch (err) {
+        console.error(`[Tagger] Failed probing public.repo_files: ${err.message}`);
+        throw err;
+    }
+}
+
 export function buildHomelabTagQuery({ repoFilter = null, limit = null, useRepoFiles = false } = {}) {
     const params = [];
     let repoClause = '';
@@ -125,7 +162,7 @@ export function buildHomelabTagQuery({ repoFilter = null, limit = null, useRepoF
         WITH latest_blobs AS (
             ${latestCteBody}
         )
-        SELECT b.id, b.file_name, b.file_path, b.size, b.repo_name
+        SELECT b.id, b.file_name, b.file_path, b.size, b.summary, b.repo_name
         FROM latest_blobs b
         WHERE b.size >= 40
           AND b.size < 50000
@@ -200,7 +237,15 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
     }, 15_000);
     logInterval.unref?.();
 
-    const queue = [...blobs];
+    const seenIds = new Set();
+    const queue = [];
+    for (const blob of blobs) {
+        if (!blob || blob.id == null) continue;
+        const key = String(blob.id);
+        if (seenIds.has(key)) continue;
+        seenIds.add(key);
+        queue.push(blob);
+    }
     const workers = Array.from({ length: concurrency }, async () => {
         while (queue.length > 0) {
             const blob = queue.shift();
@@ -299,14 +344,19 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
 
             try {
                 const outcome = await generateTags(content, blob.file_name || 'unknown', { verifier });
-                if ((outcome.status === 'approved' || outcome.status === 'unverified') && outcome.result) {
+                const classification = classifyTagOutcome(outcome);
+                if (classification === 'processed') {
                     const taggedSummary = `${outcome.result.summary} [${outcome.result.tags.join(', ')}]`;
-                    await pool.query(
-                        `UPDATE blobs SET summary = $1 WHERE id = $2`,
-                        [taggedSummary, blob.id]
+                    const updRes = await pool.query(
+                        `UPDATE blobs SET summary = $1 WHERE id = $2 AND summary IS NOT DISTINCT FROM $3`,
+                        [taggedSummary, blob.id, blob.summary ?? null]
                     );
-                    processed++;
-                } else if (outcome.status === 'denied') {
+                    if ((updRes?.rowCount ?? updRes?.rows?.length ?? 0) > 0) {
+                        processed++;
+                    } else {
+                        skipped++;
+                    }
+                } else if (classification === 'denied') {
                     denied++;
                     if (denied <= 5) {
                         const v = outcome.verification || {};
@@ -314,6 +364,10 @@ async function processBlobs(blobs, verifier, concurrency = CONCURRENCY) {
                     }
                 } else {
                     failed++;
+                    if (failed <= 5) {
+                        const v = outcome?.verification || {};
+                        console.warn(`[Tagger] Failed ${blob.repo_name}/${blob.file_path}: reason=${outcome?.reason || outcome?.errorReason || v.reason || v.errorReason || outcome?.status}`);
+                    }
                 }
             } catch (e) {
                 failed++;
@@ -440,13 +494,7 @@ async function main() {
     console.log(`Concurrency: ${activeConcurrency}`);
 
     // Detect migration 006 schema so renamed/shared blobs use repo_files membership
-    let useRepoFiles = false;
-    try {
-        const regRes = await pool.query(`SELECT to_regclass('public.repo_files') AS tbl`);
-        useRepoFiles = Boolean(regRes.rows?.[0]?.tbl);
-    } catch {
-        useRepoFiles = false;
-    }
+    const useRepoFiles = await detectRepoFilesTable((sql, p) => pool.query(sql, p));
 
     // Query latest unique code files that need optimized tags
     const { queryText, params } = buildHomelabTagQuery({ repoFilter, limit, useRepoFiles });

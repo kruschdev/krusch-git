@@ -60,12 +60,105 @@ const ROOT_DIRS = [
 ];
 
 const HOMELAB_ROOT = path.join(MONOREPO_ROOT, 'projects');
+const VALID_PROJECT_RE = /^[a-zA-Z0-9._-]+$/;
+
+export function parseSyncAllArgs(argv = process.argv.slice(2)) {
+    let singleProject = null;
+    const projectFlag = argv.find((a) => a === '--project' || a.startsWith('--project='));
+    if (projectFlag !== undefined) {
+        if (projectFlag === '--project') {
+            const idx = argv.indexOf('--project');
+            singleProject = argv[idx + 1] ?? '';
+        } else {
+            singleProject = projectFlag.slice('--project='.length);
+        }
+        singleProject = String(singleProject).trim();
+        if (!singleProject || singleProject === '.' || singleProject === '..' || !VALID_PROJECT_RE.test(singleProject)) {
+            throw new Error(`Invalid --project value "${singleProject}": must match /^[a-zA-Z0-9._-]+$/ and not be "." or ".."`);
+        }
+    }
+
+    let parallel = 3;
+    const parallelFlag = argv.find((a) => a === '--parallel' || a.startsWith('--parallel='));
+    if (parallelFlag !== undefined) {
+        const rawParallel = parallelFlag === '--parallel'
+            ? (argv[argv.indexOf('--parallel') + 1] ?? '')
+            : parallelFlag.slice('--parallel='.length);
+        const trimmed = String(rawParallel).trim();
+        if (!/^\d+$/.test(trimmed)) {
+            throw new Error(`Invalid --parallel value "${trimmed}": expected a positive safe integer >= 1`);
+        }
+        const parsed = Number(trimmed);
+        if (!Number.isSafeInteger(parsed) || parsed < 1) {
+            throw new Error(`Invalid --parallel value "${trimmed}": expected a positive safe integer >= 1`);
+        }
+        parallel = parsed;
+    }
+
+    return { singleProject, parallel };
+}
+
+export function resolveSingleProjectTask(singleProject, { homelabRoot = HOMELAB_ROOT, rootDirs = ROOT_DIRS } = {}) {
+    if (!singleProject || singleProject === '.' || singleProject === '..' || !VALID_PROJECT_RE.test(singleProject)) {
+        throw new Error(`Invalid --project value "${singleProject || ''}"`);
+    }
+    const rootDirMatch = rootDirs.find((d) => d.name === singleProject);
+    if (rootDirMatch) {
+        return rootDirMatch;
+    }
+    const resolvedBase = path.resolve(homelabRoot);
+    const resolvedTarget = path.resolve(resolvedBase, singleProject);
+    const rel = path.relative(resolvedBase, resolvedTarget);
+    if (!rel || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) {
+        throw new Error(`Project path escapes HOMELAB_ROOT: ${singleProject}`);
+    }
+    return { name: singleProject, path: resolvedTarget };
+}
+
+export function runSyncScriptStreaming(syncScript, targetPath, { spawnImpl, timeoutMs = 3600_000, env = process.env } = {}) {
+    return new Promise((resolve, reject) => {
+        const child = spawnImpl(process.execPath, [syncScript, targetPath], {
+            stdio: 'inherit',
+            env: { ...env }
+        });
+        let timedOut = false;
+        let killTimer = null;
+        const timer = setTimeout(() => {
+            timedOut = true;
+            child.kill('SIGTERM');
+            killTimer = setTimeout(() => {
+                try {
+                    child.kill('SIGKILL');
+                } catch (killErr) {
+                    console.warn(`[sync_all_projects] SIGKILL failed for ${targetPath}: ${killErr.message}`);
+                }
+            }, 5_000);
+            killTimer.unref?.();
+        }, timeoutMs);
+        timer.unref?.();
+
+        const clearTimers = () => {
+            clearTimeout(timer);
+            if (killTimer) clearTimeout(killTimer);
+        };
+
+        child.on('error', (err) => {
+            clearTimers();
+            reject(err);
+        });
+        child.on('close', (code, signal) => {
+            clearTimers();
+            if (timedOut) {
+                return reject(new Error(`sync_to_pg.js timed out after ${timeoutMs}ms for ${targetPath}`));
+            }
+            if (code === 0) resolve();
+            else reject(new Error(`sync_to_pg.js exited with code ${code} (signal=${signal || 'none'})`));
+        });
+    });
+}
 
 async function main() {
-    const { execFile } = await import('child_process');
-    const { promisify } = await import('util');
-    const exec = promisify(execFile);
-
+    const { spawn } = await import('child_process');
     const syncScript = path.join(__dirname, 'sync_to_pg.js');
 
     if (process.argv.includes('--help') || process.argv.includes('-h')) {
@@ -84,12 +177,14 @@ Environment Variables:
         process.exit(0);
     }
 
-    const projectFlag = process.argv.find(a => a.startsWith('--project='));
-    const singleProject = projectFlag ? projectFlag.split('=')[1]?.trim() : null;
-
-    // Parse --parallel=N flag (default 3)
-    const parallelFlag = process.argv.find(a => a.startsWith('--parallel='));
-    const PARALLEL = Math.max(1, parseInt(parallelFlag?.split('=')[1] || '3', 10));
+    let parsedArgs;
+    try {
+        parsedArgs = parseSyncAllArgs(process.argv.slice(2));
+    } catch (argErr) {
+        console.error(`❌ ${argErr.message}`);
+        process.exit(1);
+    }
+    const { singleProject, parallel: PARALLEL } = parsedArgs;
 
     console.log(`=== Batch Sync: ${singleProject ? `Project [${singleProject}]` : 'All Active Projects'} (parallel=${PARALLEL}) ===\n`);
 
@@ -105,12 +200,11 @@ Environment Variables:
             const run = (async () => {
                 try {
                     console.log(`\n📦 Syncing: ${task.name}`);
-                    const { stdout, stderr } = await exec('node', [syncScript, task.path], {
-                        timeout: 3600_000,
-                        env: { ...process.env }
+                    await runSyncScriptStreaming(syncScript, task.path, {
+                        spawnImpl: spawn,
+                        timeoutMs: 3600_000,
+                        env: process.env
                     });
-                    if (stdout) console.log(stdout);
-                    if (stderr) console.error(stderr);
                     results.success++;
                 } catch (err) {
                     console.error(`❌ Failed to sync ${task.name}: ${err.message}`);
@@ -137,25 +231,35 @@ Environment Variables:
         'Brain3', 'searxng', 'dbos-worker', 'LEANN'
     ]);
 
-    // Discover all active project directories in HOMELAB_ROOT
-    let discoveredProjects = [];
-    try {
-        const entries = await fs.promises.readdir(HOMELAB_ROOT, { withFileTypes: true });
-        for (const entry of entries) {
-            if ((entry.isDirectory() || entry.isSymbolicLink()) && !EXCLUDED_SCAN.has(entry.name) && !entry.name.startsWith('.')) {
-                discoveredProjects.push(entry.name);
-            }
-        }
-    } catch (err) {
-        console.error('[sync_all_projects] Failed to read HOMELAB_ROOT:', err);
-        throw err;
-    }
-
     let allTasks;
     if (singleProject) {
-        const rootDirMatch = ROOT_DIRS.find(d => d.name === singleProject);
-        allTasks = [rootDirMatch || { name: singleProject, path: path.join(HOMELAB_ROOT, singleProject) }];
+        let task;
+        try {
+            task = resolveSingleProjectTask(singleProject);
+        } catch (err) {
+            console.error(`❌ ${err.message}`);
+            process.exit(1);
+        }
+        if (!fs.existsSync(task.path)) {
+            console.error(`❌ Explicit target project not found: ${task.name} (${task.path})`);
+            process.exit(1);
+        }
+        allTasks = [task];
     } else {
+        // Discover all active project directories in HOMELAB_ROOT
+        let discoveredProjects = [];
+        try {
+            const entries = await fs.promises.readdir(HOMELAB_ROOT, { withFileTypes: true });
+            for (const entry of entries) {
+                if ((entry.isDirectory() || entry.isSymbolicLink()) && !EXCLUDED_SCAN.has(entry.name) && !entry.name.startsWith('.')) {
+                    discoveredProjects.push(entry.name);
+                }
+            }
+        } catch (err) {
+            console.error('[sync_all_projects] Failed to read HOMELAB_ROOT:', err);
+            throw err;
+        }
+
         // Union of explicit canonical projects + auto-discovered homelab projects
         const allProjectNames = Array.from(new Set([...PROJECTS, ...discoveredProjects])).sort();
 
@@ -163,17 +267,14 @@ Environment Variables:
         allTasks = [
             ...allProjectNames.map(p => ({ name: p, path: path.join(HOMELAB_ROOT, p) })),
             ...ROOT_DIRS.map(d => ({ name: d.name, path: d.path }))
-        ];
-    }
-
-    allTasks = allTasks.filter(task => {
-        if (fs.existsSync(task.path)) {
-            return true;
-        } else {
+        ].filter(task => {
+            if (fs.existsSync(task.path)) {
+                return true;
+            }
             console.log(`⚠️  Skipping missing project/directory: ${task.name} (${task.path})`);
             return false;
-        }
-    });
+        });
+    }
 
     const results = await syncWithConcurrency(allTasks);
 
@@ -185,7 +286,7 @@ Environment Variables:
         GROUP BY r.name
         ORDER BY blobs DESC
     `);
-    
+
     console.log('\n=== Sync Summary ===');
     console.log('Project'.padEnd(30) + 'Blobs'.padStart(8) + 'Embedded'.padStart(10));
     console.log('-'.repeat(48));
@@ -194,13 +295,18 @@ Environment Variables:
     }
 
     await pool.end();
-    console.log(`\n✅ Batch sync complete! (${results.success} succeeded, ${results.failed} failed)`);
     if (results.failed > 0) {
+        console.error(`\n⚠ Batch sync finished with errors (${results.success} succeeded, ${results.failed} failed)`);
         process.exitCode = 1;
+    } else {
+        console.log(`\n✅ Batch sync complete! (${results.success} succeeded, ${results.failed} failed)`);
     }
 }
 
-main().catch(err => {
-    console.error('Fatal:', err);
-    process.exit(1);
-});
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isDirectRun) {
+    main().catch(err => {
+        console.error('Fatal:', err);
+        process.exit(1);
+    });
+}
