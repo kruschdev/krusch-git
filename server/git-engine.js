@@ -604,7 +604,36 @@ function isSensitiveRow(row) {
 }
 
 const NON_SPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
+const NON_SPACED_SCRIPT_RUN_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]+|[^\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]+/gu;
 const UNICODE_TOKEN_RE = /[\p{L}\p{N}\p{M}_-]+/gu;
+const UNICODE_ALNUM_RE = /[\p{L}\p{N}]/u;
+
+function escapeRegExp(str) {
+    return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function buildMixedScriptBoundaryRe(term) {
+    const runs = term.match(NON_SPACED_SCRIPT_RUN_RE);
+    if (!runs || runs.length === 0) return null;
+    let pattern = '';
+    for (let i = 0; i < runs.length; i++) {
+        const run = runs[i];
+        if (NON_SPACED_SCRIPT_RE.test(run)) {
+            pattern += escapeRegExp(run);
+        } else {
+            const prevIsNonSpaced = i > 0 && NON_SPACED_SCRIPT_RE.test(runs[i - 1]);
+            const nextIsNonSpaced = i < runs.length - 1 && NON_SPACED_SCRIPT_RE.test(runs[i + 1]);
+            if (!prevIsNonSpaced && /^[\p{L}\p{N}\p{M}]/u.test(run)) {
+                pattern += '(?<![\\p{L}\\p{N}\\p{M}])';
+            }
+            pattern += escapeRegExp(run);
+            if (!nextIsNonSpaced && /[\p{L}\p{N}\p{M}]$/u.test(run)) {
+                pattern += '(?![\\p{L}\\p{N}\\p{M}])';
+            }
+        }
+    }
+    return new RegExp(pattern, 'u');
+}
 
 export function filterHydraRowsForSearchType(rows, queryText, searchType = 'hybrid') {
     const safeRows = Array.isArray(rows) ? rows : [];
@@ -612,8 +641,14 @@ export function filterHydraRowsForSearchType(rows, queryText, searchType = 'hybr
     const rawLower = String(queryText || '').normalize('NFC').trim().toLowerCase();
     if (!rawLower) return safeRows;
     const tokens = rawLower.match(UNICODE_TOKEN_RE) || [];
-    const terms = tokens.length > 0 ? tokens : [rawLower];
-    const useRawFallback = tokens.length === 0;
+    const useRawFallback = tokens.length === 0 || !tokens.some(tok => UNICODE_ALNUM_RE.test(tok));
+    const terms = useRawFallback ? [rawLower] : tokens;
+    const termMatchers = useRawFallback
+        ? null
+        : terms.map((term) => ({
+            term,
+            mixedRe: NON_SPACED_SCRIPT_RE.test(term) ? buildMixedScriptBoundaryRe(term) : null
+        }));
     return safeRows.filter((row) => {
         const haystack = [
             row?.file_path,
@@ -633,10 +668,10 @@ export function filterHydraRowsForSearchType(rows, queryText, searchType = 'hybr
                 }
             }
         }
-        return terms.every((term) => {
+        return termMatchers.every(({ term, mixedRe }) => {
             if (haystackTokens.has(term)) return true;
-            if (NON_SPACED_SCRIPT_RE.test(term)) {
-                return haystack.includes(term);
+            if (mixedRe) {
+                return mixedRe.test(haystack);
             }
             return false;
         });
@@ -2308,6 +2343,13 @@ function doesEdgeTargetMatchFile(sourcePath, targetPath, targetFilePath) {
         const aliasClean = aliasNorm.replace(/^\.\//, '').replace(/\/+$/, '');
         if (matchesExactResolved(aliasClean)) return true;
         if (matchesExactResolved(`src/${aliasClean}`)) return true;
+        const srcIdx = cleanTargetFile.indexOf('/src/');
+        if (srcIdx > 0) {
+            const pkgPrefix = cleanTargetFile.slice(0, srcIdx);
+            if (cleanSource.startsWith(`${pkgPrefix}/`) && matchesExactResolved(`${pkgPrefix}/src/${aliasClean}`)) {
+                return true;
+            }
+        }
         if (aliasClean.includes('/')) {
             if (cleanTargetFile.endsWith(`/${aliasClean}`)) return true;
             if (hasKnownExt && targetWithoutExt.endsWith(`/${aliasClean}`)) return true;

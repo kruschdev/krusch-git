@@ -1209,6 +1209,199 @@ test('Round 3 [P1]: filterHydraRowsForSearchType preserves Unicode terms and tok
     assert.equal(filterHydraRowsForSearchType(rows, '用户 auth', 'hybrid').length, rows.length);
 });
 
+test('Round 4 [P0]: numeric-string repo name never queries PG repository_id after transient outage', async () => {
+    const pgQueries = [];
+    const seenCollections = [];
+    await withMockHttpServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            seenCollections.push(body.collection);
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({
+                success: true,
+                data: {
+                    chunks: [{
+                        id: '42::src/auth.js',
+                        source_id: '42::src/auth.js',
+                        title: '42/src/auth.js',
+                        score: 0.95,
+                        text: 'export function namedRepoFortyTwo() {}',
+                        metadata: {
+                            repo: '42',
+                            file_path: 'src/auth.js',
+                            symbols_json: JSON.stringify([{
+                                symbol_name: 'namedRepoFortyTwo',
+                                symbol_type: 'function',
+                                start_line: 1,
+                                end_line: 1
+                            }])
+                        }
+                    }],
+                    graph_context: { query_paths: [], chunk_relations: [] }
+                }
+            }));
+        });
+    }, async (hydraUrl) => {
+        const prevEnv = {
+            HYDRADB_GIT_SYNC: process.env.HYDRADB_GIT_SYNC,
+            HYDRADB_BASE_URL: process.env.HYDRADB_BASE_URL,
+            HYDRADB_API_KEY: process.env.HYDRADB_API_KEY
+        };
+        process.env.HYDRADB_GIT_SYNC = 'true';
+        process.env.HYDRADB_BASE_URL = hydraUrl;
+        process.env.HYDRADB_API_KEY = 'test-hydra-key';
+        try {
+            let lookupFailedOnce = false;
+            await withStubbedPoolQuery(async (sql, params) => {
+                pgQueries.push({ sql, params });
+                if (!lookupFailedOnce && /SELECT id FROM repositories WHERE name = \$1/i.test(sql)) {
+                    lookupFailedOnce = true;
+                    throw new Error('connect ECONNREFUSED 127.0.0.1:5432');
+                }
+                // Simulate PG recovering immediately with a DIFFERENT repo at id=42
+                if (/has_snapshots/i.test(sql)) {
+                    return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+                }
+                return {
+                    rows: [{
+                        symbol_name: 'WRONG_REPO_ID_42',
+                        symbol_type: 'function',
+                        start_line: 1,
+                        end_line: 1
+                    }]
+                };
+            }, async () => {
+                const res = await dispatchGitTool('krusch_git_dependency_graph', {
+                    repo: '42',
+                    file_path: 'src/auth.js'
+                });
+                assert.equal(res.isError, undefined);
+                assert.match(res.content[0].text, /namedRepoFortyTwo/);
+                assert.doesNotMatch(res.content[0].text, /WRONG_REPO_ID_42/);
+            });
+            assert.equal(pgQueries.length, 1, 'Expected only the initial failed name lookup, zero post-outage PG queries');
+            assert.deepEqual(seenCollections, ['42']);
+        } finally {
+            for (const [k, v] of Object.entries(prevEnv)) {
+                if (v === undefined) delete process.env[k];
+                else process.env[k] = v;
+            }
+        }
+    });
+
+    // Without HydraDB enabled, PG outage must still rethrow (returned as isError)
+    const prevSync = process.env.HYDRADB_GIT_SYNC;
+    delete process.env.HYDRADB_GIT_SYNC;
+    try {
+        const res = await withStubbedPoolQuery(async () => {
+            throw new Error('connect ECONNREFUSED 127.0.0.1:5432');
+        }, async () => {
+            return dispatchGitTool('krusch_git_dependency_graph', {
+                repo: '42',
+                file_path: 'src/auth.js'
+            });
+        });
+        assert.equal(res.isError, true);
+    } finally {
+        if (prevSync !== undefined) process.env.HYDRADB_GIT_SYNC = prevSync;
+    }
+});
+
+test('Round 4 [P1]: nested monorepo src/ aliases match within package and reject cross-package imports', async () => {
+    const cfgGraph = await getSymbolGraph('packages/web/src/config.js', 5, {
+        queryFn: async (sql) => {
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'packages/web/src/app.js', target_path: '@/config', relation: 'imports', symbols: ['cfg'] },
+                        { source_path: 'packages/other/src/app.js', target_path: '@/config', relation: 'imports', symbols: ['wrongCfg'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    assert.deepEqual(cfgGraph.dependents.map(d => d.source_path), ['packages/web/src/app.js']);
+
+    const widgetsIndexGraph = await getSymbolGraph('packages/web/src/widgets/index.js', 5, {
+        queryFn: async (sql) => {
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'packages/web/src/app.js', target_path: '~/widgets', relation: 'imports', symbols: ['Widgets'] },
+                        { source_path: 'packages/other/src/app.js', target_path: '~/widgets', relation: 'imports', symbols: ['wrongWidgets'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    assert.deepEqual(widgetsIndexGraph.dependents.map(d => d.source_path), ['packages/web/src/app.js']);
+
+    const srcIndexGraph = await getSymbolGraph('packages/web/src/index.js', 5, {
+        queryFn: async (sql) => {
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'packages/web/src/app.js', target_path: '@/', relation: 'imports', symbols: ['Root'] },
+                        { source_path: 'packages/other/src/app.js', target_path: '@/', relation: 'imports', symbols: ['wrongRoot'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    assert.deepEqual(srcIndexGraph.dependents.map(d => d.source_path), ['packages/web/src/app.js']);
+
+    const rootAuthGraph = await getSymbolGraph('auth.js', 5, {
+        queryFn: async (sql) => {
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'packages/web/src/app.js', target_path: '@/billing/auth.js', relation: 'imports', symbols: ['wrongAuth'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    assert.deepEqual(rootAuthGraph.dependents, []);
+});
+
+test('Round 4 [P1]: filterHydraRowsForSearchType enforces Latin boundaries in mixed-script terms and handles operator queries', () => {
+    const rows = [
+        { file_path: 'a.js', file_name: 'a.js', summary: '用户café' },
+        { file_path: 'b.js', file_name: 'b.js', summary: '用户caféteria' },
+        { file_path: 'c.js', file_name: 'c.js', summary: '处理登录API' },
+        { file_path: 'd.js', file_name: 'd.js', summary: '登录APIClient' },
+        { file_path: 'e.js', file_name: 'e.js', summary: 'x->y' },
+        { file_path: 'f.js', file_name: 'f.js', summary: 'a - b' }
+    ];
+
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, '用户café', 'keyword').map(r => r.file_path),
+        ['a.js']
+    );
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, '用户cafe\u0301', 'keyword').map(r => r.file_path),
+        ['a.js']
+    );
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, '登录API', 'keyword').map(r => r.file_path),
+        ['c.js']
+    );
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, '->', 'keyword').map(r => r.file_path),
+        ['e.js']
+    );
+});
+
 after(async () => {
     await pool.end();
 });

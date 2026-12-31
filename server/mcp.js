@@ -24,7 +24,7 @@ import {
 
 import { getEmbedding, PRIORITY } from '../lib/embedding.js';
 import { findUnattestedIdentifiers } from '../lib/graph-bridge.js';
-import { isHydraGitEnabled, searchHydraCodeBlobs } from '../lib/hydradb-bridge.js';
+import { isHydraGitEnabled, searchHydraCodeBlobs, getHydraSymbolGraph } from '../lib/hydradb-bridge.js';
 import { pool } from '../db/pool.js';
 import { existsSync } from 'node:fs';
 import fs from 'fs/promises';
@@ -1050,6 +1050,7 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             if (preservedRepoName) assertNoNullByte(preservedRepoName, 'repo');
             const hasExplicitRepo = Boolean(preservedRepoName || (repository_id !== undefined && repository_id !== null));
             let resolvedRepoId = null;
+            let forceHydraGraphByName = false;
             try {
                 resolvedRepoId = await resolveRepoId(repoParam, repository_id);
             } catch (pgErr) {
@@ -1063,6 +1064,7 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                         resolvedRepoId = parsed;
                     } else {
                         resolvedRepoId = preservedRepoName;
+                        forceHydraGraphByName = true;
                     }
                 } else {
                     throw pgErr;
@@ -1131,9 +1133,13 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
                 }
             }
 
-            const graph = await getSymbolGraph(targetFilePath, resolvedRepoId, {
-                repoName: repoParam || undefined
-            });
+            const graph = forceHydraGraphByName
+                ? await getHydraSymbolGraph(targetFilePath, preservedRepoName, {
+                    repoName: preservedRepoName
+                })
+                : await getSymbolGraph(targetFilePath, resolvedRepoId, {
+                    repoName: repoParam || undefined
+                });
             let output = `=== 🕸️ Dependency Graph for ${targetFilePath}${targetSymbol ? ` (focus: ${targetSymbol})` : ''} ===\n\n`;
 
             if (targetSymbol) {
