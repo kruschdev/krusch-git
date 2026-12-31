@@ -603,21 +603,43 @@ function isSensitiveRow(row) {
     );
 }
 
+const NON_SPACED_SCRIPT_RE = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u;
+const UNICODE_TOKEN_RE = /[\p{L}\p{N}\p{M}_-]+/gu;
+
 export function filterHydraRowsForSearchType(rows, queryText, searchType = 'hybrid') {
     const safeRows = Array.isArray(rows) ? rows : [];
     if (searchType !== 'keyword') return safeRows;
-    const rawLower = String(queryText || '').trim().toLowerCase();
+    const rawLower = String(queryText || '').normalize('NFC').trim().toLowerCase();
     if (!rawLower) return safeRows;
-    const tokens = rawLower.split(/[^a-z0-9_]+/).filter(Boolean);
+    const tokens = rawLower.match(UNICODE_TOKEN_RE) || [];
     const terms = tokens.length > 0 ? tokens : [rawLower];
+    const useRawFallback = tokens.length === 0;
     return safeRows.filter((row) => {
         const haystack = [
             row?.file_path,
             row?.file_name,
             row?.summary,
             row?.symbol_spine
-        ].filter(Boolean).join(' ').toLowerCase();
-        return terms.every(term => haystack.includes(term));
+        ].filter(Boolean).join(' ').normalize('NFC').toLowerCase();
+        if (useRawFallback) {
+            return terms.every(term => haystack.includes(term));
+        }
+        const haystackTokens = new Set();
+        for (const tok of haystack.match(UNICODE_TOKEN_RE) || []) {
+            haystackTokens.add(tok);
+            if (tok.includes('_') || tok.includes('-')) {
+                for (const part of tok.split(/[_-]+/)) {
+                    if (part) haystackTokens.add(part);
+                }
+            }
+        }
+        return terms.every((term) => {
+            if (haystackTokens.has(term)) return true;
+            if (NON_SPACED_SCRIPT_RE.test(term)) {
+                return haystack.includes(term);
+            }
+            return false;
+        });
     });
 }
 
@@ -752,9 +774,9 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
     } catch (pgErr) {
         if (isHydraGitEnabled() && textQuery) {
             const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
-            const hydraRows = (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo, { search_type: searchType }))
+            const hydraRows = (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo, { search_type: requestedSearchType }))
                 .filter(r => !isSensitiveRow(r));
-            return filterHydraRowsForSearchType(hydraRows, textQuery, searchType);
+            return filterHydraRowsForSearchType(hydraRows, textQuery, requestedSearchType);
         }
         throw pgErr;
     }
@@ -1223,9 +1245,9 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
         } catch (pgErr) {
             if (isHydraGitEnabled()) {
                 const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
-                const hydraRows = (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo, { search_type: searchType }))
+                const hydraRows = (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo, { search_type: requestedSearchType }))
                     .filter(r => !isSensitiveRow(r));
-                return filterHydraRowsForSearchType(hydraRows, textQuery, searchType);
+                return filterHydraRowsForSearchType(hydraRows, textQuery, requestedSearchType);
             }
             throw pgErr;
         }
@@ -1501,9 +1523,9 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
         } catch (pgErr) {
             if (isHydraGitEnabled() && textQuery) {
                 const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
-                const hydraRows = (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo, { search_type: searchType }))
+                const hydraRows = (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo, { search_type: requestedSearchType }))
                     .filter(r => !isSensitiveRow(r));
-                return filterHydraRowsForSearchType(hydraRows, textQuery, searchType);
+                return filterHydraRowsForSearchType(hydraRows, textQuery, requestedSearchType);
             }
             throw pgErr;
         }
@@ -1801,9 +1823,9 @@ export async function searchBlobs(queryOrVector, limit = 5, repositoryId = null,
         } catch (pgErr) {
             if (isHydraGitEnabled()) {
                 const hydraRepo = await resolveRepoNameForHydra(scopedRepoId);
-                const hydraRows = (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo, { search_type: searchType }))
+                const hydraRows = (await searchHydraCodeBlobs(textQuery, safeLimit, hydraRepo, { search_type: requestedSearchType }))
                     .filter(r => !isSensitiveRow(r));
-                return filterHydraRowsForSearchType(hydraRows, textQuery, searchType);
+                return filterHydraRowsForSearchType(hydraRows, textQuery, requestedSearchType);
             }
             throw pgErr;
         }
@@ -2280,17 +2302,6 @@ function doesEdgeTargetMatchFile(sourcePath, targetPath, targetFilePath) {
         return matchesExactResolved(joined);
     }
 
-    const strippedLead = rawImport.replace(/^\/+/, '');
-    if (matchesExactResolved(strippedLead)) {
-        return true;
-    }
-    if (strippedLead.endsWith(`/${cleanTargetFile}`)) {
-        return true;
-    }
-    if (hasKnownExt && strippedLead.endsWith(`/${targetWithoutExt}`)) {
-        return true;
-    }
-
     if (rawImport.startsWith('@/') || rawImport.startsWith('~/')) {
         const aliasNorm = path.posix.normalize(rawImport.slice(2).replace(/^\/+/, ''));
         if (!aliasNorm || aliasNorm.startsWith('..')) return false;
@@ -2303,6 +2314,17 @@ function doesEdgeTargetMatchFile(sourcePath, targetPath, targetFilePath) {
             if (isIndexFile && targetDir !== '.' && targetDir.endsWith(`/${aliasClean}`)) return true;
         }
         return false;
+    }
+
+    const strippedLead = rawImport.replace(/^\/+/, '');
+    if (matchesExactResolved(strippedLead)) {
+        return true;
+    }
+    if (strippedLead.endsWith(`/${cleanTargetFile}`)) {
+        return true;
+    }
+    if (hasKnownExt && strippedLead.endsWith(`/${targetWithoutExt}`)) {
+        return true;
     }
 
     return false;
@@ -2369,12 +2391,39 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                 const dirPlusBase = escapeIlike(`${dirName}/${baseName}`);
                 const dirBase = path.posix.basename(dirName);
                 const escapedDirBase = escapeIlike(dirBase);
+                const srcPrefixMatch = cleanFilePath.match(/(?:^|\/)src\/(.+)$/);
+                const aliasCandidatesSet = new Set();
+                if (srcPrefixMatch) {
+                    const srcRelPath = srcPrefixMatch[1];
+                    const srcRelNoExt = fileExt ? srcRelPath.slice(0, -fileExt.length) : srcRelPath;
+                    const srcRelDir = path.posix.dirname(srcRelPath);
+                    aliasCandidatesSet.add(`@/${srcRelPath}`);
+                    aliasCandidatesSet.add(`~/${srcRelPath}`);
+                    aliasCandidatesSet.add(`@/${srcRelNoExt}`);
+                    aliasCandidatesSet.add(`~/${srcRelNoExt}`);
+                    if (isIndex) {
+                        if (srcRelDir === '.') {
+                            aliasCandidatesSet.add('@/');
+                            aliasCandidatesSet.add('~/');
+                        } else {
+                            aliasCandidatesSet.add(`@/${srcRelDir}`);
+                            aliasCandidatesSet.add(`@/${srcRelDir}/`);
+                            aliasCandidatesSet.add(`~/${srcRelDir}`);
+                            aliasCandidatesSet.add(`~/${srcRelDir}/`);
+                        }
+                    }
+                }
+                const aliasCandidates = Array.from(aliasCandidatesSet);
                 const dirImportClause = isIndex
                     ? `OR target_path = $10
                        OR target_path = $10 || '/'
                        OR target_path ILIKE '%/' || $10 ESCAPE '\\'
                        OR target_path ILIKE '%/' || $10 || '/' ESCAPE '\\'
-                       OR target_path IN ('.', '..', './', '../')`
+                       OR target_path IN ('.', './')
+                       OR target_path ~ '^(\\.\\./)*\\.\\./?$'`
+                    : '';
+                const aliasImportClause = aliasCandidates.length > 0
+                    ? `OR target_path = ANY($${isIndex ? 11 : 10})`
                     : '';
                 const genericSubParams = [
                     repositoryId,
@@ -2386,7 +2435,8 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                     sameDirRelCandidates,
                     escapedFileBase,
                     escapedBaseName,
-                    ...(isIndex ? [escapedDirBase] : [])
+                    ...(isIndex ? [escapedDirBase] : []),
+                    ...(aliasCandidates.length > 0 ? [aliasCandidates] : [])
                 ];
                 dependentsRes = await queryFn(`
                     SELECT source_path, target_path, relation, symbols
@@ -2412,6 +2462,7 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                                   OR target_path ILIKE '%/' || $9 || '.%' ESCAPE '\\'
                               )
                           )
+                          ${aliasImportClause}
                           ${dirImportClause}
                       )
                     ORDER BY source_path ASC, relation ASC, id DESC
@@ -2419,7 +2470,8 @@ export async function getSymbolGraph(filePath, repositoryId, options = {}) {
                 `, genericSubParams);
             } else {
                 const rootDirImportClause = isIndex
-                    ? `OR target_path IN ('.', '..', './', '../')`
+                    ? `OR target_path IN ('.', './')
+                       OR target_path ~ '^(\\.\\./)*\\.\\./?$'`
                     : '';
                 dependentsRes = await queryFn(`
                     SELECT source_path, target_path, relation, symbols

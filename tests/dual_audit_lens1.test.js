@@ -15,7 +15,8 @@ import {
     resolveBlobContent,
     resolveBlobContentWithMeta,
     resolveSymbolSnippet,
-    searchBlobs
+    searchBlobs,
+    filterHydraRowsForSearchType
 } from '../server/git-engine.js';
 import { app, shutdown as httpShutdown } from '../server/index.js';
 import { dispatchGitTool, shutdown as mcpShutdown } from '../server/mcp.js';
@@ -911,11 +912,301 @@ test('Round 2 [P1]: nonexistent numeric repository_id is rejected even when Hydr
                 () => dispatchGitTool('krusch_git_file_symbols', { repository_id: 99999, file_path: 'index.js' }),
                 /Repository '99999' not found/
             );
+            await assert.rejects(
+                () => dispatchGitTool('krusch_git_dependency_graph', { repository_id: 99999, file_path: 'src/auth.js' }),
+                /Repository '99999' not found/
+            );
         });
     } finally {
         if (prevSync === undefined) delete process.env.HYDRADB_GIT_SYNC;
         else process.env.HYDRADB_GIT_SYNC = prevSync;
     }
+});
+
+test('Round 3 [P1]: alias suffix checks never match root or unrelated directories', async () => {
+    const rootAuthGraph = await getSymbolGraph('auth.js', 5, {
+        queryFn: async (sql) => {
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'src/a.js', target_path: '@/billing/auth.js', relation: 'imports', symbols: ['billAuth'] },
+                        { source_path: 'src/b.js', target_path: '~/billing/auth', relation: 'imports', symbols: ['billAuth2'] },
+                        { source_path: 'src/c.js', target_path: '@/auth.js', relation: 'imports', symbols: ['rootAlias'] },
+                        { source_path: 'src/d.js', target_path: '~/auth', relation: 'imports', symbols: ['rootTilde'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    assert.deepEqual(
+        rootAuthGraph.dependents.map(d => d.source_path).sort(),
+        ['src/c.js', 'src/d.js']
+    );
+
+    const adminAuthGraph = await getSymbolGraph('src/admin/auth.js', 5, {
+        queryFn: async (sql) => {
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'src/a.js', target_path: '@/billing/auth.js', relation: 'imports', symbols: ['billAuth'] },
+                        { source_path: 'src/b.js', target_path: '~/billing/auth', relation: 'imports', symbols: ['billAuth2'] },
+                        { source_path: 'src/c.js', target_path: '@/admin/auth.js', relation: 'imports', symbols: ['okAlias'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    assert.deepEqual(adminAuthGraph.dependents.map(d => d.source_path), ['src/c.js']);
+});
+
+test('Round 3 [P1]: generic-basename SQL admits src-relative aliases and multi-level ancestor index imports', async () => {
+    const wcQueries = [];
+    const wcGraph = await getSymbolGraph('src/widgets/config.js', 5, {
+        queryFn: async (sql, params) => {
+            wcQueries.push({ sql, params });
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'src/pages/home.js', target_path: '@/widgets/config', relation: 'imports', symbols: ['cfg'] },
+                        { source_path: 'src/pages/about.js', target_path: '~/widgets/config.js', relation: 'imports', symbols: ['cfg2'] },
+                        { source_path: 'src/pages/bad.js', target_path: '@/other/config', relation: 'imports', symbols: ['badCfg'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    const wcSql = wcQueries.find(q => /SELECT source_path, target_path/i.test(q.sql));
+    assert.match(wcSql.sql, /target_path = ANY\(\$10\)/);
+    assert.deepEqual(
+        [...wcSql.params[9]].sort(),
+        ['@/widgets/config', '@/widgets/config.js', '~/widgets/config', '~/widgets/config.js']
+    );
+    assert.deepEqual(
+        wcGraph.dependents.map(d => d.source_path).sort(),
+        ['src/pages/about.js', 'src/pages/home.js']
+    );
+
+    const wiQueries = [];
+    const wiGraph = await getSymbolGraph('src/widgets/index.js', 5, {
+        queryFn: async (sql, params) => {
+            wiQueries.push({ sql, params });
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            if (/SELECT source_path, target_path/i.test(sql)) {
+                return {
+                    rows: [
+                        { source_path: 'src/widgets/a/b/c.js', target_path: '../..', relation: 'imports', symbols: ['Widget'] },
+                        { source_path: 'src/pages/home.js', target_path: '@/widgets', relation: 'imports', symbols: ['Widget2'] },
+                        { source_path: 'src/widgets/a/b/bad.js', target_path: '../foo', relation: 'imports', symbols: ['Wrong'] }
+                    ]
+                };
+            }
+            return { rows: [] };
+        }
+    });
+    const wiSql = wiQueries.find(q => /SELECT source_path, target_path/i.test(q.sql));
+    assert.equal(wiSql.params[9], 'widgets');
+    assert.match(wiSql.sql, /target_path = ANY\(\$11\)/);
+    assert.ok(wiSql.params[10].includes('@/widgets'));
+    assert.ok(wiSql.params[10].includes('~/widgets/'));
+
+    const subRegexMatch = wiSql.sql.match(/target_path ~ '([^']+)'/);
+    assert.ok(subRegexMatch, 'Expected PG regex for ancestor index imports');
+    const ancestorRe = new RegExp(subRegexMatch[1].replace(/\\\\/g, '\\'));
+    for (const valid of ['..', '../', '../..', '../../', '../../..', '../../../']) {
+        assert.equal(ancestorRe.test(valid), true, `Expected regex to match ${valid}`);
+    }
+    for (const invalid of ['../foo', '../../foo', '...', '..foo', '.', './']) {
+        assert.equal(ancestorRe.test(invalid), false, `Expected regex NOT to match ${invalid}`);
+    }
+    assert.deepEqual(
+        wiGraph.dependents.map(d => d.source_path).sort(),
+        ['src/pages/home.js', 'src/widgets/a/b/c.js']
+    );
+
+    const rootQueries = [];
+    await getSymbolGraph('index.js', 5, {
+        queryFn: async (sql, params) => {
+            rootQueries.push({ sql, params });
+            if (/has_snapshots/i.test(sql)) return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+            return { rows: [] };
+        }
+    });
+    const rootSql = rootQueries.find(q => /SELECT source_path, target_path/i.test(q.sql));
+    assert.ok(rootSql.sql.includes("target_path ~ '^(\\.\\./)*\\.\\./?$'"));
+});
+
+test('Round 3 [P1]: numeric repository_id graph failover works during PG outage', async () => {
+    const seenCollections = [];
+    await withMockHttpServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+            const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+            seenCollections.push(body.collection);
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({
+                success: true,
+                data: {
+                    chunks: [{
+                        id: '42::src/auth.js',
+                        source_id: '42::src/auth.js',
+                        title: '42/src/auth.js',
+                        score: 0.95,
+                        text: 'export function verifyToken() {}',
+                        metadata: {
+                            repo: '42',
+                            file_path: 'src/auth.js',
+                            symbols_json: JSON.stringify([{
+                                symbol_name: 'verifyToken',
+                                symbol_type: 'function',
+                                start_line: 1,
+                                end_line: 1
+                            }])
+                        }
+                    }],
+                    graph_context: { query_paths: [], chunk_relations: [] }
+                }
+            }));
+        });
+    }, async (hydraUrl) => {
+        const prevEnv = {
+            HYDRADB_GIT_SYNC: process.env.HYDRADB_GIT_SYNC,
+            HYDRADB_BASE_URL: process.env.HYDRADB_BASE_URL,
+            HYDRADB_API_KEY: process.env.HYDRADB_API_KEY
+        };
+        process.env.HYDRADB_GIT_SYNC = 'true';
+        process.env.HYDRADB_BASE_URL = hydraUrl;
+        process.env.HYDRADB_API_KEY = 'test-hydra-key';
+        try {
+            await withStubbedPoolQuery(async () => {
+                throw new Error('connect ECONNREFUSED 127.0.0.1:5432');
+            }, async () => {
+                const res = await dispatchGitTool('krusch_git_dependency_graph', {
+                    repository_id: 42,
+                    file_path: 'src/auth.js'
+                });
+                assert.equal(res.isError, undefined);
+                assert.match(res.content[0].text, /Dependency Graph for src\/auth\.js/);
+                assert.match(res.content[0].text, /verifyToken/);
+            });
+            assert.ok(seenCollections.includes('42'), `Expected collection '42', got ${JSON.stringify(seenCollections)}`);
+        } finally {
+            for (const [k, v] of Object.entries(prevEnv)) {
+                if (v === undefined) delete process.env[k];
+                else process.env[k] = v;
+            }
+        }
+    });
+});
+
+test('Round 3 [P1]: hybrid searchBlobs failover preserves requestedSearchType when embeddings fail', async () => {
+    await withMockHttpServer((req, res) => {
+        const chunks = [];
+        req.on('data', c => chunks.push(c));
+        req.on('end', () => {
+            res.setHeader('Content-Type', 'application/json');
+            res.end(JSON.stringify({
+                success: true,
+                data: {
+                    chunks: [{
+                        id: 'chk-sem',
+                        source_id: 'demo-repo::src/session.js',
+                        title: 'demo-repo/src/session.js',
+                        score: 0.89,
+                        text: 'export function rotateCookie() {}',
+                        metadata: { repo: 'demo-repo', file_path: 'src/session.js', blob_id: 'sem1' }
+                    }],
+                    graph_context: { query_paths: [], chunk_relations: [] }
+                }
+            }));
+        });
+    }, async (hydraUrl) => {
+        const prevEnv = {
+            HYDRADB_GIT_SYNC: process.env.HYDRADB_GIT_SYNC,
+            HYDRADB_BASE_URL: process.env.HYDRADB_BASE_URL,
+            HYDRADB_API_KEY: process.env.HYDRADB_API_KEY
+        };
+        process.env.HYDRADB_GIT_SYNC = 'true';
+        process.env.HYDRADB_BASE_URL = hydraUrl;
+        process.env.HYDRADB_API_KEY = 'test-hydra-key';
+        try {
+            // Case A: getRepoSnapshotState catch block
+            await withStubbedPoolQuery(async () => {
+                throw new Error('connect ECONNREFUSED 127.0.0.1:5432');
+            }, async () => {
+                const hybridRes = await searchBlobs('authentication flow', 5, 1, {
+                    search_type: 'hybrid',
+                    vector: null,
+                    embeddingAttempted: true
+                });
+                assert.equal(hybridRes.length, 1);
+                assert.equal(hybridRes[0].file_path, 'src/session.js');
+
+                const kwRes = await searchBlobs('authentication flow', 5, 1, {
+                    search_type: 'keyword'
+                });
+                assert.equal(kwRes.length, 0);
+            });
+
+            // Case B: keyword SQL catch block after embedding downgrade in hybrid mode
+            await withStubbedPoolQuery(async (sql) => {
+                if (/has_snapshots/i.test(sql)) {
+                    return { rows: [{ active_snapshot_id: null, has_snapshots: false }] };
+                }
+                throw new Error('connect ECONNREFUSED 127.0.0.1:5432');
+            }, async () => {
+                const hybridDowngradedRes = await searchBlobs('authentication flow', 5, 1, {
+                    search_type: 'hybrid',
+                    vector: null,
+                    embeddingAttempted: true
+                });
+                assert.equal(hybridDowngradedRes.length, 1);
+                assert.equal(hybridDowngradedRes[0].file_path, 'src/session.js');
+            });
+        } finally {
+            for (const [k, v] of Object.entries(prevEnv)) {
+                if (v === undefined) delete process.env[k];
+                else process.env[k] = v;
+            }
+        }
+    });
+});
+
+test('Round 3 [P1]: filterHydraRowsForSearchType preserves Unicode terms and token boundaries', () => {
+    const rows = [
+        { file_path: 'src/auth.js', file_name: 'auth.js', summary: 'export function auth() {}' },
+        { file_path: 'src/user-auth.js', file_name: 'user-auth.js', summary: '处理用户登录 auth' },
+        { file_path: 'src/cafeteria.js', file_name: 'cafeteria.js', summary: 'lunch menu' },
+        { file_path: 'src/caféteria.js', file_name: 'caféteria.js', summary: 'accented false positive' },
+        { file_path: 'src/café.js', file_name: 'café.js', summary: 'espresso bar' }
+    ];
+
+    // CJK + ASCII: must NOT match src/auth.js lacking 用户
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, '用户 auth', 'keyword').map(r => r.file_path),
+        ['src/user-auth.js']
+    );
+
+    // Accented token boundary: café must NOT match cafeteria.js or caféteria.js
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, 'café', 'keyword').map(r => r.file_path),
+        ['src/café.js']
+    );
+
+    // NFD decomposed café matches NFC src/café.js
+    assert.deepEqual(
+        filterHydraRowsForSearchType(rows, 'cafe\u0301', 'keyword').map(r => r.file_path),
+        ['src/café.js']
+    );
+
+    // Hybrid mode passes through unfiltered
+    assert.equal(filterHydraRowsForSearchType(rows, '用户 auth', 'hybrid').length, rows.length);
 });
 
 after(async () => {

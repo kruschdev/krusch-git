@@ -228,20 +228,21 @@ async function loadMcpToolkit() {
 
 const { defineMcpTool, registerMcpHandlers, createMcpServer } = await loadMcpToolkit();
 
+function parsePositiveInt4RepoId(value) {
+    if (typeof value === 'number') {
+        return Number.isInteger(value) && value >= 1 && value <= MAX_INT4 ? value : null;
+    }
+    if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
+        const candidate = Number(value.trim());
+        return Number.isSafeInteger(candidate) && candidate >= 1 && candidate <= MAX_INT4 ? candidate : null;
+    }
+    return null;
+}
+
 // Helper to resolve repository name/alias to integer ID
 async function resolveRepoId(repoParam, repoIdParam) {
     if (repoIdParam !== undefined && repoIdParam !== null) {
-        let parsed = null;
-        if (typeof repoIdParam === 'number') {
-            if (Number.isInteger(repoIdParam) && repoIdParam >= 1 && repoIdParam <= MAX_INT4) {
-                parsed = repoIdParam;
-            }
-        } else if (typeof repoIdParam === 'string' && /^\d+$/.test(repoIdParam.trim())) {
-            const candidate = Number(repoIdParam.trim());
-            if (Number.isSafeInteger(candidate) && candidate >= 1 && candidate <= MAX_INT4) {
-                parsed = candidate;
-            }
-        }
+        const parsed = parsePositiveInt4RepoId(repoIdParam);
         if (parsed === null) return null;
         const idRes = await pool.query(`SELECT id FROM repositories WHERE id = $1 LIMIT 1`, [parsed]);
         if (idRes.rows.length > 0) {
@@ -1045,8 +1046,28 @@ async function dispatchGitTool(rawToolName, rawArgs = {}) {
             }
 
             const repoParam = repo || project;
-            const hasExplicitRepo = Boolean((repoParam && String(repoParam).trim()) || (repository_id !== undefined && repository_id !== null));
-            let resolvedRepoId = await resolveRepoId(repoParam, repository_id);
+            const preservedRepoName = repoParam && String(repoParam).trim() ? String(repoParam).trim() : null;
+            if (preservedRepoName) assertNoNullByte(preservedRepoName, 'repo');
+            const hasExplicitRepo = Boolean(preservedRepoName || (repository_id !== undefined && repository_id !== null));
+            let resolvedRepoId = null;
+            try {
+                resolvedRepoId = await resolveRepoId(repoParam, repository_id);
+            } catch (pgErr) {
+                if (pgErr instanceof McpError || pgErr?.name === 'McpError') throw pgErr;
+                if (isHydraGitEnabled() && targetFilePath && hasExplicitRepo) {
+                    if (repository_id !== undefined && repository_id !== null) {
+                        const parsed = parsePositiveInt4RepoId(repository_id);
+                        if (parsed === null) {
+                            throw new McpError(ErrorCode.InvalidParams, `Repository '${repository_id}' not found.`);
+                        }
+                        resolvedRepoId = parsed;
+                    } else {
+                        resolvedRepoId = preservedRepoName;
+                    }
+                } else {
+                    throw pgErr;
+                }
+            }
             if (hasExplicitRepo && !resolvedRepoId) {
                 throw new McpError(ErrorCode.InvalidParams, `Repository '${repoParam || repository_id}' not found.`);
             }
