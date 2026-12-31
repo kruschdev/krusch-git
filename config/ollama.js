@@ -22,6 +22,44 @@ function nonEmpty(value) {
     return trimmed.length > 0 ? trimmed : null;
 }
 
+export function parseEndpointList(rawValue, stripSuffix = null) {
+    if (typeof rawValue !== 'string') return [];
+    const out = [];
+    const seen = new Set();
+    for (const part of rawValue.split(',')) {
+        let clean = part.trim().replace(/\/+$/, '');
+        if (stripSuffix) {
+            clean = clean.replace(stripSuffix, '').replace(/\/+$/, '');
+        }
+        if (clean && !seen.has(clean)) {
+            seen.add(clean);
+            out.push(clean);
+        }
+    }
+    return out;
+}
+
+export function selectPreferredEndpoint(rawValue, stripSuffix = null) {
+    const candidates = parseEndpointList(rawValue, stripSuffix);
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+    const rank = (urlStr) => {
+        let host = '';
+        try {
+            host = new URL(urlStr).hostname.toLowerCase();
+        } catch {
+            return 99;
+        }
+        if (host.startsWith('10.10.10.')) return 0;
+        if (host === '127.0.0.1' || host === 'localhost' || host === '::1') return 1;
+        if (host.startsWith('192.168.') || host.startsWith('10.')) return 2;
+        if (host.startsWith('100.')) return 3;
+        return 4;
+    };
+    const ranked = [...candidates].sort((a, b) => rank(a) - rank(b));
+    return ranked[0];
+}
+
 function readResolvedModelsConfig(useResolvedFile = true) {
     if (!useResolvedFile) return null;
     try {
@@ -79,11 +117,11 @@ export function resolveTagModel(env = process.env, { useResolvedFile = true } = 
 
 export function resolveTagHost(env = process.env) {
     return (
-        nonEmpty(env.TAG_OLLAMA_HOST) ||
-        nonEmpty(env.OLLAMA_SUMMARY_HOST) ||
-        nonEmpty(env.OLLAMA_URL) ||
+        selectPreferredEndpoint(env.TAG_OLLAMA_HOST) ||
+        selectPreferredEndpoint(env.OLLAMA_SUMMARY_HOST) ||
+        selectPreferredEndpoint(env.OLLAMA_URL) ||
         DEFAULT_OLLAMA_HOST
-    ).replace(/\/+$/, '');
+    );
 }
 
 export function resolveSystemOneConfig(env = process.env, { useResolvedFile = true } = {}) {
@@ -93,7 +131,8 @@ export function resolveSystemOneConfig(env = process.env, { useResolvedFile = tr
         nonEmpty(env.SYSTEM_ONE_URL) ||
         nonEmpty(chairs?.first_chair) ||
         DEFAULT_SYSTEM_ONE_HOST;
-    const endpoint = rawEndpoint.replace(/\/+$/, '').replace(/\/v1\/systemone$/, '');
+    const endpoints = parseEndpointList(rawEndpoint, /\/v1\/systemone$/);
+    const endpoint = selectPreferredEndpoint(rawEndpoint, /\/v1\/systemone$/) || DEFAULT_SYSTEM_ONE_HOST;
     const model = nonEmpty(env.TAG_SYSTEM_ONE_MODEL) || nonEmpty(env.SYSTEM_ONE_MODEL) || DEFAULT_SYSTEM_ONE_MODEL;
 
     const rawMode = String(env.TAG_VERIFY_SYSTEM_ONE ?? 'auto').trim().toLowerCase();
@@ -106,6 +145,7 @@ export function resolveSystemOneConfig(env = process.env, { useResolvedFile = tr
 
     return {
         endpoint,
+        endpoints,
         model,
         mode,
         minApproveProb: clampProb(env.TAG_SYSTEM_ONE_MIN_APPROVE, 0.60),
@@ -121,7 +161,8 @@ export function resolveSecondChairConfig(env = process.env, { useResolvedFile = 
         nonEmpty(env.LLAMA_SECOND_CHAIR_URL) ||
         nonEmpty(chairs?.second_chair) ||
         DEFAULT_SECOND_CHAIR_HOST;
-    const endpoint = rawEndpoint.replace(/\/+$/, '').replace(/\/v1\/chat\/completions$/, '');
+    const endpoints = parseEndpointList(rawEndpoint, /\/v1\/chat\/completions$/);
+    const endpoint = selectPreferredEndpoint(rawEndpoint, /\/v1\/chat\/completions$/) || DEFAULT_SECOND_CHAIR_HOST;
     const model = nonEmpty(env.TAG_SECOND_CHAIR_MODEL) || nonEmpty(env.SECOND_CHAIR_MODEL) || DEFAULT_SECOND_CHAIR_MODEL;
 
     const rawMode = String(env.TAG_VERIFY_SECOND_CHAIR ?? 'auto').trim().toLowerCase();
@@ -131,6 +172,7 @@ export function resolveSecondChairConfig(env = process.env, { useResolvedFile = 
 
     return {
         endpoint,
+        endpoints,
         model,
         mode,
         minGroundedProb: clampProb(env.TAG_SYSTEM_ONE_MIN_GROUNDED, 0.50)
@@ -289,6 +331,7 @@ export async function verifyTagCandidateWithSystemOne({
                 denyProb: 0,
                 groundedProb: 0,
                 reason: 'systemone_error',
+                isOperationalError: true,
                 error: `HTTP ${resp.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`,
                 verifierChair: 'first_chair'
             };
@@ -304,6 +347,7 @@ export async function verifyTagCandidateWithSystemOne({
                 denyProb: 0,
                 groundedProb: 0,
                 reason: 'invalid_systemone_response',
+                isOperationalError: true,
                 verifierChair: 'first_chair'
             };
         }
@@ -325,6 +369,7 @@ export async function verifyTagCandidateWithSystemOne({
                 denyProb: Number.isFinite(denyProb) ? denyProb : 0,
                 groundedProb: Number.isFinite(groundedProb) ? groundedProb : 0,
                 reason: 'invalid_systemone_response',
+                isOperationalError: true,
                 verifierChair: 'first_chair'
             };
         }
@@ -355,6 +400,7 @@ export async function verifyTagCandidateWithSystemOne({
             denyProb: 0,
             groundedProb: 0,
             reason: 'systemone_error',
+            isOperationalError: true,
             error: err.message,
             verifierChair: 'first_chair'
         };
@@ -465,6 +511,7 @@ export async function verifyTagCandidateWithSecondChair({
                 denyProb: 0,
                 groundedProb: 0,
                 reason: 'second_chair_error',
+                isOperationalError: true,
                 error: `HTTP ${resp.status}${errText ? `: ${errText.slice(0, 200)}` : ''}`,
                 verifierChair: 'second_chair'
             };
@@ -482,6 +529,7 @@ export async function verifyTagCandidateWithSecondChair({
                 denyProb: 0,
                 groundedProb: 0,
                 reason: 'second_chair_error',
+                isOperationalError: true,
                 error: 'Empty response content',
                 verifierChair: 'second_chair'
             };
@@ -496,6 +544,7 @@ export async function verifyTagCandidateWithSecondChair({
                 denyProb: 0,
                 groundedProb: 0,
                 reason: 'second_chair_error',
+                isOperationalError: true,
                 error: 'Invalid verifier JSON payload',
                 verifierChair: 'second_chair'
             };
@@ -511,6 +560,7 @@ export async function verifyTagCandidateWithSecondChair({
                 denyProb: 0,
                 groundedProb: 0,
                 reason: 'second_chair_error',
+                isOperationalError: true,
                 error: 'Invalid verifier JSON payload',
                 verifierChair: 'second_chair'
             };
@@ -540,6 +590,7 @@ export async function verifyTagCandidateWithSecondChair({
             denyProb: 0,
             groundedProb: 0,
             reason: 'second_chair_error',
+            isOperationalError: true,
             error: err.message,
             verifierChair: 'second_chair'
         };
@@ -734,6 +785,7 @@ export function createChairVerifierPool({
                     denyProb: 0,
                     groundedProb: 0,
                     reason: 'verifier_disabled',
+                    isOperationalError: true,
                     verifierChair: null
                 };
             }
@@ -778,6 +830,7 @@ export function createChairVerifierPool({
                                     denyProb: 0,
                                     groundedProb: 0,
                                     reason: 'second_chair_busy',
+                                    isOperationalError: true,
                                     verifierChair: null
                                 };
                             }
@@ -820,6 +873,7 @@ export function createChairVerifierPool({
                         denyProb: 0,
                         groundedProb: 0,
                         reason: 'second_chair_error',
+                        isOperationalError: true,
                         error: 'Second chair verifier in cooldown',
                         verifierChair: 'second_chair'
                     };
@@ -865,6 +919,15 @@ function parseTagJson(raw, maxTags = 8) {
     if (!summary || tags.length === 0) return null;
     return { summary, tags };
 }
+
+const OPERATIONAL_VERIFIER_REASONS = new Set([
+    'systemone_error',
+    'invalid_systemone_response',
+    'second_chair_error',
+    'second_chair_busy',
+    'verifier_unavailable',
+    'verifier_disabled'
+]);
 
 export async function generateVerifiedTags({
     content,
@@ -988,8 +1051,16 @@ export async function generateVerifiedTags({
         }
     }
 
+    const isOperationalError = Boolean(
+        lastVerification && (
+            lastVerification.isOperationalError === true ||
+            OPERATIONAL_VERIFIER_REASONS.has(lastVerification.reason)
+        )
+    );
+
     return {
-        status: 'denied',
+        status: isOperationalError ? 'failed' : 'denied',
+        isOperationalError,
         result: null,
         candidate: lastCandidate,
         verification: lastVerification,
@@ -997,6 +1068,6 @@ export async function generateVerifiedTags({
     };
 }
 
-export const HOST = (nonEmpty(process.env.OLLAMA_SUMMARY_HOST) || nonEmpty(process.env.OLLAMA_URL) || DEFAULT_OLLAMA_HOST).replace(/\/+$/, '');
+export const HOST = selectPreferredEndpoint(process.env.OLLAMA_SUMMARY_HOST) || selectPreferredEndpoint(process.env.OLLAMA_URL) || DEFAULT_OLLAMA_HOST;
 export const MODEL = resolveSummaryModel();
 export const CONCURRENCY = Math.max(1, parseInt(process.env.OLLAMA_CONCURRENCY || String(DEFAULT_CONCURRENCY), 10) || DEFAULT_CONCURRENCY);

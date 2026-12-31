@@ -91,9 +91,10 @@ const { pool: rawPool } = createPgPool(
 const mockPool = createMockDbPool();
 const isTestOrCi = process.env.NODE_ENV === 'test' || process.env.CI === 'true' || process.env.KRUSCH_EPHEMERAL === '1';
 let useMockFallback = process.env.KRUSCH_EPHEMERAL === '1' || process.env.KRUSCH_GIT_MOCK_DB === '1';
+let hasSucceededOnRealDb = false;
 
 function shouldFallbackToMock(err) {
-    if (!isTestOrCi || !err) return false;
+    if (!isTestOrCi || hasSucceededOnRealDb || !err) return false;
     const code = String(err.code || '');
     const msg = String(err.message || '');
     return (
@@ -113,10 +114,13 @@ export async function query(text, params) {
         return mockPool.query(text, params);
     }
     try {
-        return await rawPool.query(text, params);
+        const res = await rawPool.query(text, params);
+        hasSucceededOnRealDb = true;
+        return res;
     } catch (err) {
         if (shouldFallbackToMock(err)) {
             useMockFallback = true;
+            console.warn('[krusch-git] Falling back to in-memory mock DB at startup:', err?.code || err?.message || err);
             return mockPool.query(text, params);
         }
         throw err;
@@ -128,10 +132,13 @@ export const pool = {
     connect: async () => {
         if (useMockFallback) return mockPool.connect();
         try {
-            return await rawPool.connect();
+            const client = await rawPool.connect();
+            hasSucceededOnRealDb = true;
+            return client;
         } catch (err) {
             if (shouldFallbackToMock(err)) {
                 useMockFallback = true;
+                console.warn('[krusch-git] Falling back to in-memory mock DB at startup:', err?.code || err?.message || err);
                 return mockPool.connect();
             }
             throw err;

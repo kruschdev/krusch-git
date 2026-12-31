@@ -51,6 +51,7 @@ export async function getRepository(id) {
 export async function gcUnreferencedObjects({ client = null, poolImpl = pool } = {}) {
     const ownsClient = !client;
     const dbClient = client || (await poolImpl.connect());
+    let rollbackErr = null;
     try {
         if (ownsClient) {
             await dbClient.query('BEGIN');
@@ -182,13 +183,14 @@ export async function gcUnreferencedObjects({ client = null, poolImpl = pool } =
             try {
                 await dbClient.query('ROLLBACK');
             } catch (rbErr) {
+                rollbackErr = rbErr;
                 console.error('[gcUnreferencedObjects] Rollback failed:', rbErr.message);
             }
         }
         throw err;
     } finally {
         if (ownsClient) {
-            dbClient.release();
+            dbClient.release(rollbackErr || undefined);
         }
     }
 }
@@ -208,6 +210,7 @@ export async function deleteRepositorySafely(repoId, { poolImpl = pool } = {}) {
         throw new TypeError(`repoId must be a positive safe integer (got ${repoId})`);
     }
     const client = await poolImpl.connect();
+    let rollbackErr = null;
     try {
         await client.query('BEGIN');
         await client.query(`SELECT pg_advisory_xact_lock(hashtext('krusch_git_gc'))`);
@@ -229,10 +232,11 @@ export async function deleteRepositorySafely(repoId, { poolImpl = pool } = {}) {
         try {
             await client.query('ROLLBACK');
         } catch (rbErr) {
+            rollbackErr = rbErr;
             console.error('[deleteRepositorySafely] Rollback failed:', rbErr.message);
         }
         throw err;
     } finally {
-        client.release();
+        client.release(rollbackErr || undefined);
     }
 }

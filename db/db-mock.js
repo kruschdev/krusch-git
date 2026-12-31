@@ -95,10 +95,10 @@ function resolveSqlExpr(expr, params) {
     if (/^NULL(?:::[a-zA-Z0-9_\[\]]+)?$/i.test(trimmed)) {
         return null;
     }
-    if (/^CURRENT_TIMESTAMP$/i.test(trimmed) || /^NOW\(\)$/i.test(trimmed)) {
+    if (/^CURRENT_TIMESTAMP$/i.test(trimmed) || /^NOW\(\)$/i.test(trimmed) || /^CLOCK_TIMESTAMP\(\)$/i.test(trimmed)) {
         return new Date();
     }
-    const intervalMatch = trimmed.match(/^(?:NOW\(\)|CURRENT_TIMESTAMP)\s*([+-])\s*INTERVAL\s*'(\d+(?:\.\d+)?)\s*(day|days|hour|hours|minute|minutes|second|seconds)'$/i);
+    const intervalMatch = trimmed.match(/^(?:NOW\(\)|CURRENT_TIMESTAMP|CLOCK_TIMESTAMP\(\))\s*([+-])\s*INTERVAL\s*'(\d+(?:\.\d+)?)\s*(day|days|hour|hours|minute|minutes|second|seconds)'$/i);
     if (intervalMatch) {
         const sign = intervalMatch[1] === '-' ? -1 : 1;
         const amount = Number(intervalMatch[2]);
@@ -200,11 +200,14 @@ function edgeResolvesToPath(sourcePath, targetPath, candidateFilePath) {
     if (!src || !tgt || !cand || src === cand) return false;
     if (tgt.startsWith('node:')) return false;
 
+    const hasExplicitExt = (target) => path.posix.extname(path.posix.basename(target)) !== '';
+
     const matchTarget = (resolved) => {
-        const clean = resolved.replace(/^\.\//, '');
+        const clean = resolved.replace(/^\.\//, '').replace(/\/+$/, '');
         if (!clean) return false;
+        if (cand === clean) return true;
+        if (hasExplicitExt(clean)) return false;
         return (
-            cand === clean ||
             cand.startsWith(`${clean}.`) ||
             cand === `${clean}/index.js` ||
             cand === `${clean}/index.ts`
@@ -217,25 +220,43 @@ function edgeResolvesToPath(sourcePath, targetPath, candidateFilePath) {
         if (!joined.startsWith('..')) {
             return matchTarget(joined);
         }
-        const stripped = tgt.replace(/^(?:\.\.?\/)+/, '');
-        return cand === stripped || cand.endsWith(`/${stripped}`) || cand.endsWith(`/${stripped}.js`) || cand.endsWith(`/${stripped}.ts`);
+        const stripped = tgt.replace(/^(?:\.\.?\/)+/, '').replace(/\/+$/, '');
+        if (cand === stripped || cand.endsWith(`/${stripped}`)) return true;
+        if (hasExplicitExt(stripped)) return false;
+        return (
+            cand === `${stripped}.js` ||
+            cand === `${stripped}.ts` ||
+            cand.endsWith(`/${stripped}.js`) ||
+            cand.endsWith(`/${stripped}.ts`) ||
+            cand === `${stripped}/index.js` ||
+            cand === `${stripped}/index.ts` ||
+            cand.endsWith(`/${stripped}/index.js`) ||
+            cand.endsWith(`/${stripped}/index.ts`)
+        );
     }
 
-    const cleanBare = normalizePosixRelPath(tgt);
+    const cleanBare = normalizePosixRelPath(tgt).replace(/\/+$/, '');
+    if (matchTarget(cleanBare) || cand.endsWith(`/${cleanBare}`)) return true;
+    if (hasExplicitExt(cleanBare)) return false;
     return (
-        matchTarget(cleanBare) ||
-        cand.endsWith(`/${cleanBare}`) ||
         cand.endsWith(`/${cleanBare}.js`) ||
         cand.endsWith(`/${cleanBare}.ts`) ||
-        cand.endsWith(`/${cleanBare}.py`)
+        cand.endsWith(`/${cleanBare}.py`) ||
+        cand === `${cleanBare}/index.js` ||
+        cand === `${cleanBare}/index.ts` ||
+        cand.endsWith(`/${cleanBare}/index.js`) ||
+        cand.endsWith(`/${cleanBare}/index.ts`)
     );
 }
 
 export function createMockDbPool() {
+    const EXPECTED_VECTOR_DIM = 1024;
     let nextRepoId = 2;
     let nextSnapshotId = 1;
     let nextSymbolId = 2;
     let nextEdgeId = 2;
+    let nextBranchId = 1;
+    let nextTreeEntryId = 1;
 
     const repositories = new Map([
         [1, {
@@ -250,6 +271,10 @@ export function createMockDbPool() {
     const repoStagingObjects = new Map(); // key: `${snapshotId}::${objectType}::${objectId}`
     const repoFiles = new Map(); // key: `${repoId}::${filePath}`
     const repoTrees = new Map(); // key: `${repoId}::${treeId}`
+    const commits = new Map();
+    const trees = new Map();
+    const treeEntries = [];
+    const branches = new Map(); // key: `${repoId}::${name}`
 
     const blobs = new Map([
         ['seed-git-engine-blob-00000000000000000000', {
@@ -299,30 +324,145 @@ export function createMockDbPool() {
         }
     ];
 
-    function parseVector(vecParam) {
+    function makeVectorDimError(msg) {
+        const err = new Error(msg);
+        err.code = '22000';
+        return err;
+    }
+
+    function parseVector(vecParam, { validateDim = false } = {}) {
         if (vecParam === null || vecParam === undefined) return null;
-        if (Array.isArray(vecParam)) return vecParam.map(Number);
-        if (typeof vecParam === 'string') {
+        let vec = null;
+        if (Array.isArray(vecParam)) {
+            vec = vecParam.map(Number);
+        } else if (typeof vecParam === 'string') {
             const cleaned = vecParam.trim().replace(/^\[|\]$/g, '');
-            if (!cleaned) return [];
-            return cleaned.split(',').map(Number);
+            if (!cleaned) {
+                vec = [];
+            } else {
+                vec = cleaned.split(',').map(Number);
+            }
+        } else {
+            return null;
         }
-        return null;
+        if (validateDim) {
+            if (vec.length !== EXPECTED_VECTOR_DIM) {
+                throw makeVectorDimError(`expected ${EXPECTED_VECTOR_DIM} dimensions, not ${vec.length}`);
+            }
+            for (let i = 0; i < vec.length; i++) {
+                if (!Number.isFinite(vec[i])) {
+                    throw makeVectorDimError(`invalid vector coordinate at index ${i}`);
+                }
+            }
+        }
+        return vec;
     }
 
     function cosineSimilarity(a, b) {
         if (!a || !b || a.length === 0 || b.length === 0) return 0;
-        const len = Math.min(a.length, b.length);
+        if (a.length !== b.length) {
+            throw makeVectorDimError(`different vector dimensions ${a.length} and ${b.length}`);
+        }
         let dot = 0;
         let normA = 0;
         let normB = 0;
-        for (let i = 0; i < len; i++) {
+        for (let i = 0; i < a.length; i++) {
             dot += a[i] * b[i];
             normA += a[i] * a[i];
             normB += b[i] * b[i];
         }
         if (normA === 0 || normB === 0) return 0;
         return dot / (Math.sqrt(normA) * Math.sqrt(normB));
+    }
+
+    function parseDoUpdateColumns(sql) {
+        const match = sql.match(/ON\s+CONFLICT\s*\([^)]+\)\s*DO\s+UPDATE\s+SET\s+([\s\S]+?)(?:\s+RETURNING\s+|;?\s*$)/i);
+        if (!match) return new Map();
+        const cols = new Map();
+        for (const assign of splitTopLevelCsv(match[1])) {
+            const eqIdx = assign.indexOf('=');
+            if (eqIdx === -1) continue;
+            const colName = assign.slice(0, eqIdx).trim().toLowerCase().replace(/^[a-zA-Z0-9_]+\./, '');
+            const expr = assign.slice(eqIdx + 1).trim();
+            cols.set(colName, expr);
+        }
+        return cols;
+    }
+
+    function hasAnySnapshot(repoId) {
+        const rid = Number(repoId);
+        for (const snap of repoSnapshots.values()) {
+            if (Number(snap.repository_id) === rid) return true;
+        }
+        return false;
+    }
+
+    function getActiveSnapshotBlobs(repoIdFilter = null) {
+        const result = [];
+        for (const rf of repoFiles.values()) {
+            const rid = Number(rf.repository_id);
+            if (repoIdFilter !== null && !Number.isNaN(repoIdFilter) && rid !== repoIdFilter) continue;
+            const repo = repositories.get(rid);
+            if (!repo || repo.active_snapshot_id == null) continue;
+            if (Number(rf.snapshot_id) !== Number(repo.active_snapshot_id)) continue;
+            const b = blobs.get(rf.blob_id);
+            if (!b) continue;
+            result.push({
+                ...b,
+                repository_id: rid,
+                file_path: rf.file_path,
+                file_name: rf.file_name,
+                last_seen_at: rf.last_seen_at,
+                project: repo.name
+            });
+        }
+        return result;
+    }
+
+    function getLegacyNeverManagedBlobs(repoIdFilter = null) {
+        const legacy = [];
+        for (const b of getLatestDeduplicatedBlobs(repoIdFilter)) {
+            const rid = Number(b.repository_id);
+            if (repoIdFilter !== null && !Number.isNaN(repoIdFilter) && rid !== repoIdFilter) continue;
+            const repo = repositories.get(rid);
+            if (!repo || repo.active_snapshot_id != null || hasAnySnapshot(rid)) continue;
+            legacy.push({
+                ...b,
+                project: repo.name
+            });
+        }
+        return legacy;
+    }
+
+    function getScopedBlobs(repoIdFilter = null) {
+        return [
+            ...getActiveSnapshotBlobs(repoIdFilter),
+            ...getLegacyNeverManagedBlobs(repoIdFilter)
+        ];
+    }
+
+    function isRecordVisibleInRepo(repoId, filePath, blobId) {
+        const rid = Number(repoId);
+        const repo = repositories.get(rid);
+        if (!repo) return false;
+        if (repo.active_snapshot_id != null) {
+            const rf = repoFiles.get(`${rid}::${filePath}`);
+            if (!rf) return false;
+            return Number(rf.snapshot_id) === Number(repo.active_snapshot_id) && rf.blob_id === blobId;
+        }
+        return !hasAnySnapshot(rid);
+    }
+
+    function isSymbolVisible(sym, repoIdFilter = null) {
+        const rid = Number(sym.repository_id);
+        if (repoIdFilter !== null && !Number.isNaN(repoIdFilter) && rid !== repoIdFilter) return false;
+        return isRecordVisibleInRepo(rid, sym.file_path, sym.blob_id);
+    }
+
+    function isEdgeVisible(edge, repoIdFilter = null) {
+        const rid = Number(edge.repository_id);
+        if (repoIdFilter !== null && !Number.isNaN(repoIdFilter) && rid !== repoIdFilter) return false;
+        return isRecordVisibleInRepo(rid, edge.source_path, edge.source_blob_id);
     }
 
     function computeDecayFactor(blob) {
@@ -372,20 +512,32 @@ export function createMockDbPool() {
             return { rows: [], rowCount: 0 };
         }
 
-        // INSERT INTO repo_snapshots
+        // INSERT INTO repo_snapshots (honors supplied status, lease_expires_at / expires_at, etc.)
         if (norm.startsWith('INSERT INTO REPO_SNAPSHOTS')) {
+            const parsed = parseInsertTuples(sql, params);
+            const colMap = parsed && parsed[0] ? parsed[0] : {};
             const id = nextSnapshotId++;
-            const repoId = Number(params[0]);
+            const repoId = Number(colMap.repository_id ?? params[0]);
+            const status = colMap.status ? String(colMap.status) : 'staging';
+            const rawLease = colMap.lease_expires_at !== undefined
+                ? colMap.lease_expires_at
+                : colMap.expires_at;
+            const leaseExpiresAt = rawLease != null
+                ? new Date(rawLease)
+                : new Date(Date.now() + 30 * 60 * 1000);
+            const publishedAt = colMap.published_at != null
+                ? new Date(colMap.published_at)
+                : (status === 'published' ? new Date() : null);
             const row = {
                 id,
                 repository_id: repoId,
-                status: 'staging',
-                root_tree_id: null,
-                commit_id: null,
-                error_message: null,
-                started_at: new Date(),
-                lease_expires_at: new Date(Date.now() + 30 * 60 * 1000),
-                published_at: null
+                status,
+                root_tree_id: colMap.root_tree_id ?? null,
+                commit_id: colMap.commit_id ?? null,
+                error_message: colMap.error_message ?? null,
+                started_at: colMap.started_at != null ? new Date(colMap.started_at) : new Date(),
+                lease_expires_at: leaseExpiresAt,
+                published_at: publishedAt
             };
             repoSnapshots.set(id, row);
             return { rows: [row], rowCount: 1 };
@@ -455,8 +607,22 @@ export function createMockDbPool() {
             return { rows: [snap], rowCount: 1 };
         }
 
-        // INSERT / DELETE repo_snapshot_staging_objects (supports literal 'blob'/'tree'/'commit' or 3-param form)
+        // INSERT / DELETE repo_snapshot_staging_objects (supports literal 'blob'/'tree'/'commit', parseInsertTuples, or 3-param form)
         if (norm.startsWith('INSERT INTO REPO_SNAPSHOT_STAGING_OBJECTS')) {
+            const parsed = parseInsertTuples(sql, params);
+            if (parsed && parsed.length > 0 && Object.prototype.hasOwnProperty.call(parsed[0], 'snapshot_id')) {
+                for (const colMap of parsed) {
+                    const snapId = Number(colMap.snapshot_id);
+                    const objType = String(colMap.object_type || 'blob');
+                    const objId = String(colMap.object_id || '');
+                    repoStagingObjects.set(`${snapId}::${objType}::${objId}`, {
+                        snapshot_id: snapId,
+                        object_type: objType,
+                        object_id: objId
+                    });
+                }
+                return { rows: [], rowCount: parsed.length };
+            }
             const snapId = Number(params[0]);
             let objType;
             let objId;
@@ -501,8 +667,25 @@ export function createMockDbPool() {
             return { rows: repo ? [repo] : [], rowCount: repo ? 1 : 0 };
         }
 
-        // INSERT INTO repo_files (batched 5-param tuples)
+        // INSERT INTO repo_files (supports literal or parameterized batched 5-param tuples)
         if (norm.startsWith('INSERT INTO REPO_FILES')) {
+            const parsed = parseInsertTuples(sql, params);
+            if (parsed && parsed.length > 0 && Object.prototype.hasOwnProperty.call(parsed[0], 'repository_id')) {
+                const rows = [];
+                for (const colMap of parsed) {
+                    const rf = {
+                        repository_id: Number(colMap.repository_id),
+                        file_path: String(colMap.file_path ?? ''),
+                        file_name: String(colMap.file_name ?? ''),
+                        blob_id: String(colMap.blob_id ?? ''),
+                        snapshot_id: colMap.snapshot_id != null ? Number(colMap.snapshot_id) : null,
+                        last_seen_at: colMap.last_seen_at ? new Date(colMap.last_seen_at) : new Date()
+                    };
+                    repoFiles.set(`${rf.repository_id}::${rf.file_path}`, rf);
+                    rows.push(rf);
+                }
+                return { rows, rowCount: rows.length };
+            }
             const rows = [];
             for (let i = 0; i + 4 < params.length; i += 5) {
                 const rf = {
@@ -519,8 +702,23 @@ export function createMockDbPool() {
             return { rows, rowCount: rows.length };
         }
 
-        // INSERT INTO repo_trees (batched 3-param tuples)
+        // INSERT INTO repo_trees (supports literal or parameterized batched 3-param tuples)
         if (norm.startsWith('INSERT INTO REPO_TREES')) {
+            const parsed = parseInsertTuples(sql, params);
+            if (parsed && parsed.length > 0 && Object.prototype.hasOwnProperty.call(parsed[0], 'repository_id')) {
+                const rows = [];
+                for (const colMap of parsed) {
+                    const rt = {
+                        repository_id: Number(colMap.repository_id),
+                        tree_id: String(colMap.tree_id ?? ''),
+                        snapshot_id: colMap.snapshot_id != null ? Number(colMap.snapshot_id) : null,
+                        last_seen_at: colMap.last_seen_at ? new Date(colMap.last_seen_at) : new Date()
+                    };
+                    repoTrees.set(`${rt.repository_id}::${rt.tree_id}`, rt);
+                    rows.push(rt);
+                }
+                return { rows, rowCount: rows.length };
+            }
             const rows = [];
             for (let i = 0; i + 2 < params.length; i += 3) {
                 const rt = {
@@ -576,26 +774,111 @@ export function createMockDbPool() {
             return { rows: [], rowCount: count };
         }
 
+        // INSERT INTO commits / trees / tree_entries / branches
+        if (norm.startsWith('INSERT INTO COMMITS')) {
+            const parsed = parseInsertTuples(sql, params);
+            if (parsed && parsed.length > 0) {
+                const inserted = [];
+                const isDoNothing = norm.includes('DO NOTHING');
+                for (const colMap of parsed) {
+                    const id = String(colMap.id ?? params[0]);
+                    if (commits.has(id) && isDoNothing) continue;
+                    const row = {
+                        id,
+                        repository_id: colMap.repository_id != null ? Number(colMap.repository_id) : null,
+                        tree_id: String(colMap.tree_id ?? ''),
+                        parent_id: colMap.parent_id ?? null,
+                        message: String(colMap.message ?? ''),
+                        author: String(colMap.author ?? ''),
+                        created_at: colMap.created_at ? new Date(colMap.created_at) : new Date()
+                    };
+                    commits.set(id, row);
+                    inserted.push(row);
+                }
+                return { rows: inserted, rowCount: inserted.length };
+            }
+        }
+        if (norm.startsWith('INSERT INTO TREES')) {
+            const parsed = parseInsertTuples(sql, params);
+            if (parsed && parsed.length > 0) {
+                const inserted = [];
+                const isDoNothing = norm.includes('DO NOTHING');
+                for (const colMap of parsed) {
+                    const id = String(colMap.id ?? params[0]);
+                    if (trees.has(id) && isDoNothing) continue;
+                    const row = {
+                        id,
+                        repository_id: colMap.repository_id != null ? Number(colMap.repository_id) : null,
+                        created_at: colMap.created_at ? new Date(colMap.created_at) : new Date()
+                    };
+                    trees.set(id, row);
+                    inserted.push(row);
+                }
+                return { rows: inserted, rowCount: inserted.length };
+            }
+        }
+        if (norm.startsWith('INSERT INTO TREE_ENTRIES')) {
+            const parsed = parseInsertTuples(sql, params);
+            if (parsed && parsed.length > 0) {
+                const inserted = [];
+                const isDoNothing = norm.includes('DO NOTHING');
+                for (const colMap of parsed) {
+                    const tree_id = String(colMap.tree_id ?? params[0]);
+                    const name = String(colMap.name ?? params[2]);
+                    const exists = treeEntries.find((te) => te.tree_id === tree_id && te.name === name);
+                    if (exists) {
+                        if (isDoNothing) continue;
+                        exists.type = String(colMap.type ?? exists.type);
+                        exists.object_id = String(colMap.object_id ?? exists.object_id);
+                        inserted.push(exists);
+                        continue;
+                    }
+                    const row = {
+                        id: nextTreeEntryId++,
+                        tree_id,
+                        type: String(colMap.type ?? 'blob'),
+                        name,
+                        object_id: String(colMap.object_id ?? '')
+                    };
+                    treeEntries.push(row);
+                    inserted.push(row);
+                }
+                return { rows: inserted, rowCount: inserted.length };
+            }
+        }
+        if (norm.startsWith('INSERT INTO BRANCHES')) {
+            const parsed = parseInsertTuples(sql, params);
+            if (parsed && parsed.length > 0) {
+                const inserted = [];
+                for (const colMap of parsed) {
+                    const repository_id = Number(colMap.repository_id ?? params[0]);
+                    const name = String(colMap.name ?? params[1]);
+                    const key = `${repository_id}::${name}`;
+                    const prev = branches.get(key);
+                    const row = {
+                        id: prev?.id ?? nextBranchId++,
+                        repository_id,
+                        name,
+                        commit_id: colMap.commit_id !== undefined ? (colMap.commit_id ?? null) : (prev?.commit_id ?? null)
+                    };
+                    branches.set(key, row);
+                    inserted.push(row);
+                }
+                return { rows: inserted, rowCount: inserted.length };
+            }
+        }
+
         // Unscoped getBlob lookup through active repo_files membership (WHERE rf.blob_id = $1)
         if (!norm.startsWith('WITH ') && norm.includes('FROM REPO_FILES RF') && norm.includes('WHERE RF.BLOB_ID = $1')) {
             const blobId = String(params[0] || '');
-            const matches = [];
-            for (const rf of repoFiles.values()) {
-                if (rf.blob_id !== blobId) continue;
-                const repo = repositories.get(Number(rf.repository_id));
-                if (!repo || repo.active_snapshot_id == null) continue;
-                const b = blobs.get(rf.blob_id);
-                if (!b) continue;
-                matches.push({
-                    ...b,
-                    repository_id: rf.repository_id,
-                    file_path: rf.file_path,
-                    file_name: rf.file_name,
-                    last_seen_at: rf.last_seen_at,
-                    project: repo.name
-                });
-            }
-            matches.sort((a, b) => new Date(b.last_seen_at || 0).getTime() - new Date(a.last_seen_at || 0).getTime());
+            const matches = getActiveSnapshotBlobs(null).filter((b) => b.id === blobId);
+            matches.sort((a, b) => {
+                const dt = new Date(b.last_seen_at || 0).getTime() - new Date(a.last_seen_at || 0).getTime();
+                if (dt !== 0) return dt;
+                const dr = Number(a.repository_id) - Number(b.repository_id);
+                if (dr !== 0) return dr;
+                return String(a.file_path || '').localeCompare(String(b.file_path || ''));
+            });
             return { rows: matches.slice(0, 1), rowCount: Math.min(1, matches.length) };
         }
 
@@ -603,24 +886,10 @@ export function createMockDbPool() {
         if (!norm.startsWith('WITH ') && norm.includes('FROM REPO_FILES RF') && norm.includes('JOIN BLOBS B')) {
             const cleanPath = String(params[0] || '');
             const rawPath = String(params[1] || '');
-            const repoId = params[2] !== undefined ? Number(params[2]) : null;
-            const matches = [];
-            for (const rf of repoFiles.values()) {
-                if (repoId !== null && Number(rf.repository_id) !== repoId) continue;
-                if (rf.file_path === cleanPath || rf.file_path === rawPath || rf.file_name === cleanPath) {
-                    const b = blobs.get(rf.blob_id);
-                    if (b) {
-                        matches.push({
-                            ...b,
-                            repository_id: rf.repository_id,
-                            file_path: rf.file_path,
-                            file_name: rf.file_name,
-                            last_seen_at: rf.last_seen_at,
-                            project: repositories.get(Number(rf.repository_id))?.name || 'krusch-git'
-                        });
-                    }
-                }
-            }
+            const repoId = params[2] !== undefined && params[2] !== null ? Number(params[2]) : null;
+            const matches = getActiveSnapshotBlobs(repoId).filter(
+                (b) => b.file_path === cleanPath || b.file_path === rawPath || b.file_name === cleanPath
+            );
             matches.sort((a, b) => new Date(b.last_seen_at || 0).getTime() - new Date(a.last_seen_at || 0).getTime());
             return { rows: matches.slice(0, 1), rowCount: Math.min(1, matches.length) };
         }
@@ -646,7 +915,7 @@ export function createMockDbPool() {
             return { rows: [row], rowCount: 1 };
         }
 
-        // DELETE FROM repositories WHERE id = $1 (preserves shared immutable blobs referenced by other repos)
+        // DELETE FROM repositories WHERE id = $1 (matches ON DELETE SET NULL on blobs/trees/commits; GC collects orphans)
         if (norm.startsWith('DELETE FROM REPOSITORIES')) {
             const repoId = Number(params[0]);
             const existed = repositories.delete(repoId);
@@ -656,6 +925,9 @@ export function createMockDbPool() {
             for (const [k, rt] of repoTrees.entries()) {
                 if (Number(rt.repository_id) === repoId) repoTrees.delete(k);
             }
+            for (const [k, br] of branches.entries()) {
+                if (Number(br.repository_id) === repoId) branches.delete(k);
+            }
             for (const [k, s] of repoSnapshots.entries()) {
                 if (Number(s.repository_id) === repoId) {
                     for (const [sk, so] of repoStagingObjects.entries()) {
@@ -664,15 +936,19 @@ export function createMockDbPool() {
                     repoSnapshots.delete(k);
                 }
             }
-            const referencedBlobIds = new Set();
-            for (const rf of repoFiles.values()) referencedBlobIds.add(rf.blob_id);
-            for (const [bId, b] of blobs.entries()) {
+            for (const b of blobs.values()) {
                 if (Number(b.repository_id) === repoId) {
-                    if (referencedBlobIds.has(bId)) {
-                        b.repository_id = null;
-                    } else {
-                        blobs.delete(bId);
-                    }
+                    b.repository_id = null;
+                }
+            }
+            for (const t of trees.values()) {
+                if (Number(t.repository_id) === repoId) {
+                    t.repository_id = null;
+                }
+            }
+            for (const c of commits.values()) {
+                if (Number(c.repository_id) === repoId) {
+                    c.repository_id = null;
                 }
             }
             for (let i = codeSymbols.length - 1; i >= 0; i--) {
@@ -786,9 +1062,91 @@ export function createMockDbPool() {
             return { rows: [], rowCount: deleted };
         }
 
-        // GC handlers: DELETE FROM commits / trees / blobs (prevents matching nested FROM repositories)
-        if (norm.startsWith('DELETE FROM COMMITS') || norm.startsWith('DELETE FROM TREES')) {
-            return { rows: [], rowCount: 0 };
+        // GC handlers: DELETE FROM commits / trees / blobs (enforces staging pins, tree entries, symbols, and edges)
+        if (norm.startsWith('DELETE FROM COMMITS') && norm.includes('NOT EXISTS')) {
+            const activeStagingCommitIds = new Set();
+            for (const so of repoStagingObjects.values()) {
+                if (so.object_type !== 'commit') continue;
+                const snap = repoSnapshots.get(Number(so.snapshot_id));
+                if (snap && snap.status === 'staging') {
+                    activeStagingCommitIds.add(so.object_id);
+                }
+            }
+            const refBranchCommits = new Set();
+            for (const br of branches.values()) {
+                if (br.commit_id) refBranchCommits.add(br.commit_id);
+            }
+            const refSnapCommits = new Set();
+            for (const snap of repoSnapshots.values()) {
+                if (snap.commit_id) refSnapCommits.add(snap.commit_id);
+            }
+            const refParentCommits = new Set();
+            for (const c of commits.values()) {
+                if (c.parent_id) refParentCommits.add(c.parent_id);
+            }
+            const deletedIds = [];
+            for (const [cId, c] of commits.entries()) {
+                if (refBranchCommits.has(cId)) continue;
+                if (refSnapCommits.has(cId)) continue;
+                if (refParentCommits.has(cId)) continue;
+                if (activeStagingCommitIds.has(cId)) continue;
+                const isOrphanOwner = c.repository_id === null || c.repository_id === undefined;
+                let isManagedOwner = false;
+                if (!isOrphanOwner) {
+                    const owner = repositories.get(Number(c.repository_id));
+                    if (owner && (owner.active_snapshot_id != null || hasAnySnapshot(owner.id))) {
+                        isManagedOwner = true;
+                    }
+                }
+                if (isOrphanOwner || isManagedOwner) {
+                    commits.delete(cId);
+                    deletedIds.push(cId);
+                }
+            }
+            return { rows: deletedIds.map((id) => ({ id })), rowCount: deletedIds.length };
+        }
+        if (norm.startsWith('DELETE FROM TREES') && norm.includes('NOT EXISTS')) {
+            const activeStagingTreeIds = new Set();
+            for (const so of repoStagingObjects.values()) {
+                if (so.object_type !== 'tree') continue;
+                const snap = repoSnapshots.get(Number(so.snapshot_id));
+                if (snap && snap.status === 'staging') {
+                    activeStagingTreeIds.add(so.object_id);
+                }
+            }
+            const refRepoTreeIds = new Set();
+            for (const rt of repoTrees.values()) refRepoTreeIds.add(rt.tree_id);
+            const refCommitTreeIds = new Set();
+            for (const c of commits.values()) {
+                if (c.tree_id) refCommitTreeIds.add(c.tree_id);
+            }
+            const refChildTreeIds = new Set();
+            for (const te of treeEntries) {
+                if (te.type === 'tree') refChildTreeIds.add(te.object_id);
+            }
+            const deletedIds = [];
+            for (const [tId, t] of trees.entries()) {
+                if (refRepoTreeIds.has(tId)) continue;
+                if (refCommitTreeIds.has(tId)) continue;
+                if (refChildTreeIds.has(tId)) continue;
+                if (activeStagingTreeIds.has(tId)) continue;
+                const isOrphanOwner = t.repository_id === null || t.repository_id === undefined;
+                let isManagedOwner = false;
+                if (!isOrphanOwner) {
+                    const owner = repositories.get(Number(t.repository_id));
+                    if (owner && (owner.active_snapshot_id != null || hasAnySnapshot(owner.id))) {
+                        isManagedOwner = true;
+                    }
+                }
+                if (isOrphanOwner || isManagedOwner) {
+                    trees.delete(tId);
+                    for (let i = treeEntries.length - 1; i >= 0; i--) {
+                        if (treeEntries[i].tree_id === tId) treeEntries.splice(i, 1);
+                    }
+                    deletedIds.push(tId);
+                }
+            }
+            return { rows: deletedIds.map((id) => ({ id })), rowCount: deletedIds.length };
         }
         if (norm.startsWith('DELETE FROM BLOBS') && norm.includes('NOT EXISTS') && norm.includes('FROM REPO_FILES')) {
             const activeStagingBlobIds = new Set();
@@ -801,14 +1159,17 @@ export function createMockDbPool() {
             }
             const refRepoFileBlobIds = new Set();
             for (const rf of repoFiles.values()) refRepoFileBlobIds.add(rf.blob_id);
+            const refTreeEntryBlobIds = new Set();
+            for (const te of treeEntries) {
+                if (te.type === 'blob') refTreeEntryBlobIds.add(te.object_id);
+            }
             const refSymbolBlobIds = new Set(codeSymbols.map(s => s.blob_id));
             const refEdgeBlobIds = new Set(codeSymbolEdges.map(e => e.source_blob_id));
-            const reposWithSnapshots = new Set();
-            for (const snap of repoSnapshots.values()) reposWithSnapshots.add(Number(snap.repository_id));
 
             const deletedIds = [];
             for (const [bId, b] of blobs.entries()) {
                 if (refRepoFileBlobIds.has(bId)) continue;
+                if (refTreeEntryBlobIds.has(bId)) continue;
                 if (refSymbolBlobIds.has(bId)) continue;
                 if (refEdgeBlobIds.has(bId)) continue;
                 if (activeStagingBlobIds.has(bId)) continue;
@@ -816,7 +1177,7 @@ export function createMockDbPool() {
                 let isManagedOwner = false;
                 if (!isOrphanOwner && b.file_path !== null && b.file_path !== undefined) {
                     const owner = repositories.get(Number(b.repository_id));
-                    if (owner && (owner.active_snapshot_id != null || reposWithSnapshots.has(Number(owner.id)))) {
+                    if (owner && (owner.active_snapshot_id != null || hasAnySnapshot(owner.id))) {
                         isManagedOwner = true;
                     }
                 }
@@ -853,31 +1214,73 @@ export function createMockDbPool() {
             return { rows: all, rowCount: all.length };
         }
 
-        // INSERT INTO blobs
+        // INSERT INTO blobs (preserves repository_id/file_path/file_name on DO UPDATE; never synthesizes fake vectors)
         if (norm.startsWith('INSERT INTO BLOBS')) {
             const parsed = parseInsertTuples(sql, params);
             if (parsed && parsed.length > 0) {
                 const insertedRows = [];
                 const isUpsert = norm.includes('ON CONFLICT');
                 const isDoNothing = norm.includes('DO NOTHING');
+                const isDoUpdate = isUpsert && norm.includes('DO UPDATE');
+                const doUpdateCols = isDoUpdate ? parseDoUpdateColumns(sql) : new Map();
+
                 for (const colMap of parsed) {
                     const id = String(colMap.id ?? params[0]);
                     const prev = blobs.get(id);
                     if (prev && isDoNothing) {
                         continue;
                     }
-                    const repository_id = Number(colMap.repository_id ?? prev?.repository_id ?? params[1]);
+
+                    const hasExplicitEmbedding = Object.prototype.hasOwnProperty.call(colMap, 'embedding');
+                    const parsedIncomingEmbedding = hasExplicitEmbedding && colMap.embedding != null
+                        ? parseVector(colMap.embedding, { validateDim: true })
+                        : null;
+
+                    if (prev && isDoUpdate) {
+                        const updated = { ...prev };
+                        for (const [col, expr] of doUpdateCols.entries()) {
+                            const exprUpper = expr.toUpperCase();
+                            if (col === 'last_seen_at') {
+                                updated.last_seen_at = colMap.last_seen_at ? new Date(colMap.last_seen_at) : new Date();
+                            } else if (col === 'created_at' && colMap.created_at) {
+                                updated.created_at = new Date(colMap.created_at);
+                            } else if (col === 'embedding') {
+                                if (/COALESCE\(\s*BLOBS\.EMBEDDING\s*,\s*EXCLUDED\.EMBEDDING\s*\)/.test(exprUpper)) {
+                                    updated.embedding = prev.embedding ?? parsedIncomingEmbedding;
+                                } else if (/COALESCE\(\s*EXCLUDED\.EMBEDDING\s*,\s*BLOBS\.EMBEDDING\s*\)/.test(exprUpper)) {
+                                    updated.embedding = parsedIncomingEmbedding ?? prev.embedding;
+                                } else if (hasExplicitEmbedding) {
+                                    updated.embedding = parsedIncomingEmbedding;
+                                }
+                            } else if (col === 'repository_id') {
+                                if (colMap.repository_id !== undefined) {
+                                    updated.repository_id = colMap.repository_id != null ? Number(colMap.repository_id) : null;
+                                }
+                            } else if (col === 'size') {
+                                if (colMap.size !== undefined) updated.size = Number(colMap.size);
+                            } else if (Object.prototype.hasOwnProperty.call(colMap, col)) {
+                                const incomingVal = colMap[col];
+                                if (exprUpper.startsWith(`COALESCE(BLOBS.${col.toUpperCase()}`)) {
+                                    updated[col] = prev[col] ?? incomingVal ?? null;
+                                } else if (exprUpper.startsWith(`COALESCE(EXCLUDED.${col.toUpperCase()}`)) {
+                                    updated[col] = incomingVal ?? prev[col] ?? null;
+                                } else {
+                                    updated[col] = incomingVal;
+                                }
+                            }
+                        }
+                        blobs.set(id, updated);
+                        insertedRows.push(updated);
+                        continue;
+                    }
+
+                    const rawRepoId = colMap.repository_id ?? prev?.repository_id ?? params[1];
+                    const repository_id = rawRepoId != null ? Number(rawRepoId) : null;
                     const hasFileMeta = colMap.file_name !== undefined || colMap.file_path !== undefined;
                     const storage_mode = colMap.storage_mode || prev?.storage_mode || (hasFileMeta ? 'pointer' : 'direct');
-                    const hasExplicitEmbedding = Object.prototype.hasOwnProperty.call(colMap, 'embedding');
-                    let embedding = null;
-                    if (hasExplicitEmbedding) {
-                        embedding = colMap.embedding != null ? parseVector(colMap.embedding) : null;
-                    } else if (prev?.embedding) {
-                        embedding = prev.embedding;
-                    } else if (!isUpsert && storage_mode === 'pointer') {
-                        embedding = new Array(1024).fill(0.01);
-                    }
+                    const embedding = hasExplicitEmbedding
+                        ? parsedIncomingEmbedding
+                        : (prev?.embedding ?? null);
 
                     const row = {
                         id,
@@ -903,6 +1306,15 @@ export function createMockDbPool() {
 
         // UPDATE blobs
         if (norm.startsWith('UPDATE BLOBS SET')) {
+            if (norm.includes("SYMBOL_SPINE = COALESCE(NULLIF($2, ''), SYMBOL_SPINE) WHERE ID = $1")) {
+                const b = blobs.get(String(params[0]));
+                if (!b) return { rows: [], rowCount: 0 };
+                const incoming = params[1];
+                if (incoming !== null && incoming !== undefined && String(incoming) !== '') {
+                    b.symbol_spine = incoming;
+                }
+                return { rows: [b], rowCount: 1 };
+            }
             if (norm.includes('SYMBOL_SPINE = $2 WHERE ID = $1')) {
                 const b = blobs.get(String(params[0]));
                 if (!b) return { rows: [], rowCount: 0 };
@@ -912,7 +1324,7 @@ export function createMockDbPool() {
             if (norm.includes('EMBEDDING = $1::VECTOR') && norm.includes('EMBED_MODEL = $2') && norm.includes('WHERE ID = $3')) {
                 const b = blobs.get(String(params[2]));
                 if (!b) return { rows: [], rowCount: 0 };
-                b.embedding = parseVector(params[0]);
+                b.embedding = parseVector(params[0], { validateDim: true });
                 b.embed_model = params[1] ?? null;
                 return { rows: [b], rowCount: 1 };
             }
@@ -950,7 +1362,7 @@ export function createMockDbPool() {
                         signature: colMap.signature ?? null,
                         content: colMap.content ?? null,
                         symbol_hash: colMap.symbol_hash ?? null,
-                        embedding: colMap.embedding != null ? parseVector(colMap.embedding) : null,
+                        embedding: colMap.embedding != null ? parseVector(colMap.embedding, { validateDim: true }) : null,
                         embed_model: colMap.embed_model ?? null
                     };
                     codeSymbols.push(sym);
@@ -1014,36 +1426,9 @@ export function createMockDbPool() {
             }
             const maxRows = Number(params[2]) || 60;
 
-            const activeScopedCandidates = [];
-            for (const rf of repoFiles.values()) {
-                const rid = Number(rf.repository_id);
-                if (!repoIds.includes(rid)) continue;
-                const repo = repositories.get(rid);
-                if (!repo || repo.active_snapshot_id == null || Number(rf.snapshot_id) !== Number(repo.active_snapshot_id)) continue;
-                const b = blobs.get(rf.blob_id);
-                if (!b) continue;
-                activeScopedCandidates.push({
-                    ...b,
-                    repository_id: rid,
-                    file_path: rf.file_path,
-                    file_name: rf.file_name,
-                    last_seen_at: rf.last_seen_at
-                });
-            }
-            const legacyRepoIds = new Set(
-                repoIds.filter((rid) => {
-                    const repo = repositories.get(rid);
-                    if (!repo || repo.active_snapshot_id != null) return false;
-                    for (const snap of repoSnapshots.values()) {
-                        if (Number(snap.repository_id) === rid) return false;
-                    }
-                    return true;
-                })
+            const latestBlobs = getScopedBlobs(null).filter(
+                (b) => repoIds.includes(Number(b.repository_id)) && b.file_path
             );
-            const legacyCandidates = getLatestDeduplicatedBlobs(null).filter(
-                (b) => legacyRepoIds.has(Number(b.repository_id)) && b.file_path
-            );
-            const latestBlobs = [...activeScopedCandidates, ...legacyCandidates];
             const activeSourceKey = new Set(
                 latestBlobs.map((b) => `${Number(b.repository_id)}::${normalizePosixRelPath(b.file_path)}::${b.id}`)
             );
@@ -1133,7 +1518,7 @@ export function createMockDbPool() {
             return { rows: sliced, rowCount: sliced.length };
         }
 
-        // getBlob / read_blob query on blobs JOIN repositories (with optional LEFT JOIN repo_files & repo scoping)
+        // getBlob / read_blob query on blobs JOIN repositories (uses centralized active-snapshot + legacy helper)
         if (norm.includes('FROM BLOBS B JOIN REPOSITORIES R') && (norm.includes('WHERE B.ID = $1') || norm.includes('B.ID = $1'))) {
             const b = blobs.get(String(params[0]));
             if (!b) return { rows: [], rowCount: 0 };
@@ -1141,27 +1526,11 @@ export function createMockDbPool() {
                 const targetRepoId = Number(params[1]);
                 const repo = repositories.get(targetRepoId);
                 if (!repo) return { rows: [], rowCount: 0 };
-                let matchingRf = null;
-                for (const rf of repoFiles.values()) {
-                    if (Number(rf.repository_id) === targetRepoId && rf.blob_id === b.id) {
-                        matchingRf = rf;
-                        break;
-                    }
+                if (repo.active_snapshot_id != null) {
+                    const match = getActiveSnapshotBlobs(targetRepoId).find((row) => row.id === b.id);
+                    return { rows: match ? [match] : [], rowCount: match ? 1 : 0 };
                 }
-                if (matchingRf) {
-                    return {
-                        rows: [{
-                            ...b,
-                            repository_id: matchingRf.repository_id,
-                            file_path: matchingRf.file_path,
-                            file_name: matchingRf.file_name,
-                            last_seen_at: matchingRf.last_seen_at,
-                            project: repo.name
-                        }],
-                        rowCount: 1
-                    };
-                }
-                if (repo.active_snapshot_id == null && Number(b.repository_id) === targetRepoId) {
+                if (!hasAnySnapshot(targetRepoId) && Number(b.repository_id) === targetRepoId) {
                     return { rows: [{ ...b, project: repo.name }], rowCount: 1 };
                 }
                 return { rows: [], rowCount: 0 };
@@ -1173,18 +1542,11 @@ export function createMockDbPool() {
         if (norm.includes('FROM BLOBS B JOIN REPOSITORIES R') && norm.includes('B.FILE_PATH = $1')) {
             const cleanPath = String(params[0] || '');
             const rawPath = String(params[1] || '');
-            const repoId = params[2] !== undefined ? Number(params[2]) : null;
-            const matches = Array.from(blobs.values())
-                .filter(b => {
-                    if (repoId !== null && Number(b.repository_id) !== repoId) return false;
-                    return b.file_path === cleanPath || b.file_path === rawPath || b.file_name === cleanPath;
-                })
+            const repoId = params[2] !== undefined && params[2] !== null ? Number(params[2]) : null;
+            const matches = getScopedBlobs(repoId)
+                .filter((b) => b.file_path === cleanPath || b.file_path === rawPath || b.file_name === cleanPath)
                 .sort((a, b) => new Date(b.last_seen_at || 0).getTime() - new Date(a.last_seen_at || 0).getTime());
-            const rows = matches.map(b => ({
-                ...b,
-                project: repositories.get(Number(b.repository_id))?.name || 'krusch-git'
-            }));
-            return { rows: rows.slice(0, 1), rowCount: Math.min(1, rows.length) };
+            return { rows: matches.slice(0, 1), rowCount: Math.min(1, matches.length) };
         }
 
         // searchBlobs (WITH dense_matches / WITH ann_candidates / WITH lexical_raw / lexical BM25)
@@ -1200,14 +1562,14 @@ export function createMockDbPool() {
             const isDenseOnly = !isHybrid && norm.includes('ANN_CANDIDATES AS (');
 
             if (isHybrid) {
-                const queryVec = parseVector(params[0]);
+                const queryVec = parseVector(params[0], { validateDim: true });
                 const repoId = params[1] != null ? Number(params[1]) : null;
                 const limitVal = Number(params[2]) || 5;
                 const textQuery = String(params[3] || '');
                 const activeModel = params[5] ? String(params[5]) : null;
                 const candidatePoolSize = Math.max(60, limitVal * 10);
 
-                const deduped = getLatestDeduplicatedBlobs(repoId);
+                const deduped = getScopedBlobs(repoId);
 
                 const denseScored = deduped
                     .filter((b) => b.embedding != null && (!activeModel || !b.embed_model || b.embed_model === activeModel))
@@ -1257,13 +1619,13 @@ export function createMockDbPool() {
             }
 
             if (isDenseOnly) {
-                const queryVec = parseVector(params[0]);
+                const queryVec = parseVector(params[0], { validateDim: true });
                 const repoId = params[1] != null ? Number(params[1]) : null;
                 const limitVal = Number(params[2]) || 5;
                 const activeModel = params[3] ? String(params[3]) : null;
                 const candidatePoolSize = Math.max(60, limitVal * 10);
 
-                const deduped = getLatestDeduplicatedBlobs(repoId);
+                const deduped = getScopedBlobs(repoId);
                 const candidates = deduped
                     .filter((b) => b.embedding != null && (!activeModel || !b.embed_model || b.embed_model === activeModel))
                     .map((b) => {
@@ -1303,7 +1665,7 @@ export function createMockDbPool() {
                 ? (Number(params[4]) || 5)
                 : (Number(params[params.length - 1]) || 5);
 
-            const deduped = getLatestDeduplicatedBlobs(repoId);
+            const deduped = getScopedBlobs(repoId);
             const lexRows = deduped
                 .map((b) => ({ blob: b, lex: scoreBlobLexical(b, textQuery) }))
                 .filter((entry) => entry.lex.matched)
@@ -1344,13 +1706,22 @@ export function createMockDbPool() {
 
         // searchSymbols semantic fallback (FROM code_symbols sym)
         if (norm.includes('FROM CODE_SYMBOLS SYM JOIN REPOSITORIES R')) {
-            const qVec = parseVector(params[0]);
+            const qVec = parseVector(params[0], { validateDim: true });
             const hasModelFilter = norm.includes('SYM.EMBED_MODEL = $2');
             const activeModel = hasModelFilter ? String(params[1] || '') : null;
+            const repoMatch = norm.match(/SYM\.REPOSITORY_ID = \$(\d+)/);
+            const typeMatch = norm.match(/SYM\.SYMBOL_TYPE = \$(\d+)/);
+            const limitMatch = norm.match(/LIMIT \$(\d+)/);
+            const repoId = repoMatch ? Number(params[Number(repoMatch[1]) - 1]) : null;
+            const symbolType = typeMatch ? String(params[Number(typeMatch[1]) - 1] || '') : null;
+            const limitVal = limitMatch ? (Number(params[Number(limitMatch[1]) - 1]) || 10) : Infinity;
+
             const rows = codeSymbols
                 .filter((sym) => {
                     if (!sym.embedding) return false;
+                    if (!isSymbolVisible(sym, repoId)) return false;
                     if (activeModel && sym.embed_model && sym.embed_model !== activeModel) return false;
+                    if (symbolType && sym.symbol_type !== symbolType) return false;
                     return true;
                 })
                 .map((sym) => ({
@@ -1358,24 +1729,34 @@ export function createMockDbPool() {
                     project: repositories.get(Number(sym.repository_id))?.name || 'krusch-git',
                     similarity: cosineSimilarity(qVec, sym.embedding)
                 }))
-                .sort((a, b) => b.similarity - a.similarity);
+                .sort((a, b) => b.similarity - a.similarity)
+                .slice(0, limitVal);
             return { rows, rowCount: rows.length };
         }
 
         // searchSymbols lexical
         if (norm.includes('FROM CODE_SYMBOLS S JOIN REPOSITORIES R')) {
             const q = String(params[0] || '').toLowerCase();
-            const repoId = sql.includes('s.repository_id = $3') ? Number(params[2]) : null;
+            const repoMatch = norm.match(/S\.REPOSITORY_ID = \$(\d+)/);
+            const typeMatch = norm.match(/S\.SYMBOL_TYPE = \$(\d+)/);
+            const limitMatch = norm.match(/LIMIT \$(\d+)/);
+            const repoId = repoMatch ? Number(params[Number(repoMatch[1]) - 1]) : null;
+            const symbolType = typeMatch ? String(params[Number(typeMatch[1]) - 1] || '') : null;
+            const limitVal = limitMatch ? (Number(params[Number(limitMatch[1]) - 1]) || 10) : Infinity;
+
             const rows = codeSymbols
-                .filter(s => {
-                    if (repoId && Number(s.repository_id) !== repoId) return false;
+                .filter((s) => {
+                    if (!isSymbolVisible(s, repoId)) return false;
+                    if (symbolType && s.symbol_type !== symbolType) return false;
                     return s.symbol_name.toLowerCase().includes(q) || (s.content || '').toLowerCase().includes(q);
                 })
-                .map(s => ({
+                .map((s) => ({
                     ...s,
                     project: repositories.get(Number(s.repository_id))?.name || 'krusch-git',
                     similarity: s.symbol_name.toLowerCase() === q ? 1.0 : 0.85
-                }));
+                }))
+                .sort((a, b) => b.similarity - a.similarity || b.id - a.id || a.start_line - b.start_line)
+                .slice(0, limitVal);
             return { rows, rowCount: rows.length };
         }
 
@@ -1384,8 +1765,8 @@ export function createMockDbPool() {
             const repoId = Number(params[0]);
             const p1 = String(params[1] || '');
             const p2 = String(params[2] || '');
-            const rows = codeSymbolEdges.filter(e =>
-                Number(e.repository_id) === repoId && (e.source_path === p1 || e.source_path === p2)
+            const rows = codeSymbolEdges.filter((e) =>
+                isEdgeVisible(e, repoId) && (e.source_path === p1 || e.source_path === p2)
             );
             return { rows, rowCount: rows.length };
         }
@@ -1396,8 +1777,8 @@ export function createMockDbPool() {
             const cleanPath = String(params[1] || '');
             const baseName = cleanPath.split('/').pop().replace(/\.[^.]+$/, '');
             const dirName = cleanPath.includes('/') ? cleanPath.split('/').slice(0, -1).join('/') : '';
-            const rows = codeSymbolEdges.filter(e => {
-                if (Number(e.repository_id) !== repoId) return false;
+            const rows = codeSymbolEdges.filter((e) => {
+                if (!isEdgeVisible(e, repoId)) return false;
                 if (e.target_path === cleanPath || e.target_path.endsWith(`/${cleanPath}`)) return true;
                 if (baseName !== 'index' && e.target_path.includes(baseName)) return true;
                 if (dirName && e.source_path.startsWith(`${dirName}/`) && (e.target_path === './index.js' || e.target_path === './index')) {
@@ -1411,9 +1792,9 @@ export function createMockDbPool() {
         // /api/graph & mcp dependency_graph symbol lookup: SELECT file_path, repository_id FROM code_symbols
         if (norm.includes('SELECT FILE_PATH, REPOSITORY_ID FROM CODE_SYMBOLS')) {
             const symName = String(params[0] || '').toLowerCase();
-            const repoId = params[1] !== undefined ? Number(params[1]) : null;
+            const repoId = params[1] !== undefined && params[1] !== null ? Number(params[1]) : null;
             const found = codeSymbols
-                .filter(s => s.symbol_name.toLowerCase() === symName && (repoId === null || Number(s.repository_id) === repoId))
+                .filter((s) => s.symbol_name.toLowerCase() === symName && isSymbolVisible(s, repoId))
                 .sort((a, b) => b.id - a.id);
             return { rows: found.slice(0, 1), rowCount: Math.min(1, found.length) };
         }
@@ -1423,8 +1804,8 @@ export function createMockDbPool() {
             const repoId = Number(params[0]);
             const p1 = String(params[1] || '');
             const p2 = String(params[2] || '');
-            const rows = codeSymbols.filter(s =>
-                Number(s.repository_id) === repoId && (s.file_path === p1 || s.file_path === p2)
+            const rows = codeSymbols.filter((s) =>
+                isSymbolVisible(s, repoId) && (s.file_path === p1 || s.file_path === p2)
             );
             return { rows, rowCount: rows.length };
         }

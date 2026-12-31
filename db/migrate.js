@@ -31,7 +31,16 @@ export async function runMigrations() {
 
         console.log('Migration successful.');
     } finally {
-        client.release();
+        let resetErr = null;
+        try {
+            await client.query(
+                'RESET max_parallel_maintenance_workers; RESET max_parallel_workers_per_gather; RESET maintenance_work_mem;'
+            );
+        } catch (err) {
+            resetErr = err;
+            console.error('Failed to reset migration session settings:', err.message);
+        }
+        client.release(resetErr || undefined);
     }
 }
 
